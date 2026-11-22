@@ -11,6 +11,7 @@ use labvpn_core::rules::presets::PresetInfo;
 
 use crate::dto::{ConfigEnvelope, DiagnosticsResult, PreviewResult, RuleValidation, SecretUpdates};
 use crate::error::{CmdResult, CommandError};
+use crate::services::rule_runtime::ImportStatus;
 use crate::services::{config as config_service, orchestrator};
 use crate::state::AppState;
 
@@ -96,6 +97,16 @@ pub async fn preview_rule_import(
         }
     };
     crate::services::rule_import::preview_file(local, default_outlet, fetch_public).await
+}
+
+/// 核验已保存档案与运行中的核心，保证查询期间不会切换会话。
+#[tauri::command]
+pub async fn imported_rules_status(
+    state: State<'_, AppState>,
+) -> Result<ImportStatus, CommandError> {
+    let _operation = state.connection_operation.lock().await;
+    let saved = state.config_snapshot().routing.imported_rules;
+    Ok(state.engine.imported_rules_status(saved).await)
 }
 
 /// 校验一组自定义规则。

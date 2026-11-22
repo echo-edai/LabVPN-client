@@ -71,6 +71,7 @@ pub fn run() {
             commands::config::preview_config,
             commands::config::get_presets,
             commands::config::preview_rule_import,
+            commands::config::imported_rules_status,
             commands::config::validate_rules,
             commands::config::diagnose_target,
             commands::connect::start_engine,

@@ -133,6 +133,14 @@ export interface RuleImportPreview {
   samples: string[];
 }
 
+export interface ImportedRulesStatus {
+  state: "none" | "offline" | "pending" | "verified" | "partial" | "inactiveMode" | "mismatch" | "unavailable";
+  conditions: number;
+  providers: number;
+  fallback: RuleOutlet | null;
+  hits: number;
+}
+
 export interface AnalyticsConfig {
   enabled: boolean;
   sampleIntervalSeconds: number;

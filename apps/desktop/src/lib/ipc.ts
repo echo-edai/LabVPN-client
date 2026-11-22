@@ -17,6 +17,7 @@ import type {
   DiagnosticsResult,
   EngineStatus,
   ExistingVpn,
+  ImportedRulesStatus,
   LogEntry,
   OperationResult,
   PresetInfo,
@@ -94,6 +95,7 @@ export const api = {
       defaultOutlet,
       fetchPublic,
     }),
+  importedRulesStatus: () => call<ImportedRulesStatus>("imported_rules_status"),
   validateRules: (rules: string[]) => call<RuleValidation>("validate_rules", { rules }),
   diagnoseTarget: (input: string) => call<DiagnosticsResult>("diagnose_target", { input }),
 

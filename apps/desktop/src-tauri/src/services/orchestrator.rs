@@ -173,6 +173,7 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
     let controller_secret = built.context.controller_secret.clone();
     let request = StartRequest {
         generated,
+        imported_profile: config.routing.imported_rules.clone(),
         mode,
         core_path: resolved.path,
         workdir: if mode == EngineMode::Tun {
@@ -295,7 +296,15 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
     let running = state.engine.is_running().await;
     if running {
         // 重建核心会断开其 TCP 流，但保留 fdu-connect，避免无关的重新登录。
-        stop_core(state).await;
+        let stopped = stop_core(state).await;
+        if stopped.state == "error" {
+            return Err(CommandError::new(
+                "engine",
+                stopped
+                    .last_error
+                    .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
+            ));
+        }
         let result = connect_locked(state).await?;
         Ok(Some(result))
     } else {

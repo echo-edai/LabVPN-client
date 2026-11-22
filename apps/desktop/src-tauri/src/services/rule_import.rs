@@ -206,9 +206,121 @@ mod tests {
             std::fs::write(directory.join("rules").join(name), body).unwrap();
         }
         std::fs::write(directory.join("config.yaml"), generated.yaml).unwrap();
+        if let Some(binary) = std::env::var_os("LABVPN_RULE_IMPORT_CORE") {
+            verify_public_runtime(
+                &directory,
+                &binary,
+                config,
+                result.rule_count,
+                result.set_count,
+            )
+            .await;
+        }
         println!(
             "{}/{} rules; skipped {:?}",
             result.rule_count, result.set_count, result.skipped
         );
+    }
+
+    async fn verify_public_runtime(
+        directory: &std::path::Path,
+        binary: &std::ffi::OsStr,
+        mut config: labvpn_core::config::AppConfig,
+        conditions: usize,
+        providers: usize,
+    ) {
+        use crate::services::mihomo_api::MihomoApi;
+        use crate::services::rule_runtime::{ExpectedImport, ImportState};
+        use labvpn_core::generator::{generate, RuntimeContext};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 不接管网络，用两个临时回环端口启动独立核心。
+        let mixed = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let controller = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        config.engine.mixed_port = mixed.local_addr().unwrap().port();
+        config.engine.controller_port = controller.local_addr().unwrap().port();
+        config.engine.tun.enabled = false;
+        let profile = std::sync::Arc::make_mut(config.routing.imported_rules.as_mut().unwrap());
+        profile.entries.insert(
+            0,
+            import::Entry {
+                outlet: Outlet::Reject,
+                matchers: vec!["DOMAIN,rule-smoke.invalid".into()],
+            },
+        );
+        let context = RuntimeContext {
+            controller_secret: uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        let generated = generate(&config, &context).unwrap();
+        let expected = ExpectedImport::new(
+            config.routing.imported_rules.clone().unwrap(),
+            &generated.plan,
+        )
+        .unwrap();
+        let file = directory.join("runtime-config.yaml");
+        std::fs::write(&file, generated.yaml).unwrap();
+        drop((mixed, controller));
+        let mut child = tokio::process::Command::new(binary)
+            .args([
+                std::ffi::OsStr::new("-d"),
+                directory.as_os_str(),
+                std::ffi::OsStr::new("-f"),
+                file.as_os_str(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let api = MihomoApi::new(config.engine.controller_port, context.controller_secret);
+        let status = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(status) = api.verify_import(&expected).await {
+                    if status.state == ImportState::Verified {
+                        break status;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("mihomo independently verified the complete profile");
+        assert_eq!(
+            (status.conditions, status.providers),
+            (conditions + 1, providers)
+        );
+        assert_eq!(status.fallback, Some(Outlet::Proxy));
+
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", config.engine.mixed_port))
+            .await
+            .unwrap();
+        conn.write_all(
+            b"GET http://rule-smoke.invalid/probe HTTP/1.1\r\nHost: rule-smoke.invalid\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut response = [0u8; 128];
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut response))
+            .await
+            .expect("local probe completed");
+        let actual = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = api.verify_import(&expected).await.unwrap();
+                if current.hits > status.hits {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("the live matcher recorded an imported rule hit");
+        assert_eq!(actual.state, ImportState::Verified);
+        println!("controller verified {conditions} public conditions, {providers} providers; local rule hits {}", actual.hits);
+        child.kill().await.unwrap();
+        std::fs::remove_file(file).unwrap();
     }
 }

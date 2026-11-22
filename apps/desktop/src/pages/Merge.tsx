@@ -36,7 +36,7 @@ import {
 } from "@/components/ui";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
-import type { ImportedRuleProfile, RoutingPreset } from "@/lib/types";
+import type { AppConfig, ImportedRuleProfile, RoutingPreset } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
 export function Merge() {
@@ -62,7 +62,9 @@ export function Merge() {
   const [enhancedRules, setEnhancedRules] = useState(false);
   const [highPriority, setHighPriority] = useState(false);
   const [customRules, setCustomRules] = useState("");
-  const [importedRules, setImportedRules] = useState<ImportedRuleProfile | null>(null);
+  const [importDraft, setImportDraft] = useState<ImportedRuleProfile | null>();
+  const savedProfile = config?.routing.importedRules ?? null;
+  const importedRules = importDraft === undefined ? savedProfile : importDraft;
   const [extraDomains, setExtraDomains] = useState("");
   const [previewTab, setPreviewTab] = useState<"rules" | "yaml">("rules");
   const [showPreview, setShowPreview] = useState(false);
@@ -80,7 +82,6 @@ export function Merge() {
     setEnhancedRules(config.routing.enhancedRules);
     setHighPriority(config.routing.customRulesHighPriority);
     setCustomRules(config.routing.customRules.join("\n"));
-    setImportedRules(config.routing.importedRules ?? null);
     setExtraDomains(config.routing.extraCampusDomains.join("\n"));
     setNodeMode(config.nodeSelection.mode);
     setNodeSelected(config.nodeSelection.selected ?? "");
@@ -128,16 +129,30 @@ export function Merge() {
   const saveOnly = async (): Promise<boolean> => {
     const draft = buildDraft();
     if (!draft) return false;
-    const ok = await saveConfig(draft);
+    const ok = await saveDraft(draft);
     if (ok) await loadPreview();
     return ok;
+  };
+
+  const saveDraft = async (draft: AppConfig) => {
+    const ok = await saveConfig(draft);
+    if (ok) setImportDraft(undefined);
+    return ok;
+  };
+
+  const applySaved = () => useAppStore.getState().engine?.running ? applyConfig() : connect();
+
+  const saveAndApplyRules = async () => {
+    const draft = buildDraft();
+    if (!draft || !(await saveDraft(draft))) return false;
+    return applySaved();
   };
 
   const saveNodePolicy = async () => {
     if (!config) return;
     const draft = buildDraft();
     if (!draft) return;
-    const ok = await saveConfig(draft);
+    const ok = await saveDraft(draft);
     if (!ok) return;
     if (engine?.running) {
       await applyConfig();
@@ -148,15 +163,9 @@ export function Merge() {
   const finish = async (andConnect: boolean) => {
     const draft = buildDraft();
     if (!draft) return;
-    const ok = await saveConfig({ ...draft, ui: { ...draft.ui, setupCompleted: true, setupStep: 4 } });
+    const ok = await saveDraft({ ...draft, ui: { ...draft.ui, setupCompleted: true, setupStep: 4 } });
     if (!ok) return;
-    if (andConnect) {
-      if (engine?.running) {
-        await applyConfig();
-      } else {
-        await connect();
-      }
-    }
+    if (andConnect && !(await applySaved())) return;
     navigate(ROUTES.dashboard);
   };
 
@@ -374,7 +383,14 @@ export function Merge() {
               </Field>
             </div>
           </Card>
-          <RuleImportPanel profile={importedRules} onChange={setImportedRules} disabled={Boolean(busy)} />
+          <RuleImportPanel
+            profile={importedRules}
+            savedProfile={savedProfile}
+            onChange={setImportDraft}
+            onApply={saveAndApplyRules}
+            running={Boolean(engine?.running)}
+            disabled={Boolean(busy)}
+          />
 
           <Card>
             <CardHeader

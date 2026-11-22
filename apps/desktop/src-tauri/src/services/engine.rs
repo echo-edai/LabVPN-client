@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use labvpn_core::conn_log;
 use labvpn_core::generator::GeneratedConfig;
 use labvpn_core::ipc::Command as HelperCommand;
+use labvpn_core::rules::import::Profile;
 use labvpn_core::rules::names;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use super::rule_runtime::{ExpectedImport, ImportState, ImportStatus};
 use crate::dto::{EngineStatus, ProxyGroupInfo};
 use crate::error::{CmdResult, CommandError};
 use crate::events;
@@ -43,6 +45,8 @@ impl EngineMode {
 pub struct StartRequest {
     /// 生成的配置
     pub generated: GeneratedConfig,
+    /// 本次生成配置对应的导入档案。
+    pub imported_profile: Option<Arc<Profile>>,
     /// 运行模式
     pub mode: EngineMode,
     /// 直接模式下的核心路径
@@ -70,6 +74,7 @@ struct Inner {
     child: Option<Child>,
     pid_file: Option<PathBuf>,
     api: Option<MihomoApi>,
+    expected_import: Option<Arc<ExpectedImport>>,
     traffic_task: Option<tokio::task::JoinHandle<()>>,
     log_task: Option<tokio::task::JoinHandle<()>>,
     conn_task: Option<tokio::task::JoinHandle<()>>,
@@ -96,6 +101,7 @@ impl EngineManager {
                 child: None,
                 pid_file: None,
                 api: None,
+                expected_import: None,
                 traffic_task: None,
                 log_task: None,
                 conn_task: None,
@@ -410,6 +416,10 @@ impl EngineManager {
         }));
 
         inner.api = Some(api);
+        inner.expected_import = request
+            .imported_profile
+            .and_then(|profile| ExpectedImport::new(profile, &request.generated.plan))
+            .map(Arc::new);
         inner.status.state = "running".to_string();
         inner.status.mode = Some(request.mode.as_str().to_string());
         inner.status.running = true;
@@ -479,6 +489,7 @@ impl EngineManager {
             }
         }
         inner.api = None;
+        inner.expected_import = None;
         if error.is_none() {
             if let Some(pid_file) = inner.pid_file.take() {
                 let _ = std::fs::remove_file(pid_file);
@@ -518,6 +529,30 @@ impl EngineManager {
     /// 当前 API 客户端。
     pub async fn api(&self) -> Option<MihomoApi> {
         self.inner.lock().await.api.clone()
+    }
+
+    /// 核验当前已保存档案是否与本次核心会话一致。
+    pub async fn imported_rules_status(&self, saved: Option<Arc<Profile>>) -> ImportStatus {
+        let (api, expected) = {
+            let inner = self.inner.lock().await;
+            if saved.is_none() && inner.expected_import.is_none() {
+                return ImportStatus::new(ImportState::None);
+            }
+            if !inner.status.running || inner.status.state != "running" {
+                return ImportStatus::new(ImportState::Offline);
+            }
+            match (&inner.api, &inner.expected_import, &saved) {
+                (Some(api), Some(expected), Some(saved)) if expected.same_profile(saved) => {
+                    (api.clone(), expected.clone())
+                }
+                _ => return ImportStatus::new(ImportState::Pending),
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), api.verify_import(&expected))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| ImportStatus::new(ImportState::Unavailable))
     }
 
     /// 是否运行中（缓存状态，不探测真实进程）。

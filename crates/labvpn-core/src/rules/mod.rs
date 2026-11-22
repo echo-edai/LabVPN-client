@@ -215,6 +215,20 @@ pub struct RulePlan {
     pub rules: Vec<String>,
     /// 生成过程中的警告
     pub warnings: Vec<String>,
+    /// 已编入配置的导入规则位置，供运行态核验。
+    #[serde(skip)]
+    pub imported: Option<ImportedRuleLayout>,
+}
+
+/// 导入档案在最终规则计划中的位置和实际编入的条件数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedRuleLayout {
+    /// 导入规则在总规则表中的连续区间。
+    pub rules: std::ops::Range<usize>,
+    /// 展开规则集后的条件数。
+    pub condition_count: usize,
+    /// 已编入的档案兜底。
+    pub fallback: Option<import::Outlet>,
 }
 
 impl RulePlan {
@@ -253,7 +267,7 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
     push_campus(&mut rules, config, ctx);
     push_ssh(&mut rules, config, ctx);
     push_custom(&mut rules, &mut warnings, config, &known_targets, false);
-    let imported_fallback = push_imported(
+    let imported = push_imported(
         &mut rules,
         &mut providers,
         &mut warnings,
@@ -274,7 +288,11 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
         push_china(&mut rules, config, &mut warnings);
     }
 
-    let final_group = if let Some(target) = imported_fallback {
+    let final_group = if let Some(target) = imported
+        .as_ref()
+        .and_then(|layout| layout.fallback)
+        .map(import::Outlet::target)
+    {
         target
     } else if minimal && !ctx.subscription_available {
         names::DIRECT
@@ -289,6 +307,7 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
         providers,
         rules,
         warnings,
+        imported,
     };
     plan.warnings.sort();
     plan.warnings.dedup();
@@ -301,13 +320,15 @@ fn push_imported(
     warnings: &mut Vec<String>,
     config: &AppConfig,
     targets: &[String],
-) -> Option<&'static str> {
+) -> Option<ImportedRuleLayout> {
     let profile = config.routing.imported_rules.as_ref()?;
     if !profile.valid() {
         warnings.push("分流档案已损坏，未加载 / Invalid routing profile skipped".into());
         return None;
     }
     let mut seen = std::collections::HashSet::new();
+    let start = rules.len();
+    let mut condition_count = 0;
     let mut unavailable = |target: &str| {
         warnings.push(format!(
             "导入规则未启用：出口 {target} 不可用 / Imported outlet unavailable: {target}"
@@ -323,10 +344,12 @@ fn push_imported(
             let rule = import::core_rule(condition, target);
             if seen.insert(rule.clone()) {
                 rules.push(rule);
+                condition_count += 1;
             }
         } else {
             let name = format!("LabVPNImport{index}");
             rules.push(format!("RULE-SET,{name},{target}"));
+            condition_count += entry.matchers.len();
             providers.push(ProviderSpec {
                 name,
                 source: ProviderSource::Inline {
@@ -338,16 +361,19 @@ fn push_imported(
             });
         }
     }
-    profile
-        .fallback
-        .map(import::Outlet::target)
-        .filter(|target| {
-            let enabled = targets.iter().any(|known| known == target);
-            if !enabled {
-                unavailable(target);
-            }
-            enabled
-        })
+    let fallback = profile.fallback.filter(|outlet| {
+        let target = outlet.target();
+        let enabled = targets.iter().any(|known| known == target);
+        if !enabled {
+            unavailable(target);
+        }
+        enabled
+    });
+    Some(ImportedRuleLayout {
+        rules: start..rules.len(),
+        condition_count,
+        fallback,
+    })
 }
 
 /// 是否启用广告拦截（严格预设强制开启）。

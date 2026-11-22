@@ -62,6 +62,13 @@ fn imports_shadowrocket_without_sensitive_sections_and_keeps_order() {
     assert!(pos("RULE-SET,FDUDomain") < pos("DOMAIN,manual.example"));
     assert!(pos("DOMAIN,manual.example") < pos("RULE-SET,LabVPNImport0"));
     assert!(pos("RULE-SET,LabVPNImport0") < pos("DOMAIN,apple.example"));
+    let layout = generated.plan.imported.as_ref().unwrap();
+    assert_eq!(
+        layout.rules,
+        pos("RULE-SET,LabVPNImport0")..pos("RULE-SET,LabVPNImport0") + 3
+    );
+    assert_eq!(layout.condition_count, 5);
+    assert_eq!(layout.fallback, Some(Outlet::Proxy));
     let payloads: Vec<_> = generated
         .plan
         .providers

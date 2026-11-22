@@ -19,6 +19,7 @@ import type {
   DiagnosticsResult,
   EngineStatus,
   ExistingVpn,
+  ImportedRulesStatus,
   LogEntry,
   OperationResult,
   PresetInfo,
@@ -169,6 +170,7 @@ function defaultConfig(): AppConfig {
 }
 
 let config = defaultConfig();
+let runningRouting = config.routing;
 
 const campusStatus = (): CampusStatus => ({
   onCampus: true,
@@ -676,6 +678,21 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         skipped: [{ reason: "unsupportedRule", count: 1, lines: [4] }],
         samples: ["DOMAIN-SUFFIX,example.com,🚀 代理"],
       } satisfies RuleImportPreview;
+    case "imported_rules_status": {
+      const saved = config.routing.importedRules ?? null;
+      const applied = runningRouting.importedRules ?? null;
+      const state = !engine.running ? (saved ? "offline" : "none")
+        : saved !== applied ? "pending"
+        : !saved ? "none"
+        : ["global", "direct"].includes(runningRouting.preset) ? "inactiveMode" : "verified";
+      return {
+        state,
+        conditions: applied?.entries.reduce((sum, entry) => sum + entry.matchers.length, 0) ?? 0,
+        providers: applied?.entries.filter((entry) => entry.matchers.length > 1).length ?? 0,
+        fallback: applied?.fallback ?? null,
+        hits: 0,
+      } satisfies ImportedRulesStatus;
+    }
     case "validate_rules": {
       const rules = (args?.rules ?? []) as string[];
       const valid = rules.filter((rule) => rule.split(",").length >= 3);
@@ -712,6 +729,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       } satisfies DiagnosticsResult;
     }
     case "start_engine": {
+      runningRouting = config.routing;
       engine = {
         ...engine,
         state: "running",
@@ -731,11 +749,14 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return engine;
     }
     case "restart_engine":
+      runningRouting = config.routing;
       pushLog("info", "orchestrator", "正在重连…");
       return outcome(true);
     case "apply_config":
+      if (!engine.running) return null;
+      runningRouting = config.routing;
       pushLog("info", "config", "配置已应用");
-      return engine.running ? outcome(true) : null;
+      return outcome(true);
     case "engine_status":
       return engine;
     case "get_proxy_groups":

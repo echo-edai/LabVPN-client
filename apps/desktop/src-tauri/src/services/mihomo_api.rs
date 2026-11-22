@@ -1,10 +1,11 @@
 //! mihomo REST API 客户端（控制端口，回环 + Bearer secret）。
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
+use super::rule_runtime::{ExpectedImport, ImportStatus, LiveProvider, LiveRule};
 use crate::dto::ProxyGroupInfo;
 use crate::dto::TrafficPoint;
 
@@ -179,6 +180,39 @@ impl MihomoApi {
             .json()
             .await?;
         Ok(config.tun.enable && config.tun.auto_route)
+    }
+
+    /// 从认证的回环接口读取真实规则与内联内容。
+    pub(super) async fn verify_import(&self, expected: &ExpectedImport) -> CmdResult<ImportStatus> {
+        #[derive(serde::Deserialize)]
+        struct Mode {
+            mode: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Rules {
+            rules: Vec<LiveRule>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Providers {
+            providers: BTreeMap<String, LiveProvider>,
+        }
+
+        let (mode, rules, providers): (Mode, Rules, Providers) = tokio::try_join!(
+            self.get_json("/configs"),
+            self.get_json("/rules"),
+            self.get_json("/providers/rules"),
+        )?;
+        Ok(expected.verify(&mode.mode, &rules.rules, &providers.providers))
+    }
+
+    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> CmdResult<T> {
+        Ok(self
+            .request(reqwest::Method::GET, path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// 控制服务比监听器先启动，短时间内允许 TUN 仍在安装路由。

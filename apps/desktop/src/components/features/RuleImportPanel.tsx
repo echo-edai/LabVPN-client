@@ -1,7 +1,8 @@
-import { CloudDownload, FileUp, Route, Trash2 } from "lucide-react";
+import { CloudDownload, FileUp, Play, Route, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { Badge, Button, Card, CardHeader, Field, Select } from "@/components/ui";
+import { RuleImportRuntime } from "@/components/features/RuleImportRuntime";
 import { api, IpcError } from "@/lib/ipc";
 import type { ImportedRuleProfile, RuleImportPreview, RuleOutlet } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
@@ -11,11 +12,17 @@ const MAX_FILE_BYTES = 3 * 1024 * 1024;
 
 export function RuleImportPanel({
   profile,
+  savedProfile,
   onChange,
+  onApply,
+  running,
   disabled,
 }: {
   profile: ImportedRuleProfile | null;
+  savedProfile: ImportedRuleProfile | null;
   onChange: (profile: ImportedRuleProfile | null) => void;
+  onApply: () => Promise<boolean>;
+  running: boolean;
   disabled: boolean;
 }) {
   const t = useAppStore((state) => state.t);
@@ -27,6 +34,7 @@ export function RuleImportPanel({
   const [preview, setPreview] = useState<RuleImportPreview | null>(null);
   const [error, setError] = useState("");
   const locked = disabled || Boolean(loading);
+  const hasDraft = profile !== savedProfile;
   const outletLabel = (outlet: RuleOutlet | null) => t(`ruleImport.outlet.${outlet ?? "unknown"}`);
   const appliedCount = profile?.entries.reduce((count, entry) => count + entry.matchers.length, 0);
 
@@ -63,18 +71,36 @@ export function RuleImportPanel({
   };
 
   return (
-    <Card>
+    <Card role="region" aria-label={t("ruleImport.title")}>
       <CardHeader title={t("ruleImport.title")} icon={<Route size={15} />} />
+      <RuleImportRuntime disabled={disabled} />
       {profile ? (
         <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
           <div className="min-w-0">
             <div className="break-all text-sm font-medium text-ink">{profile.name}</div>
-            <div className="text-xs text-ink-muted">{t("ruleImport.profileCount", { count: appliedCount ?? 0 })}</div>
+            <div className="text-xs text-ink-muted">
+              {t("ruleImport.profileCount", { count: appliedCount ?? 0 })}
+              {hasDraft ? ` · ${t("ruleImport.draft")}` : ""}
+            </div>
           </div>
           <Button size="sm" variant="ghost" disabled={locked} icon={<Trash2 size={13} />} onClick={() => onChange(null)}>
             {t("ruleImport.remove")}
           </Button>
         </div>
+      ) : null}
+      {hasDraft && !profile ? <p className="mb-2 text-xs text-ink-muted">{t("ruleImport.removalDraft")}</p> : null}
+      {profile || savedProfile || hasDraft ? (
+        <Button
+          className="mb-3"
+          size="sm"
+          variant="secondary"
+          disabled={locked}
+          title={running ? t("dashboard.reconnectHint") : undefined}
+          icon={<Play size={13} />}
+          onClick={() => void onApply()}
+        >
+          {t(running ? "ruleImport.saveRestart" : "ruleImport.saveConnect")}
+        </Button>
       ) : null}
       <div className="mb-3 grid grid-cols-1 items-center gap-2 sm:grid-cols-2">
         <Field label={t("ruleImport.defaultOutlet")}>

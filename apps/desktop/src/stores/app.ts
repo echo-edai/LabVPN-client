@@ -101,7 +101,7 @@ export interface AppStore {
   loadProxyGroups: () => Promise<void>;
   saveConfig: (config: AppConfig, secrets?: SecretUpdates) => Promise<boolean>;
   applyConfig: () => Promise<boolean>;
-  connect: () => Promise<void>;
+  connect: () => Promise<boolean>;
   disconnect: () => Promise<void>;
   restart: () => Promise<void>;
   refreshCampus: () => Promise<void>;
@@ -364,9 +364,11 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "apply" });
     try {
       const outcome = await api.applyConfig();
-      if (outcome) {
-        set({ engine: outcome.engine, vpn: outcome.vpn, campus: outcome.campus ?? get().campus });
+      if (!outcome) {
+        set({ busy: null });
+        return false;
       }
+      set({ engine: outcome.engine, vpn: outcome.vpn, campus: outcome.campus ?? get().campus });
       set({ busy: null });
       get().pushToast("success", get().t("toast.applied"));
       void get().refreshSystemInfo();
@@ -382,7 +384,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   connect: async () => {
-    if (get().busy) return;
+    if (get().busy) return false;
     set({ busy: "connect" });
     try {
       const outcome = await api.startEngine();
@@ -399,9 +401,11 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       }
       void get().loadProxyGroups();
       void get().loadLogs();
+      return true;
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      return false;
     }
   },
 
