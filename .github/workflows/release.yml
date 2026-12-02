@@ -207,7 +207,7 @@ jobs:
         run: |
           NOTES_FILE="docs/RELEASE-${TAG}.md"
           if [ -f "$NOTES_FILE" ]; then
-            gh release edit "$TAG" --draft=false --prerelease=false --title "LabVPN ${TAG}" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --draft=false --prerelease=false --target "${{ github.sha }}" --title "LabVPN ${TAG}" --notes-file "$NOTES_FILE"
           else
-            gh release edit "$TAG" --draft=false --prerelease=false --title "LabVPN ${TAG}"
+            gh release edit "$TAG" --draft=false --prerelease=false --target "${{ github.sha }}" --title "LabVPN ${TAG}"
           fi

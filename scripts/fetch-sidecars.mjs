@@ -285,7 +285,9 @@ function fetchFduConnect() {
     const origin = existsSync(join(reference, ".git")) ? reference : `https://github.com/${FDU_REPO}.git`;
     exec("git", ["-C", source, "fetch", "--quiet", "--depth=1", origin, FDU_COMMIT]);
     exec("git", ["-C", source, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", "FETCH_HEAD"]);
-    exec("git", ["-C", source, "apply", FDU_PATCH]);
+    const normalizedPatch = join(work, "fdu-connect.patch");
+    writeFileSync(normalizedPatch, readFileSync(FDU_PATCH, "utf8").replace(/\r\n/g, "\n"));
+    exec("git", ["-C", source, "apply", normalizedPatch]);
     exec("go", [
       "build", "-mod=readonly", "-trimpath", "-ldflags", `-s -w -X main.CommitID=${FDU_BUILD_ID}`,
       "-o", binary, ".",
@@ -295,12 +297,19 @@ function fetchFduConnect() {
       throw new Error(`无法核验新 fdu-connect 的构建版本（${version}）`);
     }
     if (requireFdu || existsSync(FDU_ARCHIVE)) {
-      exec("tar", ["-czf", FDU_ARCHIVE, "--exclude=.git", "-C", work, "fdu-connect"]);
+      const tarBin = isWindows
+        ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
+        : "tar";
+      exec(tarBin, ["-czf", FDU_ARCHIVE, "--exclude=.git", "-C", work, "fdu-connect"]);
     }
     installSidecar("fdu-connect", binary);
     return true;
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    try {
+      rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch (cleanupErr) {
+      log(`⚠️ 清理临时构建目录跳过：${cleanupErr?.message ?? cleanupErr}`);
+    }
   }
 }
 
