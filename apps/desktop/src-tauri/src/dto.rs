@@ -268,9 +268,9 @@ impl OperationResult {
 pub struct ExistingVpn {
     /// 二进制路径
     pub binary_path: Option<String>,
-    /// 正在监听的 SOCKS 端口
+    /// 握手通过的配置端口，不表示监听进程是 fdu-connect
     pub socks_port: Option<u16>,
-    /// 是否正在运行
+    /// 配置的端口是否接受无认证 SOCKS5
     pub running: bool,
     /// macOS launchd 标签
     pub service_label: Option<String>,
@@ -454,12 +454,10 @@ pub struct TrafficBucketDto {
 pub struct EgressSampleDto {
     /// 时间
     pub ts: i64,
-    /// 路由：direct / proxy
+    /// 探测入口：direct 为系统路由，proxy 为混合端口。
     pub route: String,
     /// 出口 IP
     pub ip: String,
-    /// 代理节点（proxy 路由）
-    pub node: Option<String>,
 }
 
 /// 校园网状态点。
@@ -494,27 +492,23 @@ pub struct AnalyticsData {
     pub updated_at: String,
 }
 
-/// AI 平台单条 IP 暴露记录。
+/// AI 平台单条核心出站记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiExposureRecord {
     /// 时间
     pub ts: i64,
-    /// 出口 IP（未知为 None）
-    pub ip: Option<String>,
-    /// 代理节点
+    /// 实际出站，未知为 None。
     pub node: Option<String>,
     /// 访问的主机名
     pub host: String,
 }
 
-/// 同一 IP+节点 的连续暴露区间。
+/// 同一出站的连续采样区间。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AiIpSegment {
-    /// 出口 IP
-    pub ip: String,
-    /// 节点
+pub struct AiRouteSegment {
+    /// 实际出站。
     pub node: Option<String>,
     /// 区间开始
     pub first_ts: i64,
@@ -524,7 +518,7 @@ pub struct AiIpSegment {
     pub count: u64,
 }
 
-/// 单个 AI 平台的 IP 暴露历史。
+/// 单个 AI 平台的出站历史。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiDomainSeries {
@@ -532,11 +526,11 @@ pub struct AiDomainSeries {
     pub domain: String,
     /// 最近记录（时间倒序）
     pub records: Vec<AiExposureRecord>,
-    /// IP 区间（时间正序）
-    pub segments: Vec<AiIpSegment>,
+    /// 出站区间（时间正序）
+    pub segments: Vec<AiRouteSegment>,
 }
 
-/// AI 平台 IP 暴露数据。
+/// AI 平台出站数据。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiExposureData {
@@ -544,7 +538,7 @@ pub struct AiExposureData {
     pub range: String,
     /// 已配置的 AI 平台域名
     pub domains: Vec<String>,
-    /// 各平台暴露历史
+    /// 各平台出站历史
     pub series: Vec<AiDomainSeries>,
     /// 数据更新时间
     pub updated_at: String,

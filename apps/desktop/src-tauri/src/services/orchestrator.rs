@@ -40,25 +40,44 @@ struct BuiltRuntime {
 
 /// 连接：检测校园网 → 启动 VPN（必要时）→ 生成配置 → 启动核心 → 切换分组 → 系统代理。
 pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
+    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
     if !state.startup_ready.load(Ordering::Acquire) || state.exiting.load(Ordering::Acquire) {
+        let detail = state
+            .startup_error
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let mut err = CommandError::new("lifecycle", "正在恢复启动环境或退出，请稍后再试");
+        if let Some(detail) = detail {
+            err = err.with_detail(detail);
+        }
+        return Err(err);
+    }
+    if state.disconnect_epoch.load(Ordering::Acquire) != epoch_before {
         return Err(CommandError::new(
             "lifecycle",
-            "正在恢复启动环境或退出，请稍后再试",
+            "连接已取消 / Connection cancelled",
         ));
     }
-    let result = connect_locked(state).await;
+    let result = connect_locked(state, true, epoch_before).await;
+    let still_current = !state.exiting.load(Ordering::Acquire)
+        && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
     state
         .connection_requested
-        .store(result.is_ok(), Ordering::Release);
-    if result.is_err() {
+        .store(result.is_ok() && still_current, Ordering::Release);
+    if result.is_err() || !still_current {
         stop_core(state).await;
         state.vpn.stop(&state.config_snapshot().campus_vpn).await;
     }
     result
 }
 
-async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
+async fn connect_locked(
+    state: &AppState,
+    interactive: bool,
+    expected_epoch: u64,
+) -> CmdResult<ConnectResult> {
     let mut config = state.config_snapshot();
     if state.engine.is_running().await {
         let engine = state.engine.status().await;
@@ -70,12 +89,45 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
                     .unwrap_or_else(|| "请先安全断开并恢复 / Safe disconnect is required".into()),
             ));
         }
-        return Ok(ConnectResult {
-            mode: engine.mode.clone().unwrap_or_default(),
-            warnings: engine.warnings.clone(),
-            engine,
-            vpn: state.vpn.status(&config.campus_vpn).await,
-        });
+        let on_campus = if config.campus_vpn.auto_detect_campus {
+            let status = campus::detect(state).await;
+            state.set_last_campus(status.clone()).await;
+            events::emit(&state.app, events::CAMPUS_STATUS, status.clone());
+            status.on_campus
+        } else {
+            state
+                .last_campus()
+                .await
+                .map(|status| status.on_campus)
+                .unwrap_or(false)
+        };
+        let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
+        let vpn = state.vpn.status(&config.campus_vpn).await;
+        if !skip_vpn
+            && config.campus_vpn.enabled
+            && !matches!(vpn.state.as_str(), "running" | "reusing")
+        {
+            state.logs.info(
+                "orchestrator",
+                "代理核心已运行但校内 VPN 未就绪，重建连接以启用校内 VPN",
+            );
+            let stopped = stop_core(state).await;
+            if stopped.state == "error" {
+                return Err(CommandError::new(
+                    "engine",
+                    stopped
+                        .last_error
+                        .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
+                ));
+            }
+        } else {
+            return Ok(ConnectResult {
+                mode: engine.mode.clone().unwrap_or_default(),
+                warnings: engine.warnings.clone(),
+                engine,
+                vpn,
+            });
+        }
     }
     let errors: Vec<String> = config
         .validate()
@@ -105,31 +157,7 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
     let on_campus = campus_status.on_campus;
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
 
-    // 2) 仅连接参数或凭据变化才重新登录，避免无关设置打断校内 SSH。
-    prepare_vpn(state, &config.campus_vpn).await;
-    let vpn_status = if !config.campus_vpn.enabled {
-        state.vpn.stop(&config.campus_vpn).await
-    } else if skip_vpn {
-        state
-            .logs
-            .info("orchestrator", "检测到校园网：跳过 VPN 连接");
-        state.vpn.stop(&config.campus_vpn).await
-    } else {
-        match state
-            .vpn
-            .start(&config.campus_vpn, &state.secrets, &state.paths)
-            .await
-        {
-            Ok(status) => status,
-            Err(err) => {
-                // VPN 失败不阻断整体连接：相关流量会不可达，但其它分流仍可用
-                warnings.push(format!("校内 VPN 启动失败：{err}"));
-                state.vpn.status(&config.campus_vpn).await
-            }
-        }
-    };
-
-    // 3) helper 可用性决定 TUN 是否启用
+    // 2) 先核验固定入口，端口冲突时不要发起新的校内 VPN 登录。
     let (helper_port, helper_token, helper_ready) = helper_readiness(state, &mut warnings).await;
     let want_tun = config.engine.tun.enabled;
     let mode = if want_tun && helper_ready {
@@ -147,18 +175,71 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
     if mode == EngineMode::Tun {
         helper::stop_core(helper_port, &helper_token).await?;
     }
-    let (mixed, controller, port_warnings) = super::ports::choose(
+    let (controller, port_warnings) = super::ports::choose(
         config.engine.mixed_port,
         config.engine.controller_port,
+        config
+            .campus_vpn
+            .enabled
+            .then_some(config.campus_vpn.socks_port),
+        config
+            .campus_vpn
+            .enabled
+            .then_some(
+                config
+                    .campus_vpn
+                    .port_forwarding
+                    .as_ref()
+                    .and_then(|forward| forward.bind_port()),
+            )
+            .flatten(),
         mode == EngineMode::Tun,
     )
     .await?;
-    config.engine.mixed_port = mixed;
     config.engine.controller_port = controller;
     warnings.extend(port_warnings);
 
+    // 3) 仅连接参数或凭据变化才重新登录，避免无关设置打断校内 SSH。
+    prepare_vpn(state, &config.campus_vpn).await;
+    let vpn_status = if !config.campus_vpn.enabled {
+        state.vpn.stop(&config.campus_vpn).await
+    } else if skip_vpn {
+        state
+            .logs
+            .info("orchestrator", "检测到校园网：跳过 VPN 连接");
+        state.vpn.stop(&config.campus_vpn).await
+    } else {
+        match state
+            .vpn
+            .start(
+                &config.campus_vpn,
+                &state.secrets,
+                &state.paths,
+                interactive,
+            )
+            .await
+        {
+            Ok(status) => status,
+            Err(err) => {
+                // VPN 失败不阻断整体连接：相关流量会不可达，但其它分流仍可用。
+                warnings.push(format!("校内 VPN 启动失败：{err}"));
+                state.vpn.status(&config.campus_vpn).await
+            }
+        }
+    };
+
     // 4) 运行时上下文 + 生成配置
-    let built = build_runtime(state, &config, on_campus, mode == EngineMode::Tun).await?;
+    if state.exiting.load(Ordering::Acquire)
+        || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
+    {
+        let _ = state.vpn.stop(&config.campus_vpn).await;
+        return Err(CommandError::new(
+            "lifecycle",
+            "连接已取消 / Connection cancelled",
+        ));
+    }
+    let mut built = build_runtime(state, &config, on_campus, mode == EngineMode::Tun).await?;
+    built.context.vpn_running = matches!(vpn_status.state.as_str(), "running" | "reusing");
     warnings.extend(built.warnings.clone());
     if vpn_status.state == "error" {
         if let Some(error) = &vpn_status.last_error {
@@ -192,7 +273,15 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
     state.engine.start(request).await?;
 
     // 6) 校内分组热切换（不重启核心）
-    let _ = state.engine.apply_campus_target(on_campus).await;
+    if let Err(err) = state
+        .engine
+        .apply_campus_target(skip_vpn || !config.campus_vpn.enabled || !built.context.vpn_running)
+        .await
+    {
+        warnings.push(format!(
+            "校内组切换失败 / Campus route switch failed: {err}"
+        ));
+    }
 
     // 6.4) 自动模式：显式把总出口切到自动测速组，避免 mihomo 缓存选择残留
     if config.subscription.enabled && config.node_selection.mode == NodeSelectionMode::Auto {
@@ -254,6 +343,9 @@ async fn connect_locked(state: &AppState) -> CmdResult<ConnectResult> {
 
 /// 断开：停核心 → 停 VPN → 恢复系统代理。
 pub async fn disconnect(state: &AppState) -> CmdResult<EngineStatus> {
+    state.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
+    state.connection_requested.store(false, Ordering::Release);
+    state.vpn.cancel_inflight();
     let _operation = state.connection_operation.lock().await;
     state.connection_requested.store(false, Ordering::Release);
     let config = state.config_snapshot();
@@ -292,7 +384,16 @@ async fn stop_core(state: &AppState) -> EngineStatus {
 
 /// 配置变更后应用（运行中则重启核心）。
 pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> {
+    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    if state.exiting.load(Ordering::Acquire)
+        || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
+    {
+        return Err(CommandError::new(
+            "lifecycle",
+            "连接已取消 / Connection cancelled",
+        ));
+    }
     let running = state.engine.is_running().await;
     if running {
         // 重建核心会断开其 TCP 流，但保留 fdu-connect，避免无关的重新登录。
@@ -305,8 +406,28 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
                     .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
             ));
         }
-        let result = connect_locked(state).await?;
-        Ok(Some(result))
+        match connect_locked(state, true, epoch_before).await {
+            Ok(result) => {
+                let still_current = !state.exiting.load(Ordering::Acquire)
+                    && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
+                if !still_current {
+                    state.connection_requested.store(false, Ordering::Release);
+                    stop_core(state).await;
+                    state.vpn.stop(&state.config_snapshot().campus_vpn).await;
+                    return Err(CommandError::new(
+                        "lifecycle",
+                        "连接已取消 / Connection cancelled",
+                    ));
+                }
+                Ok(Some(result))
+            }
+            Err(err) => {
+                state.connection_requested.store(false, Ordering::Release);
+                stop_core(state).await;
+                state.vpn.stop(&state.config_snapshot().campus_vpn).await;
+                Err(err)
+            }
+        }
     } else {
         Ok(None)
     }
@@ -344,18 +465,131 @@ pub async fn set_system_proxy(state: &AppState, enabled: bool) -> CmdResult<Oper
 
 /// 独立启动校园 VPN，也与总开关和自动恢复串行。
 pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
+    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
     let config = state.config_snapshot();
+    if config.campus_vpn.enabled {
+        validate_campus_ports(state, &config).await?;
+    }
+    let was_running = state.engine.is_running().await;
+    if was_running {
+        let stopped = stop_core(state).await;
+        if stopped.state == "error" {
+            return Err(CommandError::new(
+                "engine",
+                stopped
+                    .last_error
+                    .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
+            ));
+        }
+    }
     prepare_vpn(state, &config.campus_vpn).await;
     let status = state
         .vpn
-        .start(&config.campus_vpn, &state.secrets, &state.paths)
+        .start(&config.campus_vpn, &state.secrets, &state.paths, true)
         .await?;
-    if state.engine.is_running().await {
-        stop_core(state).await;
-        return Ok(connect_locked(state).await?.vpn);
+    if was_running
+        && !state.exiting.load(Ordering::Acquire)
+        && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before
+    {
+        return Ok(connect_locked(state, true, epoch_before).await?.vpn);
     }
     Ok(status)
+}
+
+/// 托管或端口复用测试，必要时暂时停止核心避免 TUN/系统代理劫持校园登录流量。
+pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> {
+    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let _operation = state.connection_operation.lock().await;
+    let config = state.config_snapshot();
+    if !config.campus_vpn.managed {
+        validate_campus_ports(state, &config).await?;
+        return state
+            .vpn
+            .test(&config.campus_vpn, &state.secrets, &state.paths)
+            .await;
+    }
+    let was_running = state.engine.is_running().await;
+    if was_running {
+        state.logs.info(
+            "orchestrator",
+            "测试校园 VPN 前暂停代理核心并恢复系统代理，防止干扰测试登录",
+        );
+        let stopped = stop_core(state).await;
+        if stopped.state == "error" {
+            return Err(CommandError::new(
+                "engine",
+                stopped
+                    .last_error
+                    .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
+            ));
+        }
+    }
+    let result = state
+        .vpn
+        .test(&config.campus_vpn, &state.secrets, &state.paths)
+        .await;
+    if was_running
+        && !state.exiting.load(Ordering::Acquire)
+        && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before
+    {
+        if let Err(err) = connect_locked(state, false, epoch_before).await {
+            state.logs.warn(
+                "orchestrator",
+                format!("校园 VPN 测试后恢复代理核心失败：{err}"),
+            );
+        }
+    }
+    result
+}
+
+/// 清除当前配置对应的本地 aTrust 会话并在托管模式下停止当前会话进程。
+pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::ConfigEnvelope> {
+    let _operation = state.connection_operation.lock().await;
+    let config = state.config_snapshot();
+    let key = super::vpn::session_key(&config.campus_vpn);
+    state.secrets.set(&key, "")?;
+    state.vpn_credentials_changed.store(true, Ordering::Release);
+    if config.campus_vpn.managed
+        && config.campus_vpn.protocol == labvpn_core::config::CampusVpnProtocol::ATrust
+    {
+        state.vpn.cancel_inflight();
+        let live = state.vpn.status(&config.campus_vpn).await;
+        if matches!(live.state.as_str(), "starting" | "running" | "reusing") {
+            let _ = state.vpn.stop(&config.campus_vpn).await;
+            if state.engine.is_running().await {
+                let _ = state.engine.apply_campus_target(true).await;
+            }
+        }
+    }
+    state.logs.info(
+        "vpn",
+        format!("已清除缓存的 aTrust 登录会话 / Cleared cached aTrust session ({key})"),
+    );
+    Ok(state.config_envelope())
+}
+
+/// 同时检查已保存端口和内核本次会话的实际控制端口。
+pub async fn validate_campus_ports(state: &AppState, config: &AppConfig) -> CmdResult<()> {
+    let port = config.campus_vpn.socks_port;
+    let live = state.engine.status().await;
+    if super::ports::campus_conflicts_with_core(port, &config.engine, &live) {
+        return Err(super::ports::campus_port_conflict(port));
+    }
+    if let Some(forward) = &config.campus_vpn.port_forwarding {
+        if !config.campus_vpn.managed {
+            return Err(CommandError::new(
+                "vpnForward",
+                "端口转发需要托管 fdu-connect / Forwarding requires managed fdu-connect",
+            ));
+        }
+        if let Some(port) = forward.bind_port() {
+            if super::ports::campus_conflicts_with_core(port, &config.engine, &live) {
+                return Err(super::ports::forward_port_conflict(port));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 独立停止校园 VPN，避免与恢复任务交错。
@@ -380,29 +614,59 @@ pub async fn on_campus_changed(app: &AppHandle) {
     }
     let on_campus = status.on_campus;
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
-    if skip_vpn {
-        if config.campus_vpn.enabled && config.campus_vpn.managed {
+    if skip_vpn || !config.campus_vpn.enabled {
+        if let Err(err) = state.engine.apply_campus_target(true).await {
+            state.logs.warn(
+                "orchestrator",
+                format!("校内组切换失败 / Campus route switch failed: {err}"),
+            );
+            return;
+        }
+        if skip_vpn && config.campus_vpn.enabled && config.campus_vpn.managed {
             state
                 .logs
                 .info("orchestrator", "进入校园网：停止校内 VPN，切为直连");
             let _ = state.vpn.stop(&config.campus_vpn).await;
         }
+        return;
+    }
+
+    if let Err(err) = validate_campus_ports(&state, &config).await {
+        state.logs.warn("vpn", err.to_string());
         let _ = state.engine.apply_campus_target(true).await;
-    } else {
-        if config.campus_vpn.enabled {
-            let current = state.vpn.status(&config.campus_vpn).await;
-            if !matches!(current.state.as_str(), "running" | "reusing") {
-                prepare_vpn(&state, &config.campus_vpn).await;
-                state
-                    .logs
-                    .info("orchestrator", "离开校园网：重新连接校内 VPN");
-                let _ = state
-                    .vpn
-                    .start(&config.campus_vpn, &state.secrets, &state.paths)
-                    .await;
+        return;
+    }
+    let mut current = state.vpn.status(&config.campus_vpn).await;
+    if !matches!(current.state.as_str(), "running" | "reusing") {
+        prepare_vpn(&state, &config.campus_vpn).await;
+        state
+            .logs
+            .info("orchestrator", "离开校园网：重新连接校内 VPN");
+        match state
+            .vpn
+            .start(&config.campus_vpn, &state.secrets, &state.paths, false)
+            .await
+        {
+            Ok(status) => current = status,
+            Err(err) => {
+                state.logs.warn("vpn", err.to_string());
+                let _ = state.engine.apply_campus_target(true).await;
+                return;
             }
         }
-        let _ = state.engine.apply_campus_target(false).await;
+    }
+    let use_direct = !matches!(current.state.as_str(), "running" | "reusing");
+    if use_direct {
+        state.logs.warn(
+            "orchestrator",
+            "校内 VPN 未就绪，保持校内分组直连 / Campus VPN not ready; keeping direct route",
+        );
+    }
+    if let Err(err) = state.engine.apply_campus_target(use_direct).await {
+        state.logs.warn(
+            "orchestrator",
+            format!("校内组切换失败 / Campus route switch failed: {err}"),
+        );
     }
 }
 
@@ -476,7 +740,8 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
                 continue;
             }
             resume.reset(std::time::SystemTime::now());
-            let result = connect_locked(&state).await;
+            let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+            let result = connect_locked(&state, false, epoch_before).await;
             match result {
                 Ok(_) => state
                     .logs
@@ -496,7 +761,7 @@ fn should_recover_core(running: bool, alive: bool, attempts: usize, in_progress:
 }
 
 /// 探测物理出口网卡（跳过 utun/tun/tap 等虚拟网卡）。
-fn detect_outbound_interface() -> Option<String> {
+pub(super) fn detect_outbound_interface() -> Option<String> {
     let interfaces = labvpn_core::probe::collect_interfaces();
     let candidate = labvpn_core::probe::pick_primary_interface(&interfaces)
         .map(|iface| iface.name.clone())
@@ -646,6 +911,12 @@ async fn build_runtime(
 
     // 校内 VPN 服务器 IP（用于直连规则 + TUN 路由排除）
     let vpn_server_ips = resolve_vpn_server_ips(config).await;
+    let vpn_process_name =
+        super::vpn::resolve_effective_binary(&state.app, &config.campus_vpn, &state.paths)
+            .await
+            .map(|path| labvpn_core::util::process_name(&path.to_string_lossy()))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "fdu-connect".to_string());
     let controller_secret = config_service::ensure_controller_secret(&state.secrets, config)?;
     let interfaces = labvpn_core::probe::collect_interfaces();
     let local_subnets = labvpn_core::probe::local_subnets(&interfaces);
@@ -665,7 +936,7 @@ async fn build_runtime(
         vpn_configured: config.campus_vpn.enabled,
         vpn_running: false,
         vpn_server_ips,
-        vpn_process_name: "fdu-connect".to_string(),
+        vpn_process_name,
         core_process_name: "mihomo".to_string(),
         local_subnets,
         tun_available,
@@ -698,8 +969,9 @@ async fn resolve_vpn_server_ips(config: &AppConfig) -> Vec<String> {
         return vec![host.to_string()];
     }
     match tokio::net::lookup_host((host, config.campus_vpn.port)).await {
-        Ok(mut addrs) => match addrs.next() {
-            Some(addr) => {
+        Ok(addrs) => {
+            let mut ips = Vec::new();
+            for addr in addrs {
                 let ip = addr.ip();
                 let fake = match ip {
                     std::net::IpAddr::V4(v4) => {
@@ -708,14 +980,15 @@ async fn resolve_vpn_server_ips(config: &AppConfig) -> Vec<String> {
                     }
                     std::net::IpAddr::V6(_) => false,
                 };
-                if fake {
-                    Vec::new()
-                } else {
-                    vec![ip.to_string()]
+                if !fake {
+                    let s = ip.to_string();
+                    if !ips.contains(&s) {
+                        ips.push(s);
+                    }
                 }
             }
-            None => Vec::new(),
-        },
+            ips
+        }
         Err(_) => Vec::new(),
     }
 }

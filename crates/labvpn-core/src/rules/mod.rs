@@ -15,7 +15,9 @@ use crate::config::{defaults, AppConfig, NodeSelectionMode, RoutingPreset};
 use crate::util;
 use providers::enhanced_providers;
 use providers::{
-    ProviderSource, ProviderSpec, AD_BLOCK, CHINA_DOMAIN_FALLBACK, FDU_DOMAIN, FDU_IP, LAN,
+    comprehensive_providers, ProviderSource, ProviderSpec, AD_BLOCK, CHINA_DOMAIN_FALLBACK,
+    FDU_DOMAIN, FDU_IP, LAN, META_ADS, META_AI, META_ANTHROPIC, META_CN, META_CN_IP, META_NOT_CN,
+    META_OPENAI, PROXY_SERVICES,
 };
 
 /// 固定名称常量（mihomo 配置与前端同源）。
@@ -284,7 +286,14 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
                 &mut rules,
                 format!("RULE-SET,{AD_BLOCK},{}", names::GROUP_ADBLOCK),
             );
+            if config.routing.geo_rules {
+                push_unique(
+                    &mut rules,
+                    format!("RULE-SET,{META_ADS},{}", names::GROUP_ADBLOCK),
+                );
+            }
         }
+        push_foreign(&mut rules, config);
         push_china(&mut rules, config, &mut warnings);
     }
 
@@ -358,6 +367,7 @@ fn push_imported(
                 behavior: "classical".into(),
                 format: "yaml".into(),
                 interval: 0,
+                proxy: None,
             });
         }
     }
@@ -406,6 +416,14 @@ fn build_providers(config: &AppConfig) -> Vec<ProviderSpec> {
             "classical",
             "./rules/china-domain-fallback.yaml",
         ));
+        providers.push(ProviderSpec::local(
+            PROXY_SERVICES,
+            "classical",
+            "./rules/proxy-services.yaml",
+        ));
+        if config.routing.geo_rules {
+            providers.extend(comprehensive_providers(adblock_enabled(config)));
+        }
     }
     if config.routing.enhanced_rules {
         providers.extend(enhanced_providers());
@@ -456,10 +474,10 @@ fn build_groups(config: &AppConfig, ctx: &RuleContext) -> Vec<GroupSpec> {
         groups.push(GroupSpec::select(names::GROUP_PROXY, &[names::DIRECT]));
     }
 
-    // 校内分流组：默认出口顺序由当前网络位置决定
+    // 校内直连仅在启用了跳过 VPN 时生效。
     let mut campus_members: Vec<&str> = Vec::new();
     if ctx.vpn_configured {
-        if ctx.on_campus {
+        if ctx.on_campus && config.campus_vpn.skip_when_on_campus {
             campus_members.push(names::DIRECT);
             campus_members.push(names::PROXY_FDU);
         } else {
@@ -488,11 +506,18 @@ fn build_groups(config: &AppConfig, ctx: &RuleContext) -> Vec<GroupSpec> {
         ));
     }
 
-    // 兜底组：默认直连（用户可手动切换到代理）
-    groups.push(GroupSpec::select(
-        names::GROUP_FINAL,
-        &[names::DIRECT, names::GROUP_PROXY],
-    ));
+    // 有订阅时，未收录流量默认走代理。国内域名/IP 已在前面显式直连。
+    let unmatched_proxy = ctx.subscription_available
+        && matches!(
+            config.routing.preset,
+            RoutingPreset::Smart | RoutingPreset::Strict | RoutingPreset::Minimal
+        );
+    let final_members: &[&str] = if unmatched_proxy {
+        &[names::GROUP_PROXY, names::DIRECT]
+    } else {
+        &[names::DIRECT, names::GROUP_PROXY]
+    };
+    groups.push(GroupSpec::select(names::GROUP_FINAL, final_members));
 
     groups
 }
@@ -519,7 +544,9 @@ fn push_prelude(rules: &mut Vec<String>, config: &AppConfig, ctx: &RuleContext) 
         for process in process_names(&ctx.vpn_process_name) {
             push_unique(rules, format!("PROCESS-NAME,{process},{}", names::DIRECT));
         }
-        let _ = config;
+        for host in config.campus_vpn.control_hosts() {
+            push_unique(rules, format!("DOMAIN,{host},{}", names::DIRECT));
+        }
     }
     for process in process_names(&ctx.core_process_name) {
         push_unique(rules, format!("PROCESS-NAME,{process},{}", names::DIRECT));
@@ -645,8 +672,23 @@ fn push_custom(
     }
 }
 
+fn push_foreign(rules: &mut Vec<String>, config: &AppConfig) {
+    // 内置种子放在远程集合之前，规则集尚未下载时也能命中。
+    push_unique(
+        rules,
+        format!("RULE-SET,{PROXY_SERVICES},{}", names::GROUP_PROXY),
+    );
+    if !config.routing.geo_rules {
+        return;
+    }
+    for name in [META_ANTHROPIC, META_OPENAI, META_AI] {
+        push_unique(rules, format!("RULE-SET,{name},{}", names::GROUP_PROXY));
+    }
+}
+
 fn push_china(rules: &mut Vec<String>, config: &AppConfig, warnings: &mut Vec<String>) {
-    // 显式国内规则：尽量在「漏网之鱼」之前命中，避免国内流量误落兜底组
+    // 显式国内规则：尽量在「漏网之鱼」之前命中，避免国内流量误落兜底组。
+    // 国外服务规则已经写在前面，避免国内 CDN 或 GEOIP 把它们改判直连。
     push_unique(rules, format!("DOMAIN-SUFFIX,cn,{}", names::DIRECT));
     push_unique(
         rules,
@@ -659,15 +701,17 @@ fn push_china(rules: &mut Vec<String>, config: &AppConfig, warnings: &mut Vec<St
         );
     }
     if config.routing.geo_rules {
-        push_unique(rules, format!("GEOSITE,cn,{}", names::DIRECT));
-        push_unique(rules, format!("GEOIP,CN,{},no-resolve", names::DIRECT));
-        // 国外流量显式走代理组，避免落到兜底组
+        push_unique(rules, format!("RULE-SET,{META_CN},{}", names::DIRECT));
         push_unique(
             rules,
-            format!("GEOSITE,geolocation-!cn,{}", names::GROUP_PROXY),
+            format!("RULE-SET,{META_NOT_CN},{}", names::GROUP_PROXY),
+        );
+        push_unique(
+            rules,
+            format!("RULE-SET,{META_CN_IP},{},no-resolve", names::DIRECT),
         );
     } else {
-        warnings.push("已关闭 geo 规则：国内 IP 直连能力受限，仅使用内置域名兜底".to_string());
+        warnings.push("已关闭全面分流：国内 IP 直连能力受限，仅使用内置域名兜底".to_string());
     }
 }
 
@@ -743,10 +787,12 @@ mod tests {
         assert!(pos(defaults::VPN_SERVER) < pos("RULE-SET,FDUIP"));
         // 10/8 在校内规则中
         assert!(pos("RULE-SET,FDUIP") < pos("RULE-SET,FDUDomain"));
-        // 校内规则先于国内直连
-        assert!(pos("RULE-SET,FDUDomain") < pos("GEOIP,CN"));
-        // 国内直连先于兜底
-        assert!(pos("GEOIP,CN") < pos("MATCH,"));
+        // 校内规则先于必须走代理的服务，服务规则先于国内直连
+        assert!(pos("RULE-SET,FDUDomain") < pos("RULE-SET,ProxyServices"));
+        assert!(pos("RULE-SET,ProxyServices") < pos("DOMAIN-SUFFIX,cn"));
+        assert!(pos("RULE-SET,MetaCn,") < pos("RULE-SET,MetaNotCn"));
+        assert!(pos("RULE-SET,MetaNotCn") < pos("RULE-SET,MetaCnIp"));
+        assert!(pos("RULE-SET,MetaCnIp") < pos("MATCH,"));
         assert_eq!(
             rules.last().expect("last rule"),
             &format!("MATCH,{}", names::GROUP_FINAL)
@@ -754,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn domestic_rules_and_final_direct_default() {
+    fn domestic_rules_and_unmatched_proxy_default() {
         let plan = build(&base_config(), &context());
         let rules = &plan.rules;
         let pos = |needle: &str| {
@@ -763,11 +809,14 @@ mod tests {
                 .position(|rule| rule.contains(needle))
                 .unwrap_or_else(|| panic!("缺少规则 {needle}: {rules:#?}"))
         };
-        assert!(pos("DOMAIN-SUFFIX,cn,DIRECT") < pos("GEOIP,CN,DIRECT"));
-        assert!(pos("RULE-SET,ChinaDomainFallback,DIRECT") < pos("GEOIP,CN,DIRECT"));
-        assert!(pos("GEOIP,CN,DIRECT") < pos("GEOSITE,geolocation-!cn,🚀 代理"));
-        assert!(pos("GEOSITE,geolocation-!cn") < pos("MATCH,"));
-        // 兜底组默认直连，可手动切代理
+        assert!(pos("RULE-SET,ProxyServices,🚀 代理") < pos("DOMAIN-SUFFIX,cn,DIRECT"));
+        assert!(pos("RULE-SET,MetaAnthropic,🚀 代理") < pos("RULE-SET,MetaCn,"));
+        assert!(pos("DOMAIN-SUFFIX,cn,DIRECT") < pos("RULE-SET,MetaCn,"));
+        assert!(pos("RULE-SET,ChinaDomainFallback,DIRECT") < pos("RULE-SET,MetaNotCn"));
+        assert!(pos("RULE-SET,MetaNotCn,🚀 代理") < pos("RULE-SET,MetaCnIp"));
+        assert!(!rules.iter().any(|rule| rule.starts_with("GEOSITE,")));
+        assert!(!rules.iter().any(|rule| rule.starts_with("GEOIP,")));
+        // 有订阅时，未收录流量默认走代理，避免国外服务直连
         let final_group = plan
             .groups
             .iter()
@@ -775,11 +824,9 @@ mod tests {
             .expect("final group");
         assert_eq!(
             final_group.members.first().map(String::as_str),
-            Some(names::DIRECT)
+            Some(names::GROUP_PROXY)
         );
-        assert!(final_group
-            .members
-            .contains(&names::GROUP_PROXY.to_string()));
+        assert!(final_group.members.contains(&names::DIRECT.to_string()));
     }
 
     #[test]
@@ -890,7 +937,21 @@ mod tests {
         assert!(!plan
             .rules
             .iter()
-            .any(|rule| rule.contains("ChinaDomainFallback")));
+            .any(|rule| rule.contains("ChinaDomainFallback") || rule.contains("ProxyServices")));
+        let expected = format!("MATCH,{}", names::GROUP_FINAL);
+        assert_eq!(
+            plan.rules.last().map(String::as_str),
+            Some(expected.as_str())
+        );
+        let final_group = plan
+            .groups
+            .iter()
+            .find(|group| group.name == names::GROUP_FINAL)
+            .expect("final");
+        assert_eq!(
+            final_group.members.first().map(String::as_str),
+            Some(names::GROUP_PROXY)
+        );
     }
 
     #[test]

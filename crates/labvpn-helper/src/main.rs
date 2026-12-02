@@ -56,6 +56,18 @@ fn main() {
 
 fn serve(args: &[String]) -> Result<(), String> {
     let options = parse_options(args)?;
+    let token_meta = std::fs::symlink_metadata(&options.token_file).map_err(|err| {
+        format!(
+            "读取令牌文件元信息失败（{}）：{err}",
+            options.token_file.display()
+        )
+    })?;
+    if token_meta.file_type().is_symlink() {
+        return Err(format!(
+            "拒绝读取符号链接令牌文件（{}）",
+            options.token_file.display()
+        ));
+    }
     let token = std::fs::read_to_string(&options.token_file)
         .map_err(|err| {
             format!(

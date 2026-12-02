@@ -62,15 +62,8 @@ async fn system_info(state: &AppState) -> SystemInfo {
     let ssid = tokio::task::spawn_blocking(platform::wifi_ssid)
         .await
         .unwrap_or(None);
-    let existing_vpn = {
-        let paths = state.paths.clone();
-        let campus = config.campus_vpn.clone();
-        let app = state.app.clone();
-        tokio::task::spawn_blocking(move || vpn::detect_existing(&app, &campus, &paths))
-            .await
-            .unwrap_or_default()
-    };
-
+    let existing_vpn = vpn::detect_existing(state, &config).await;
+    let vpn_status = state.vpn.status(&config.campus_vpn).await;
     let mut port_conflicts = Vec::new();
     let engine = state.engine.status().await;
     if !engine.running {
@@ -80,10 +73,19 @@ async fn system_info(state: &AppState) -> SystemInfo {
             }
         }
     }
-    if platform::port_in_use(config.campus_vpn.socks_port) && !existing_vpn.running {
+    let campus = &config.campus_vpn;
+    let managed_listener = vpn_status.state == "running" && vpn_status.pid.is_some();
+    if campus.enabled
+        && platform::port_in_use(campus.socks_port)
+        && if campus.managed {
+            !managed_listener
+        } else {
+            !existing_vpn.running
+        }
+    {
         port_conflicts.push(format!(
-            "校内 VPN 端口 127.0.0.1:{} 已被占用",
-            config.campus_vpn.socks_port
+            "校内 VPN 端口 127.0.0.1:{} 已被占用 / Campus VPN port is in use",
+            campus.socks_port
         ));
     }
 
@@ -126,24 +128,19 @@ pub async fn install_helper(state: State<'_, AppState>) -> CmdResult<OperationRe
     let port = helper::default_port();
     let workdir = state.paths.helper_workdir.clone();
     let token_file = state.paths.token_file.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         helper::install(&helper_path, &core, &token_file, &workdir, port)
     })
     .await
     .map_err(|err| CommandError::new("helper", format!("安装任务失败: {err}")))??;
-    // 等待 helper 就绪
-    for _ in 0..20 {
-        if helper::ping(port, &token).await.is_some() {
-            state.logs.info("helper", "特权 helper 已就绪");
-            return Ok(result);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    Ok(OperationResult {
-        ok: true,
-        message: "安装请求已完成，但 helper 尚未就绪，请稍后在设置页重试连接".to_string(),
-        detail: None,
-    })
+    helper::confirm_updated(port, &token).await?;
+    let version = env!("CARGO_PKG_VERSION");
+    state
+        .logs
+        .info("helper", format!("特权 helper {version} 已就绪"));
+    Ok(OperationResult::ok(format!(
+        "特权服务 {version} 已就绪 / Helper {version} is ready"
+    )))
 }
 
 /// 卸载特权 helper。
@@ -183,18 +180,16 @@ pub async fn start_helper_elevated(state: State<'_, AppState>) -> CmdResult<Oper
     let port = helper::default_port();
     let workdir = state.paths.helper_workdir.clone();
     let token_file = state.paths.token_file.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         helper::start_elevated(&helper_path, &token_file, &workdir, &core, port)
     })
     .await
     .map_err(|err| CommandError::new("helper", format!("启动任务失败: {err}")))??;
-    for _ in 0..20 {
-        if helper::ping(port, &token).await.is_some() {
-            return Ok(result);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    Ok(result)
+    helper::confirm_updated(port, &token).await?;
+    let version = env!("CARGO_PKG_VERSION");
+    Ok(OperationResult::ok(format!(
+        "特权服务 {version} 已就绪 / Helper {version} is ready"
+    )))
 }
 
 /// 设置/关闭系统代理。
@@ -238,17 +233,54 @@ pub fn clear_logs(state: State<'_, AppState>) -> OperationResult {
     OperationResult::ok("日志已清空（文件保留）")
 }
 
-/// 打开数据目录/日志目录。
+#[derive(Debug, PartialEq, Eq)]
+enum AllowedOpenTarget {
+    DirKey(&'static str),
+    GitHubHttpsUrl(String),
+}
+
+fn classify_open_target(target: &str) -> CmdResult<AllowedOpenTarget> {
+    match target {
+        "data" => Ok(AllowedOpenTarget::DirKey("data")),
+        "logs" => Ok(AllowedOpenTarget::DirKey("logs")),
+        "core" => Ok(AllowedOpenTarget::DirKey("core")),
+        _ => {
+            let parsed = tauri::Url::parse(target).map_err(|_| {
+                CommandError::new("open", "仅允许打开数据/日志/核心目录或 GitHub HTTPS 链接")
+            })?;
+            if parsed.scheme() != "https"
+                || parsed.host_str() != Some("github.com")
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(CommandError::new(
+                    "open",
+                    "仅允许打开 https://github.com 链接或应用数据/日志/核心目录",
+                ));
+            }
+            Ok(AllowedOpenTarget::GitHubHttpsUrl(parsed.to_string()))
+        }
+    }
+}
+
+/// 打开数据/日志/核心目录或受允许的 GitHub HTTPS 页面。
 #[tauri::command]
 pub fn open_path(state: State<'_, AppState>, target: String) -> CmdResult<OperationResult> {
-    let path: PathBuf = match target.as_str() {
-        "data" => state.paths.data_dir.clone(),
-        "logs" => state.paths.logs_dir.clone(),
-        "core" => state.paths.core_dir.clone(),
-        other => PathBuf::from(other),
-    };
-    platform::open_path(&path).map_err(|err| CommandError::new("open", err))?;
-    Ok(OperationResult::ok(format!("已打开 {}", path.display())))
+    match classify_open_target(&target)? {
+        AllowedOpenTarget::DirKey(key) => {
+            let path: PathBuf = match key {
+                "data" => state.paths.data_dir.clone(),
+                "logs" => state.paths.logs_dir.clone(),
+                _ => state.paths.core_dir.clone(),
+            };
+            platform::open_path(&path).map_err(|err| CommandError::new("open", err))?;
+            Ok(OperationResult::ok(format!("已打开 {}", path.display())))
+        }
+        AllowedOpenTarget::GitHubHttpsUrl(url) => {
+            platform::open_url(&url).map_err(|err| CommandError::new("open", err))?;
+            Ok(OperationResult::ok(format!("已打开 {url}")))
+        }
+    }
 }
 
 /// 导出诊断包（脱敏配置 + 日志 + 环境信息），返回文件路径。
@@ -331,4 +363,51 @@ pub async fn disable_proxy_startup() -> CmdResult<OperationResult> {
 #[tauri::command]
 pub fn open_startup_settings() -> CmdResult<()> {
     platform::open_startup_settings().map_err(|err| CommandError::new("startup", err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_path_allows_known_keys_and_clean_github_https_urls() {
+        assert_eq!(
+            classify_open_target("data").expect("data"),
+            AllowedOpenTarget::DirKey("data")
+        );
+        assert_eq!(
+            classify_open_target("logs").expect("logs"),
+            AllowedOpenTarget::DirKey("logs")
+        );
+        assert_eq!(
+            classify_open_target("core").expect("core"),
+            AllowedOpenTarget::DirKey("core")
+        );
+        assert_eq!(
+            classify_open_target("https://github.com/example/LabVPN/releases").expect("github"),
+            AllowedOpenTarget::GitHubHttpsUrl(
+                "https://github.com/example/LabVPN/releases".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn open_path_rejects_arbitrary_paths_and_unsafe_urls() {
+        for bad in [
+            "/etc/passwd",
+            "C:\\Windows\\System32\\cmd.exe",
+            "file:///tmp/evil",
+            "http://github.com/foo/bar",
+            "https://evil.com/github.com",
+            "https://user@github.com/foo/bar",
+            "https://user:pass@github.com/foo/bar",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                classify_open_target(bad).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
+    }
 }

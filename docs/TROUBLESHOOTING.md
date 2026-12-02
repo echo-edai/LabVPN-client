@@ -72,6 +72,7 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
 | 现象 | 处理 |
 |---|---|
 | 设置页提示 helper 未安装 | 点「安装特权服务」，按系统弹窗授权 |
+| 主程序已更新，设置里的特权服务还是旧版 | 主程序和系统特权服务独立更新。使用随附正确 helper 的新包，先断开 LabVPN，再到「设置 → 特权服务（TUN）」更新并确认管理员授权。完成后核对特权服务版本。 |
 | macOS 安装后仍不可用 | 检查 `/Library/LaunchDaemons/app.labvpn.helper.plist`；`launchctl print system/app.labvpn.helper` |
 | Linux 安装失败 | 需要 `pkexec`/`sudo`；AlmaLinux 可 `sudo dnf install -y polkit` |
 | Windows 每次启动都弹 UAC | 设计如此（无系统服务）；可选 `schtasks /RL HIGHEST` 自建开机任务 |
@@ -173,14 +174,19 @@ v0.1.14 起 App 每 15 秒检查一次：**KeepAlive 连续失败 3 次即自动
    ```
    - macOS：退出 Clash Verge / Shadowrocket / Surge 等；用 `scutil --proxy` 确认系统代理已关闭
    - Windows：退出 Clash for Windows / v2rayN / 其他 mihomo 客户端
-   - 新版 LabVPN 会自动避让被占用端口（日志/提示中会说明本次使用的端口），也可以
-     在「设置 → 引擎」里手动改混合端口与控制端口。
+   - 混合代理端口被占用时会明确报错。释放旧监听器，或在「设置 → 引擎」改混合端口并同步外部客户端。内部控制端口可以避让，不占用校内 SOCKS5 端口。
 2. **上次异常退出遗留核心进程**：新版启动时会自动清理（校验 PID 文件 + 进程名）。
    手动处理：`pkill -f "app.labvpn.desktop/core/config.yaml"`。
 3. **首次启动 geodata 下载慢**：v0.1.2 起 App 已内置 GeoSite.dat / geoip.metadb，不再联网下载。
 4. **权限问题**：直接模式不需要 root；TUN 模式必须先安装特权 helper（设置页）。
 
 排查顺序：日志页看 `core` 源的最后几行 → 确认端口占用 → 关闭其他代理软件 → 重试。
+
+### 校内 SOCKS5 复用
+
+`school` 出口要填原配置中 `school` 的本机 SOCKS5 监听端口，不是 `mixed-port`、控制端口或校内目标服务的端口。「测试 SOCKS5」通过只确认监听器接受无认证 SOCKS5 握手。若握手通过但校内资源不可达，再通过同一个混合端口访问你有权限的校内服务，核对日志里的校内组及实际出口。只有物理路径满足校园网检测且开启「校内自动跳过 VPN」时，才自动切成直连。
+
+若确实需要单独的服务端口转发，检查「校内 VPN → 高级 → 一条校内端口转发」是否启用、是否为托管模式、目标是否为 `IPv4:端口`、本地回环端口是否被占用。托管启动会报告具体的绑定或就绪错误；监听就绪不代表远端服务可达。若 fdu-connect 在转发不可达的 TCP 目标时退出，应从「运行日志 → 校内 VPN」核对目标状态。此转发不是普通 `school` SOCKS5 分流所必需的。
 
 ### 控制端口可用但 TUN 并未接管
 
@@ -228,7 +234,6 @@ macOS 上 `Start TUN listening error: ... add route: 1.0.0.0/8: file exists` 表
 置信度 = 各信号（校内 IP 段 / 校园内网探针 / 复旦 Wi-Fi SSID）加权比例。
 
 - 只要**任一确定性信号**命中（校内 IP、复旦 SSID、任一校园内网探针可达），置信度**至少 90%**。
-- 若通过**路由器 NAT 上网**（本机 IP 是 192.168.x 等），IP 段信号不命中，但内网探针可达时
-  仍会正确判定为「校内」并给出 ≥90% 置信度。
+- 若通过**路由器 NAT 上网**（本机 IP 是 192.168.x 等），IP 段信号不命中。确认绑定物理网卡的高权重内网探针仍可触发校内判定；绑卡不受支持时可使用手动覆盖。
 - 如果置信度低且判定为校外：检查是否有第三方 TUN（Shadowrocket/Clash Verge）劫持流量；
   LabVPN 的探针会绑定物理网卡绕过 TUN，但建议测试时只保留一个 TUN。

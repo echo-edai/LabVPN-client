@@ -22,6 +22,10 @@ dns:
   - '*.msftconnecttest.com'
   - '*.msftncsi.com'
   - +.localhost
+  - id.fudan.edu.cn
+  - stuvpn.fudan.edu.cn
+  - uis.fudan.edu.cn
+  - vpn.fudan.edu.cn
   default-nameserver:
   - 223.5.5.5
   - 119.29.29.29
@@ -43,6 +47,18 @@ dns:
     - 202.120.224.26
     +.fudanpress.com:
     - 202.120.224.26
+    id.fudan.edu.cn:
+    - 223.5.5.5
+    - 119.29.29.29
+    stuvpn.fudan.edu.cn:
+    - 223.5.5.5
+    - 119.29.29.29
+    uis.fudan.edu.cn:
+    - 223.5.5.5
+    - 119.29.29.29
+    vpn.fudan.edu.cn:
+    - 223.5.5.5
+    - 119.29.29.29
 tun:
   enable: true
   stack: mixed
@@ -106,8 +122,8 @@ proxy-groups:
 - name: 🐟 漏网之鱼
   type: select
   proxies:
-  - DIRECT
   - 🚀 代理
+  - DIRECT
 rule-providers:
   ChinaDomainFallback:
     type: file
@@ -129,11 +145,67 @@ rule-providers:
     behavior: classical
     format: yaml
     path: ./rules/lan.yaml
+  MetaAi:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-%21cn.mrs
+    path: ./rules/meta-ai.mrs
+    interval: 86400
+    proxy: DIRECT
+  MetaAnthropic:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/anthropic.mrs
+    path: ./rules/meta-anthropic.mrs
+    interval: 86400
+    proxy: DIRECT
+  MetaCn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs
+    path: ./rules/meta-cn.mrs
+    interval: 86400
+    proxy: DIRECT
+  MetaCnIp:
+    type: http
+    behavior: ipcidr
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs
+    path: ./rules/meta-cn-ip.mrs
+    interval: 86400
+    proxy: DIRECT
+  MetaNotCn:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-%21cn.mrs
+    path: ./rules/meta-not-cn.mrs
+    interval: 86400
+    proxy: DIRECT
+  MetaOpenAI:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/openai.mrs
+    path: ./rules/meta-openai.mrs
+    interval: 86400
+    proxy: DIRECT
+  ProxyServices:
+    type: file
+    behavior: classical
+    format: yaml
+    path: ./rules/proxy-services.yaml
 rules:
-- DOMAIN,stuvpn.fudan.edu.cn,DIRECT
+- DOMAIN,vpn.fudan.edu.cn,DIRECT
 - IP-CIDR,202.120.224.58/32,DIRECT,no-resolve
 - PROCESS-NAME,fdu-connect,DIRECT
 - PROCESS-NAME,fdu-connect.exe,DIRECT
+- DOMAIN,id.fudan.edu.cn,DIRECT
+- DOMAIN,stuvpn.fudan.edu.cn,DIRECT
+- DOMAIN,uis.fudan.edu.cn,DIRECT
 - PROCESS-NAME,mihomo,DIRECT
 - PROCESS-NAME,mihomo.exe,DIRECT
 - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
@@ -143,11 +215,15 @@ rules:
 - RULE-SET,FDUDomain,🎓 校内
 - DOMAIN-SUFFIX,*.lab.example.com,🐧 SSH 转发
 - DOMAIN,git.example.com,🚀 代理
+- RULE-SET,ProxyServices,🚀 代理
+- RULE-SET,MetaAnthropic,🚀 代理
+- RULE-SET,MetaOpenAI,🚀 代理
+- RULE-SET,MetaAi,🚀 代理
 - DOMAIN-SUFFIX,cn,DIRECT
 - RULE-SET,ChinaDomainFallback,DIRECT
-- GEOSITE,cn,DIRECT
-- GEOIP,CN,DIRECT,no-resolve
-- GEOSITE,geolocation-!cn,🚀 代理
+- RULE-SET,MetaCn,DIRECT
+- RULE-SET,MetaNotCn,🚀 代理
+- RULE-SET,MetaCnIp,DIRECT,no-resolve
 - MATCH,🐟 漏网之鱼
 sniffer:
   enable: true

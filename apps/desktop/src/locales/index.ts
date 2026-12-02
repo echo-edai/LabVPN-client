@@ -4,7 +4,7 @@ import { zhCN, type MessageKey } from "./zh-CN";
 
 export type { MessageKey };
 
-const dictionaries: Record<Language, Partial<Record<MessageKey, string>>> = {
+const dictionaries: Record<Language, Record<MessageKey, string>> = {
   "zh-CN": zhCN,
   "en-US": enUS,
 };

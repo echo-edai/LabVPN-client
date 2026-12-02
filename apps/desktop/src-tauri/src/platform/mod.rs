@@ -128,10 +128,18 @@ pub fn port_in_use(port: u16) -> bool {
 
 /// 普通权限核心的绑定探测；Unix 允许复用回收中的地址，仍须确认能够监听。
 pub(crate) fn probe_local_listener(port: u16) -> std::io::Result<()> {
-    let socket = tokio::net::TcpSocket::new_v4()?;
+    probe_tcp_listener(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+}
+
+/// 验证指定地址可监听；无需连接到转发后的校园服务。
+pub(crate) fn probe_tcp_listener(address: std::net::SocketAddr) -> std::io::Result<()> {
+    let socket = match address {
+        std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+        std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+    };
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
-    socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], port)))?;
+    socket.bind(address)?;
     socket.listen(1).map(drop)
 }
 
@@ -203,4 +211,24 @@ pub fn open_path(path: &std::path::Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("打开 {} 失败: {err}", path.display()))
+}
+
+/// 用系统默认浏览器打开已校验过的 HTTPS URL。
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("仅支持打开 https:// 链接".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(windows)]
+    let program = "explorer";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    let program = "open";
+    hidden_command(program)
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("打开链接失败: {err}"))
 }

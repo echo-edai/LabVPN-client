@@ -69,29 +69,24 @@ impl TrafficLine {
 pub struct EgressLine {
     /// 时间
     pub ts: i64,
-    /// 路由：direct / proxy
+    /// 探测入口：direct 为系统路由，proxy 为混合端口。
     pub route: String,
     /// 出口 IP
     pub ip: String,
-    /// 代理节点名（proxy 路由）
-    #[serde(default)]
-    pub node: Option<String>,
 }
 
-/// AI 平台 IP 暴露记录（JSONL）：某平台发生连接时，记录当时的节点与出口 IP。
+/// 核心观测到的 AI 平台出站记录，不推测远端看到的公网 IP。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AiExposureLine {
+pub struct AiRouteLine {
     /// 时间
     pub ts: i64,
     /// 命中的 AI 平台域名
     pub domain: String,
     /// 实际访问的主机名
     pub host: String,
-    /// 代理链最终节点（DIRECT 表示未走代理）
+    /// 代理链实际出站（DIRECT 表示在 mihomo 内直连）
     pub node: Option<String>,
-    /// 该节点当时的出口 IP（未知则下次补齐）
-    pub ip: Option<String>,
 }
 
 /// 返回 AI 平台匹配到的域名（最长后缀优先）。
@@ -115,20 +110,12 @@ fn ai_domain_of(host: &str, domains: &[String]) -> Option<String> {
         .max_by_key(String::len)
 }
 
-/// 从代理链中取出最终节点名（排除组名与 DIRECT）。
-fn final_node(chains: &[String]) -> Option<String> {
+/// Mihomo 的连接链从实际出站向外层代理组排列。
+fn final_node(chains: &[String]) -> Option<&str> {
     chains
-        .iter()
-        .rev()
-        .find(|chain| {
-            !chain.starts_with('🚀')
-                && !chain.starts_with('♻')
-                && !chain.starts_with('🐟')
-                && !chain.starts_with('🎓')
-                && !chain.starts_with('🐧')
-                && !chain.starts_with('🛑')
-        })
-        .cloned()
+        .first()
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
 }
 
 /// 分流类别。
@@ -157,14 +144,14 @@ impl Category {
 
 fn classify(chains: &[String]) -> Category {
     let has = |name: &str| chains.iter().any(|chain| chain == name);
-    if has(names::GROUP_CAMPUS) {
+    if final_node(chains) == Some(names::DIRECT) {
+        Category::Direct
+    } else if has(names::GROUP_CAMPUS) || has(names::PROXY_FDU) {
         Category::School
     } else if has(names::GROUP_SSH) {
         Category::Ssh
     } else if has(names::GROUP_PROXY) || has(names::GROUP_AUTO) {
         Category::Overseas
-    } else if has(names::DIRECT) {
-        Category::Direct
     } else {
         Category::Other
     }
@@ -212,7 +199,7 @@ fn cleanup(paths: &AppPaths, retention_days: u32) {
     }
 }
 
-/// 通过公网 IP 回显服务查询出口 IP（direct 或 proxy 路由）。
+/// 通过系统路由或混合端口查询 IP；结果仅适用于本次回显请求。
 async fn query_egress_ip(proxy_port: Option<u16>) -> Option<String> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
@@ -266,10 +253,8 @@ pub fn spawn(app: AppHandle) {
         let mut seen_connections: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut pending = TrafficLine::default();
-        // 最近一次代理出口 IP：用于给 AI 暴露记录精确落 IP
-        let mut latest_proxy_ip: Option<(i64, String)> = None;
-        // 节流：同一（平台, 节点, IP）每 60 秒最多记录一次
-        let mut last_ai_record: HashMap<(String, String), i64> = HashMap::new();
+        // 同一平台和出站每 60 秒最多记录一次。
+        let mut last_ai_record: HashMap<(String, Option<String>), i64> = HashMap::new();
         let mut last_egress: Option<Instant> = None;
         let mut last_write = Instant::now();
         let mut last_campus: Option<bool> = None;
@@ -287,7 +272,8 @@ pub fn spawn(app: AppHandle) {
                 .map(|status| status.on_campus)
                 .unwrap_or(false);
 
-            if state.engine.is_running().await {
+            let engine = state.engine.status().await;
+            if engine.running {
                 if let Some(api) = state.engine.api().await {
                     if let Ok(connections) = api.connections().await {
                         let now = Utc::now().timestamp();
@@ -319,41 +305,23 @@ pub fn spawn(app: AppHandle) {
                                     pending.ai_requests += 1;
                                 }
                                 // 按（平台, 节点）节流记录，节点切换会立即产生新记录
-                                let node = final_node(&connection.chains);
-                                let node_key = node.clone().unwrap_or_else(|| "DIRECT".to_string());
-                                let now_ts = Utc::now().timestamp();
-                                let key = (domain.clone(), node_key.clone());
+                                let node = final_node(&connection.chains).map(str::to_owned);
+                                let key = (domain.clone(), node.clone());
                                 let due = last_ai_record
                                     .get(&key)
-                                    .map(|ts| now_ts - *ts >= 60)
+                                    .map(|ts| now - *ts >= 60)
                                     .unwrap_or(true);
                                 if due {
-                                    // 出口 IP 过旧则立即查询一次
-                                    let fresh = match &latest_proxy_ip {
-                                        Some((ts, _)) if now_ts - *ts <= 120 => {
-                                            latest_proxy_ip.clone().map(|(_, ip)| ip)
-                                        }
-                                        _ => {
-                                            let ip =
-                                                query_egress_ip(Some(config.engine.mixed_port))
-                                                    .await;
-                                            if let Some(ip) = &ip {
-                                                latest_proxy_ip = Some((now_ts, ip.clone()));
-                                            }
-                                            ip
-                                        }
-                                    };
                                     append_line(
-                                        &day_file(&state.paths.stats_dir, "ai-exposure"),
-                                        &AiExposureLine {
-                                            ts: now_ts,
+                                        &day_file(&state.paths.stats_dir, "ai-route"),
+                                        &AiRouteLine {
+                                            ts: now,
                                             domain,
                                             host: connection.host.clone(),
-                                            node: node.clone(),
-                                            ip: fresh,
+                                            node,
                                         },
                                     );
-                                    last_ai_record.insert(key, now_ts);
+                                    last_ai_record.insert(key, now);
                                     if last_ai_record.len() > 2000 {
                                         last_ai_record.clear();
                                     }
@@ -374,39 +342,27 @@ pub fn spawn(app: AppHandle) {
                         .unwrap_or(true);
                     if egress_due {
                         last_egress = Some(Instant::now());
-                        let node = state.engine.proxy_groups().await.ok().and_then(|groups| {
-                            let proxy = groups
-                                .iter()
-                                .find(|group| group.name == names::GROUP_PROXY)?;
-                            let selected = proxy.now.clone()?;
-                            if selected == names::GROUP_AUTO {
-                                groups
-                                    .iter()
-                                    .find(|group| group.name == names::GROUP_AUTO)
-                                    .and_then(|group| group.now.clone())
-                            } else {
-                                Some(selected)
-                            }
-                        });
-                        if let Some(ip) = query_egress_ip(None).await {
+                        let (system, mixed) = tokio::join!(
+                            query_egress_ip(None),
+                            query_egress_ip(Some(engine.mixed_port)),
+                        );
+                        if let Some(ip) = system {
                             append_line(
                                 &day_file(&state.paths.stats_dir, "egress"),
                                 &EgressLine {
                                     ts: Utc::now().timestamp(),
                                     route: "direct".to_string(),
                                     ip,
-                                    node: None,
                                 },
                             );
                         }
-                        if let Some(ip) = query_egress_ip(Some(config.engine.mixed_port)).await {
+                        if let Some(ip) = mixed {
                             append_line(
                                 &day_file(&state.paths.stats_dir, "egress"),
                                 &EgressLine {
                                     ts: Utc::now().timestamp(),
                                     route: "proxy".to_string(),
                                     ip,
-                                    node,
                                 },
                             );
                         }
@@ -427,4 +383,34 @@ pub fn spawn(app: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chains(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).into()).collect()
+    }
+
+    #[test]
+    fn actual_outbound_is_first_even_under_nested_groups() {
+        let proxy = chains(&["🚀 Test node", "inner group", names::GROUP_PROXY]);
+        assert_eq!(final_node(&proxy), Some("🚀 Test node"));
+        assert_eq!(classify(&proxy), Category::Overseas);
+
+        let campus = chains(&[names::PROXY_FDU, names::GROUP_CAMPUS]);
+        assert_eq!(final_node(&campus), Some(names::PROXY_FDU));
+        assert_eq!(classify(&campus), Category::School);
+        assert_eq!(final_node(&[]), None);
+    }
+
+    #[test]
+    fn selected_direct_is_not_counted_as_proxy_traffic() {
+        for group in [names::GROUP_CAMPUS, names::GROUP_PROXY, names::GROUP_FINAL] {
+            let direct = chains(&[names::DIRECT, group]);
+            assert_eq!(final_node(&direct), Some(names::DIRECT));
+            assert_eq!(classify(&direct), Category::Direct);
+        }
+    }
 }

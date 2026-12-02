@@ -18,7 +18,8 @@ function outboundTone(outbound: string): Tone {
 export function DiagnosticsPanel({ className }: { className?: string }) {
   const t = useAppStore((state) => state.t);
   const diagnose = useAppStore((state) => state.diagnose);
-  const busy = useAppStore((state) => state.busy === "diagnose");
+  const storeBusy = useAppStore((state) => state.busy);
+  const busy = storeBusy === "diagnose";
   const [input, setInput] = useState("");
   const [result, setResult] = useState<DiagnosticsResult | null>(null);
 
@@ -44,7 +45,7 @@ export function DiagnosticsPanel({ className }: { className?: string }) {
             if (event.key === "Enter") void run();
           }}
         />
-        <Button variant="primary" onClick={() => void run()} loading={busy} icon={<Search size={14} />}>
+        <Button variant="primary" onClick={() => void run()} disabled={Boolean(storeBusy)} loading={busy} icon={<Search size={14} />}>
           {t("merge.diagnose")}
         </Button>
       </div>

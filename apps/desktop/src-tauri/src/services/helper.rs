@@ -13,9 +13,15 @@ use crate::error::{CmdResult, CommandError};
 const IPC_TIMEOUT: Duration = Duration::from_secs(90);
 /// ping 超时
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 读取令牌文件。
+/// 读取令牌文件（拒绝符号链接）。
 pub fn read_token(token_file: &Path) -> CmdResult<String> {
+    let metadata = std::fs::symlink_metadata(token_file)
+        .map_err(|err| CommandError::new("helper", format!("读取 helper 令牌失败: {err}")))?;
+    if metadata.file_type().is_symlink() {
+        return Err(CommandError::new("helper", "拒绝读取符号链接 helper 令牌"));
+    }
     let token = std::fs::read_to_string(token_file)
         .map_err(|err| CommandError::new("helper", format!("读取 helper 令牌失败: {err}")))?
         .trim()
@@ -26,9 +32,12 @@ pub fn read_token(token_file: &Path) -> CmdResult<String> {
     Ok(token)
 }
 
-/// 确保令牌文件存在（0600），返回令牌。
+/// 确保令牌文件存在（0600，原子写入并拒绝跟随符号链接），返回令牌。
 pub fn ensure_token(token_file: &Path) -> CmdResult<String> {
-    if token_file.exists() {
+    if let Ok(metadata) = std::fs::symlink_metadata(token_file) {
+        if metadata.file_type().is_symlink() {
+            return Err(CommandError::new("helper", "helper 令牌路径不能为符号链接"));
+        }
         if let Ok(token) = read_token(token_file) {
             return Ok(token);
         }
@@ -37,12 +46,9 @@ pub fn ensure_token(token_file: &Path) -> CmdResult<String> {
         std::fs::create_dir_all(parent)?;
     }
     let token = crate::services::secrets::random_hex(32);
-    std::fs::write(token_file, &token)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(token_file, std::fs::Permissions::from_mode(0o600));
-    }
+    let tmp = token_file.with_extension("tmp");
+    crate::services::engine::write_private_file(&tmp, token.as_bytes(), true)?;
+    std::fs::rename(&tmp, token_file)?;
     Ok(token)
 }
 
@@ -105,6 +111,46 @@ pub async fn ping(port: u16, token: &str) -> Option<Response> {
     request_with_timeout(port, token, Command::Ping, PING_TIMEOUT)
         .await
         .ok()
+}
+
+fn matches_app_version(response: &Response) -> bool {
+    response.helper_version == env!("CARGO_PKG_VERSION")
+        && labvpn_core::ipc::is_compatible(response.protocol_version)
+}
+
+/// 旧服务可能在替换期间仍能响应，必须读到与主程序匹配的版本及协议。
+pub async fn confirm_updated(port: u16, token: &str) -> CmdResult<()> {
+    let mut previous = None;
+    let result = tokio::time::timeout(UPDATE_TIMEOUT, async {
+        loop {
+            if let Some(response) = ping(port, token).await {
+                if matches_app_version(&response) {
+                    break;
+                }
+                previous = Some(response);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await;
+    result.map_err(|_| {
+        let version = env!("CARGO_PKG_VERSION");
+        let protocol = labvpn_core::ipc::PROTOCOL_VERSION;
+        if let Some(response) = previous {
+            CommandError::new(
+                "helper_version",
+                format!(
+                    "特权服务更新未确认：需要 {version}（协议 {protocol}），收到 {}（协议 {}）/ Helper version or protocol mismatch",
+                    response.helper_version, response.protocol_version,
+                ),
+            )
+        } else {
+            CommandError::new(
+                "helper",
+                format!("未收到特权服务 {version} 的响应 / No response from the updated helper"),
+            )
+        }
+    })
 }
 
 /// 停止必须确认核心已退出，避免把 IPC 成功误当作清理成功。
@@ -339,6 +385,20 @@ pub fn default_port() -> u16 {
 mod tests {
     use super::*;
     use labvpn_core::ipc::CoreStatus;
+
+    #[test]
+    fn verifies_both_helper_version_and_protocol_after_update() {
+        let expected = Response::success();
+        assert!(matches_app_version(&expected));
+        assert!(!matches_app_version(&Response {
+            helper_version: "0.1.19".into(),
+            ..expected.clone()
+        }));
+        assert!(!matches_app_version(&Response {
+            protocol_version: 0,
+            ..expected
+        }));
+    }
 
     // 独立回环端口模拟协议，不访问本机特权服务。
     async fn stop_result(response: Response) -> CmdResult<()> {

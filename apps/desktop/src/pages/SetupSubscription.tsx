@@ -233,9 +233,11 @@ export function SetupSubscription() {
         </Button>
         <Button
           variant="primary"
+          loading={busy === "save"}
+          disabled={Boolean(busy)}
           onClick={async () => {
-            await persistSubscriptionPrefs();
-            navigate(ROUTES.dashboard);
+            const ok = await persistSubscriptionPrefs();
+            if (ok) navigate(ROUTES.dashboard);
           }}
         >
           {t("common.save")}

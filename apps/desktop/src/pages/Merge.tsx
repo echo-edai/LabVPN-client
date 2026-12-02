@@ -36,6 +36,7 @@ import {
 } from "@/components/ui";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
+import { mergeUniqueEntries, parseEntryList } from "@/lib/format";
 import type { AppConfig, ImportedRuleProfile, RoutingPreset } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
@@ -82,7 +83,12 @@ export function Merge() {
     setEnhancedRules(config.routing.enhancedRules);
     setHighPriority(config.routing.customRulesHighPriority);
     setCustomRules(config.routing.customRules.join("\n"));
-    setExtraDomains(config.routing.extraCampusDomains.join("\n"));
+    setExtraDomains(
+      mergeUniqueEntries(
+        config.routing.extraCampusDomains,
+        config.campusVpn.customProxyDomains,
+      ).join(", "),
+    );
     setNodeMode(config.nodeSelection.mode);
     setNodeSelected(config.nodeSelection.selected ?? "");
     setNodeTestUrl(config.nodeSelection.testUrl);
@@ -97,8 +103,13 @@ export function Merge() {
 
   const buildDraft = () => {
     if (!config) return null;
+    const syncedCampusDomains = parseEntryList(extraDomains);
     return {
       ...config,
+      campusVpn: {
+        ...config.campusVpn,
+        customProxyDomains: syncedCampusDomains,
+      },
       nodeSelection: {
         mode: nodeMode,
         selected: nodeSelected.trim() ? nodeSelected.trim() : null,
@@ -118,10 +129,7 @@ export function Merge() {
           .split("\n")
           .map((line) => line.trim())
           .filter(Boolean),
-        extraCampusDomains: extraDomains
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean),
+        extraCampusDomains: syncedCampusDomains,
       },
     };
   };
@@ -172,7 +180,13 @@ export function Merge() {
   if (!config) return null;
 
   const subscriptionConfigured = config.subscription.enabled && Boolean(config.subscription.url);
-  const vpnConfigured = config.campusVpn.enabled && Boolean(config.campusVpn.username);
+  const vpnConfigured =
+    config.campusVpn.enabled &&
+    (!config.campusVpn.managed
+      ? config.campusVpn.socksPort > 0
+      : config.campusVpn.protocol === "atrust"
+        ? Boolean(config.campusVpn.server.trim())
+        : Boolean(config.campusVpn.username.trim()));
   const sshConfigured =
     config.sshProxy.enabled && config.sshProxy.routes.some((route) => route.value.trim());
 
@@ -214,7 +228,11 @@ export function Merge() {
             title: t("dashboard.vpnCard"),
             icon: GraduationCap,
             ok: vpnConfigured,
-            detail: vpnConfigured ? `SOCKS :${config.campusVpn.socksPort}` : t("common.notConfigured"),
+            detail: vpnConfigured
+              ? config.campusVpn.managed
+                ? `${config.campusVpn.protocol === "atrust" ? "aTrust" : "EasyConnect"} · SOCKS :${config.campusVpn.socksPort}`
+                : `SOCKS :${config.campusVpn.socksPort}`
+              : t("common.notConfigured"),
             to: ROUTES.setupCampus,
           },
           {
@@ -373,10 +391,10 @@ export function Merge() {
               />
             </div>
             <div className="mt-4">
-              <Field label={t("merge.extraDomains")} hint="每行一个域名，会同时写入 mihomo 校内规则与 RVPN 强制代理">
+              <Field label={t("merge.extraDomains")} hint={t("setupCampus.extraDomainsHint")}>
                 <TextInput
-                  value={extraDomains.replaceAll("\n", ", ")}
-                  onChange={(event) => setExtraDomains(event.target.value.replaceAll(",", "\n"))}
+                  value={extraDomains}
+                  onChange={(event) => setExtraDomains(event.target.value)}
                   className="font-mono text-[12px]"
                   placeholder="science.org, nature.com"
                 />

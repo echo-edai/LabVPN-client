@@ -18,8 +18,8 @@
 | 目标 | 出口 | 说明 |
 |---|---|---|
 | `10.0.0.0/8` 及校内域名 | 校内 VPN（fdu-connect） | 校内域名默认 `*.fudan.edu.cn`、`fducslg.com`、`fduhole.com` |
-| 中国大陆域名/IP | 直连 DIRECT | 基于 GEOSITE/GEOIP 及 ChinaDomain/ChinaIP 规则集 |
-| 国外域名/IP | 订阅节点 | 默认走「自动选择」，可手动指定 |
+| 中国大陆域名/IP | 直连 DIRECT | 内置国内域名 + MetaCubeX `geosite:cn` / `geoip:cn` |
+| 国外域名/IP、AI 服务 | 订阅节点 | 内置服务清单立即生效；MetaCubeX `geolocation-!cn` 与 `category-ai-!cn` 补全。未收录流量默认走订阅 |
 | 用户指定的公网 IP/域名 | SSH 出站代理 | 第三页配置的服务器作为代理出口 |
 | 校内网环境 | 全部直连、**不启动** VPN | 自动检测，可手动覆盖 |
 

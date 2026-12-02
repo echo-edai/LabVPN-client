@@ -7,11 +7,11 @@ use chrono::{Local, TimeZone};
 use tauri::State;
 
 use crate::dto::{
-    AiDomainSeries, AiExposureData, AiExposureRecord, AiIpSegment, AnalyticsData, CampusPointDto,
-    CategoryBytes, CategoryTotals, EgressSampleDto, TrafficBucketDto,
+    AiDomainSeries, AiExposureData, AiExposureRecord, AiRouteSegment, AnalyticsData,
+    CampusPointDto, CategoryBytes, CategoryTotals, EgressSampleDto, TrafficBucketDto,
 };
 use crate::error::CmdResult;
-use crate::services::stats::{AiExposureLine, EgressLine, TrafficLine};
+use crate::services::stats::{AiRouteLine, EgressLine, TrafficLine};
 use crate::state::AppState;
 
 fn read_jsonl<T: serde::de::DeserializeOwned>(dir: &Path, prefix: &str, since_day: i64) -> Vec<T> {
@@ -132,7 +132,6 @@ pub fn get_analytics(
             ts: line.ts,
             route: line.route.clone(),
             ip: line.ip.clone(),
-            node: line.node.clone(),
         })
         .collect();
     egress_list.sort_by_key(|line| line.ts);
@@ -181,7 +180,7 @@ pub fn set_ai_domains(state: State<'_, AppState>, domains: Vec<String>) -> CmdRe
     Ok(normalized)
 }
 
-/// AI 平台 IP 暴露历史（按平台分组，记录节点与出口 IP 变化）。
+/// AI 平台出站历史（仅使用核心观测到的连接链）。
 #[tauri::command]
 pub fn get_ai_exposure(
     state: State<'_, AppState>,
@@ -194,12 +193,11 @@ pub fn get_ai_exposure(
         "30d" => now - 30 * 86_400,
         _ => now - 86_400,
     };
-    let lines: Vec<AiExposureLine> = read_jsonl(&state.paths.stats_dir, "ai-exposure", since);
+    let lines: Vec<AiRouteLine> = read_jsonl(&state.paths.stats_dir, "ai-route", since);
     let config_domains = state.config_snapshot().analytics.ai_domains;
 
     // 平台 → 记录（按时间正序）
-    let mut grouped: std::collections::BTreeMap<String, Vec<AiExposureLine>> =
-        std::collections::BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<AiRouteLine>> = BTreeMap::new();
     for line in lines.iter().filter(|line| line.ts >= since) {
         grouped
             .entry(line.domain.clone())
@@ -221,16 +219,16 @@ pub fn get_ai_exposure(
         .map(|domain| {
             let mut items = grouped.get(domain).cloned().unwrap_or_default();
             items.sort_by_key(|item| item.ts);
-            let mut segments: Vec<AiIpSegment> = Vec::new();
+            let mut segments: Vec<AiRouteSegment> = Vec::new();
             for item in &items {
-                let ip = item.ip.clone().unwrap_or_else(|| "未知".to_string());
                 match segments.last_mut() {
-                    Some(segment) if segment.ip == ip && segment.node == item.node => {
+                    Some(segment)
+                        if segment.node == item.node && item.ts - segment.last_ts <= 120 =>
+                    {
                         segment.last_ts = item.ts;
                         segment.count += 1;
                     }
-                    _ => segments.push(AiIpSegment {
-                        ip,
+                    _ => segments.push(AiRouteSegment {
                         node: item.node.clone(),
                         first_ts: item.ts,
                         last_ts: item.ts,
@@ -244,7 +242,6 @@ pub fn get_ai_exposure(
                 .take(200)
                 .map(|item| AiExposureRecord {
                     ts: item.ts,
-                    ip: item.ip.clone(),
                     node: item.node.clone(),
                     host: item.host.clone(),
                 })

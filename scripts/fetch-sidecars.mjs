@@ -6,6 +6,8 @@
  *   node scripts/fetch-sidecars.mjs                 # mihomo + fdu-connect（自动查找/编译）
  *   node scripts/fetch-sidecars.mjs --force         # 强制重新下载 mihomo
  *   node scripts/fetch-sidecars.mjs --helper        # 额外编译 labvpn-helper
+ *   node scripts/fetch-sidecars.mjs --helper-only   # 只编译 labvpn-helper，不更新其他 sidecar
+ *   node scripts/fetch-sidecars.mjs --check-helper  # 打包前校验 helper 版本
  *   node scripts/fetch-sidecars.mjs --require-fdu   # fdu-connect 缺失时失败（Release 用）
  *
  * 产物（每个都同时存在带/不带 .exe 两个文件名，满足跨平台资源映射）：
@@ -15,14 +17,12 @@
  *   binaries/wintun.dll             Windows TUN 依赖
  *
  * 安全/合规要点：
- * - fdu-connect 以独立进程使用；**源码经本地补丁修改**（见 vendor/fdu-connect/PATCH.md），
- *   完整修改后源码随仓库提供（AGPL-3.0），许可证与 NOTICE 随 App 打包；
- *   本脚本优先用 vendor/ 下的源码编译，并记录基线 commit 与补丁信息。
+ * - 固定上游 commit，应用桌面认证补丁。发布时附带与二进制一致的 AGPL 源码。
  * - 脚本不写入任何用户凭据。
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,10 +37,11 @@ const RELEASE_BASE = `https://github.com/MetaCubeX/mihomo/releases/download/${MI
 
 /** fdu-connect 构建基准（AGPL-3.0） */
 const FDU_REPO = "AkiraSalvare/fdu-connect";
-const FDU_COMMIT = "a904877f0eda0c7b1d7933ad6e80d5e8d3ffd584";
-/** 本地补丁版源码（优先编译；见 vendor/fdu-connect/PATCH.md） */
-const FDU_VENDOR_DIR = join(ROOT, "vendor", "fdu-connect");
-const FDU_PATCH = "robust-socks.patch";
+const FDU_COMMIT = "1cc606fb7a7655328a65eae678f9f9b6e22637bf";
+const FDU_BUILD_ID = `${FDU_COMMIT.slice(0, 12)}-labvpn-a1`;
+const FDU_PATCH = join(ROOT, "scripts", "fdu-connect.patch");
+const FDU_WORK = join(ROOT, "work", "sidecars");
+const FDU_ARCHIVE = join(FDU_WORK, `fdu-connect-source-${FDU_BUILD_ID}.tar.gz`);
 
 const args = process.argv.slice(2);
 const force = args.includes("--force");
@@ -241,134 +242,109 @@ async function fetchWintun() {
   log("✅ wintun.dll 就绪");
 }
 
-/** 在常见位置查找用户已安装的 fdu-connect。 */
-function findInstalledFduConnect() {
-  const names = isWindows ? ["fdu-connect.exe"] : ["fdu-connect"];
-  const home = process.env.HOME || process.env.USERPROFILE || "";
-  const candidates = [];
-  for (const name of names) {
-    if (process.env.FDU_CONNECT_BIN) candidates.push(process.env.FDU_CONNECT_BIN);
-    candidates.push(join(BIN_DIR, name));
-    candidates.push(join(home, "LocalDocuments", "fdu-connect", name));
-    candidates.push(join(home, ".local", "bin", name));
-    candidates.push("C:\\Program Files\\fdu-connect\\" + name);
-    candidates.push("/usr/local/bin/fdu-connect");
-    candidates.push("/opt/fdu-connect/fdu-connect");
+function bundledFduVersion(binary) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(
+    ([key]) => !key.toUpperCase().startsWith("FDU_CONNECT_"),
+  ));
+  try {
+    return execFileSync(binary, ["--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 4000,
+      env,
+    }).trim();
+  } catch (error) {
+    return String(error.code ?? error.status ?? "unknown");
   }
-  for (const candidate of candidates) {
-    try {
-      if (candidate && existsSync(candidate) && statSync(candidate).size > 0) {
-        return candidate;
-      }
-    } catch {
-      // ignore
+}
+
+function fetchFduConnect() {
+  const name = isWindows ? "fdu-connect.exe" : "fdu-connect";
+  if (!force && !requireFdu && bundledFduVersion(join(BIN_DIR, name)).endsWith(`-${FDU_BUILD_ID}`)) {
+    log(`fdu-connect ${FDU_BUILD_ID} 已就绪`);
+    return true;
+  }
+  if (!commandExists("go")) {
+    if (requireFdu) fail("内置 fdu-connect 需要 Go 1.25.6 或以上");
+    log("缺少 Go 工具链，保留本机已有 fdu-connect；托管 aTrust 需要内置版本。");
+    for (const file of ["fdu-connect", "fdu-connect.exe"]) {
+      const target = join(BIN_DIR, file);
+      if (!existsSync(target)) writeFileSync(target, "");
     }
+    return false;
   }
-  return null;
-}
 
-/** 编译 vendor/ 下的本地补丁版 fdu-connect（首选；需要 Go 1.24/1.25）。 */
-function buildFduConnectFromVendor() {
-  const vendorSource = join(FDU_VENDOR_DIR, "main.go");
-  if (!existsSync(vendorSource)) {
-    return null;
-  }
-  if (!commandExists("go")) {
-    log("未找到 Go 工具链，跳过 vendor 版 fdu-connect 编译");
-    return null;
-  }
-  const output = join(tmpdir(), isWindows ? "fdu-connect-vendor.exe" : "fdu-connect-vendor");
-  log(`编译本地补丁版 fdu-connect（基线 ${FDU_COMMIT.slice(0, 12)} + ${FDU_PATCH}）…`);
+  mkdirSync(FDU_WORK, { recursive: true });
+  const work = mkdtempSync(join(FDU_WORK, "fdu-build-"));
+  const source = join(work, "fdu-connect");
+  const binary = join(work, "bin", name);
   try {
-    exec("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", output, "."], {
-      cwd: FDU_VENDOR_DIR,
-    });
-    return output;
-  } catch (error) {
-    log(`编译 vendor 版失败：${error && error.message ? error.message : error}`);
-    return null;
+    mkdirSync(dirname(binary));
+    exec("git", ["init", "--quiet", source]);
+    const reference = join(ROOT, "ref", "fdu-connect");
+    const origin = existsSync(join(reference, ".git")) ? reference : `https://github.com/${FDU_REPO}.git`;
+    exec("git", ["-C", source, "fetch", "--quiet", "--depth=1", origin, FDU_COMMIT]);
+    exec("git", ["-C", source, "-c", "core.autocrlf=false", "checkout", "--quiet", "--detach", "FETCH_HEAD"]);
+    exec("git", ["-C", source, "apply", FDU_PATCH]);
+    exec("go", [
+      "build", "-mod=readonly", "-trimpath", "-ldflags", `-s -w -X main.CommitID=${FDU_BUILD_ID}`,
+      "-o", binary, ".",
+    ], { cwd: source });
+    const version = bundledFduVersion(binary);
+    if (!version.endsWith(`-${FDU_BUILD_ID}`)) {
+      throw new Error(`无法核验新 fdu-connect 的构建版本（${version}）`);
+    }
+    if (requireFdu || existsSync(FDU_ARCHIVE)) {
+      exec("tar", ["-czf", FDU_ARCHIVE, "--exclude=.git", "-C", work, "fdu-connect"]);
+    }
+    installSidecar("fdu-connect", binary);
+    return true;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
-}
-
-/** 从固定 commit 编译上游 fdu-connect（无 Go/patch 源码时的兜底）。 */
-function buildFduConnectFromSource() {
-  if (!commandExists("go")) {
-    return null;
-  }
-  const workDir = join(tmpdir(), `fdu-connect-${Date.now()}`);
-  mkdirSync(workDir, { recursive: true });
-  log(`编译 fdu-connect（commit ${FDU_COMMIT.slice(0, 12)}）…`);
-  try {
-    exec("git", [
-      "clone",
-      "--filter=blob:none",
-      `https://github.com/${FDU_REPO}.git`,
-      workDir,
-    ]);
-    exec("git", ["-C", workDir, "checkout", "--detach", FDU_COMMIT]);
-    const output = join(workDir, isWindows ? "fdu-connect.exe" : "fdu-connect");
-    exec("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", output, "."], {
-      cwd: workDir,
-    });
-    return output;
-  } catch (error) {
-    log(`从源码编译失败：${error && error.message ? error.message : error}`);
-    return null;
-  }
-}
-
-async function fetchFduConnect() {
-  const realPath = join(BIN_DIR, isWindows ? "fdu-connect.exe" : "fdu-connect");
-  if (existsSync(realPath) && statSync(realPath).size > 0 && !force) {
-    log("fdu-connect 已就绪，跳过（--force 可重新准备）");
-    return;
-  }
-  const patched = buildFduConnectFromVendor();
-  if (patched) {
-    installSidecar("fdu-connect", patched);
-    log(`✅ 已编译本地补丁版 fdu-connect（${FDU_PATCH}）`);
-    return;
-  }
-  const installed = findInstalledFduConnect();
-  if (installed) {
-    log(`⚠️ 使用本机已有 fdu-connect（可能不含补丁）：${installed}`);
-    installSidecar("fdu-connect", installed);
-    return;
-  }
-  const built = buildFduConnectFromSource();
-  if (built) {
-    installSidecar("fdu-connect", built);
-    log(`✅ 已从源码编译 fdu-connect（commit ${FDU_COMMIT.slice(0, 12)}）`);
-    return;
-  }
-  if (requireFdu) {
-    fail("未找到 fdu-connect：请安装 Go 工具链（CI）或设置 FDU_CONNECT_BIN 指向现有二进制");
-  }
-  log("⚠️ 未找到 fdu-connect，写入空占位（校内 VPN 功能不可用）");
-  installSidecar("fdu-connect", null, { placeholder: true });
 }
 
 function buildHelper() {
-  const releaseName = isWindows ? "labvpn-helper.exe" : "labvpn-helper";
-  const release = join(ROOT, "target", "release", releaseName);
   log("编译 labvpn-helper（release）…");
-  exec("cargo", ["build", "-p", "labvpn-helper", "--release"], { cwd: ROOT });
-  if (!existsSync(release)) fail(`找不到编译产物：${release}`);
-  installSidecar("labvpn-helper", release);
+  const output = exec(
+    "cargo",
+    ["build", "--locked", "-p", "labvpn-helper", "--release", "--message-format=json-render-diagnostics"],
+    { cwd: ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], maxBuffer: 16 * 1024 * 1024 },
+  );
+  // 从 Cargo 实际产物取路径，兼容自定义 CARGO_TARGET_DIR 与目标三元组目录。
+  const executable = output.trim().split(/\r?\n/).map((line) => JSON.parse(line)).find(
+    (event) => event.reason === "compiler-artifact" && event.target.name === "labvpn-helper" && event.executable,
+  )?.executable;
+  if (!executable) throw new Error("Cargo 没有返回 labvpn-helper 可执行文件");
+  checkHelper(executable);
+  installSidecar("labvpn-helper", executable);
 }
 
-function writeManifest() {
+function checkHelper(path = join(BIN_DIR, isWindows ? "labvpn-helper.exe" : "labvpn-helper")) {
+  const { version } = JSON.parse(readFileSync(join(BIN_DIR, "..", "tauri.conf.json"), "utf8"));
+  let actual;
+  try {
+    actual = execFileSync(path, ["--version"], { encoding: "utf8", timeout: 5000 }).trim();
+  } catch (error) {
+    throw new Error(`无法核验 labvpn-helper（${error.code ?? error.status ?? "unknown"}）；请运行 node scripts/fetch-sidecars.mjs --helper-only`);
+  }
+  const expected = `labvpn-helper ${version}`;
+  if (actual !== expected) {
+    throw new Error(`主程序与 helper 版本不一致：预期 ${expected}，实际 ${actual}。请运行 node scripts/fetch-sidecars.mjs --helper-only`);
+  }
+  log(`已核验 ${expected}`);
+}
+
+function writeManifest(fduBuilt) {
   const manifest = {
     mihomo: MIHOMO_VERSION,
     wintun: isWindows ? WINTUN_VERSION : null,
-    fduConnect: {
+    fduConnect: fduBuilt ? {
       repo: FDU_REPO,
       commit: FDU_COMMIT,
+      build: FDU_BUILD_ID,
       license: "AGPL-3.0",
-      patched: true,
-      patch: FDU_PATCH,
-      patchDescription: "cancelable gVisor handshake + SOCKS5 graceful reply, see vendor/fdu-connect/PATCH.md",
-    },
+    } : null,
     platform: process.platform,
     arch: process.arch,
     fetchedAt: new Date().toISOString(),
@@ -377,14 +353,17 @@ function writeManifest() {
 }
 
 async function main() {
+  if (args.includes("--check-helper")) return checkHelper();
+  if (args.includes("--helper-only")) return buildHelper();
   log(`平台：${process.platform}/${process.arch}`);
   mkdirSync(BIN_DIR, { recursive: true });
+  if (args.includes("--fdu-only")) return fetchFduConnect();
   await fetchMihomo();
   await fetchWintun();
   await fetchGeoData();
-  await fetchFduConnect();
+  const fduBuilt = fetchFduConnect();
   if (withHelper) buildHelper();
-  writeManifest();
+  writeManifest(fduBuilt);
   log("完成 ✅");
 }
 

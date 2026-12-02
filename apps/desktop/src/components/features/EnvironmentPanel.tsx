@@ -2,9 +2,17 @@ import { Activity, ExternalLink, Power, ScanLine, ShieldCheck } from "lucide-rea
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { Badge, Button, Card, CardHeader, TextInput } from "@/components/ui";
-import { api } from "@/lib/ipc";
+import { api, IpcError } from "@/lib/ipc";
 import type { EnvironmentReport } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
+
+function formatIpcError(error: unknown): string {
+  if (error instanceof IpcError) {
+    return error.detail ? `${error.message} (${error.detail})` : error.message;
+  }
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
 
 export function EnvironmentPanel() {
   const t = useAppStore((state) => state.t);
@@ -32,7 +40,7 @@ export function EnvironmentPanel() {
       if (alive.current && network) setNetworkCheckedAt(result.checkedAt);
       if (alive.current) setReport((previous) => (network ? result : { ...result, checks: previous?.checks ?? [] }));
     } catch (error) {
-      if (alive.current) setMessage(String(error));
+      if (alive.current) setMessage(formatIpcError(error));
     } finally {
       inFlight.current = false;
       if (alive.current) setWorking("");
@@ -65,7 +73,7 @@ export function EnvironmentPanel() {
         if (outcome && typeof outcome === "object" && "message" in outcome) setMessage(String(outcome.message));
       }
     } catch (error) {
-      if (alive.current) setMessage(String(error));
+      if (alive.current) setMessage(formatIpcError(error));
     } finally {
       inFlight.current = false;
       if (alive.current) setWorking("");

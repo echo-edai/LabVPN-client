@@ -1,4 +1,5 @@
 import { ScrollText } from "lucide-react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 
 import { Card, CardHeader, EmptyState } from "@/components/ui";
@@ -15,7 +16,7 @@ const levelClass: Record<string, string> = {
 export function RecentLogs({ limit = 7 }: { limit?: number }) {
   const logs = useAppStore((state) => state.logs);
   const t = useAppStore((state) => state.t);
-  const recent = [...logs].slice(-limit).reverse();
+  const recent = useMemo(() => logs.slice(-limit).reverse(), [logs, limit]);
 
   return (
     <Card>

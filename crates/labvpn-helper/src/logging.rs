@@ -34,7 +34,14 @@ fn write(level: &str, message: &str) {
     );
     eprint!("{line}");
     if let Some(path) = LOG_PATH.get() {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut file) = options.open(path) {
             let _ = file.write_all(line.as_bytes());
         }
     }

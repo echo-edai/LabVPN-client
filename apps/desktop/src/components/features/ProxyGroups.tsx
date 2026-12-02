@@ -23,7 +23,8 @@ export function ProxyGroups({ limit }: { limit?: number }) {
   const running = useAppStore((state) => state.engine?.running ?? false);
   const selectProxy = useAppStore((state) => state.selectProxy);
   const testDelay = useAppStore((state) => state.testProxyDelay);
-  const testing = useAppStore((state) => state.busy === "delay");
+  const busy = useAppStore((state) => state.busy);
+  const testing = busy === "delay";
 
   // mihomo 内置的 GLOBAL 组仅在 global 模式下使用，规则模式不参与分流，隐藏避免误解
   const usable = groups.filter((group) => group.name !== "GLOBAL");
@@ -36,7 +37,7 @@ export function ProxyGroups({ limit }: { limit?: number }) {
         subtitle={`${usable.length} groups`}
         icon={<Network size={15} />}
         actions={
-          <Button size="sm" variant="ghost" icon={<Zap size={12} />} loading={testing} onClick={() => void testDelay()}>
+          <Button size="sm" variant="ghost" icon={<Zap size={12} />} disabled={Boolean(busy)} loading={testing} onClick={() => void testDelay()}>
             {t("common.test")}
           </Button>
         }

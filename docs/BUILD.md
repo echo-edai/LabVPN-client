@@ -75,11 +75,11 @@ FDU_CONNECT_BIN=~/LocalDocuments/fdu-connect/fdu-connect node scripts/fetch-side
 ### 2.3 labvpn-helper（TUN 模式特权服务）
 
 ```bash
-cargo build -p labvpn-helper --release
-cp target/release/labvpn-helper apps/desktop/src-tauri/binaries/labvpn-helper
+node scripts/fetch-sidecars.mjs --helper-only
+node scripts/fetch-sidecars.mjs --check-helper
 ```
 
-`scripts/fetch-sidecars.mjs --helper` 会自动完成以上两步。
+`--helper-only` 从 Cargo 的构建结果定位 helper，支持自定义 `CARGO_TARGET_DIR`，不刷新其他 sidecar。`--helper` 则会连同其他 sidecar 一起准备。Tauri 打包前会核对 helper 与主程序的版本，缺少或不匹配时停止打包。
 
 ## 3. 开发模式
 

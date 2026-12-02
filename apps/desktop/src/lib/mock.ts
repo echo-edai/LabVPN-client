@@ -6,7 +6,7 @@
  * 2. 让截图/自动化测试无需启动 Rust 侧；
  * 3. 前端所有命令都必须在这里有对应实现，保证接口契约清晰。
  */
-import { GROUP, SECRET_KEYS } from "@/lib/constants";
+import { campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
 import type {
   AiDomainSeries,
   AiExposureData,
@@ -17,6 +17,7 @@ import type {
   ConfigEnvelope,
   CoreInfo,
   DiagnosticsResult,
+  EgressSampleDto,
   EngineStatus,
   ExistingVpn,
   ImportedRulesStatus,
@@ -31,6 +32,7 @@ import type {
   SubscriptionInfo,
   SystemInfo,
   TrafficPoint,
+  VpnLogAnalysis,
   VpnStatus,
   VpnTestResult,
   ConnectOutcome,
@@ -44,7 +46,7 @@ const now = () => new Date().toISOString();
 
 function defaultConfig(): AppConfig {
   return {
-    version: 1,
+    version: 3,
     subscription: {
       enabled: true,
       url: "https://sub.example.com/api?token=DEMO-TOKEN",
@@ -66,14 +68,16 @@ function defaultConfig(): AppConfig {
     campusVpn: {
       enabled: true,
       managed: true,
+      protocol: "atrust",
+      loginDomain: "",
       username: "21300000000",
       passwordRef: SECRET_KEYS.campusPassword,
       totpSecretRef: null,
-      server: "stuvpn.fudan.edu.cn",
+      server: "vpn.fudan.edu.cn",
       port: 443,
-      serverIpOverride: "202.120.224.58",
+      serverIpOverride: null,
       socksPort: 11080,
-      binaryPath: "/Users/lab/LocalDocuments/fdu-connect/fdu-connect",
+      binaryPath: null,
       extraArgs: [],
       autoDetectCampus: true,
       skipWhenOnCampus: true,
@@ -91,6 +95,7 @@ function defaultConfig(): AppConfig {
       disableFduDns: false,
       keepaliveHost: "223.5.5.5",
       keepalivePort: 53,
+      portForwarding: null,
     },
     sshProxy: {
       enabled: true,
@@ -171,6 +176,7 @@ function defaultConfig(): AppConfig {
 
 let config = defaultConfig();
 let runningRouting = config.routing;
+let mockAtrustSessionCached = true;
 
 const campusStatus = (): CampusStatus => ({
   onCampus: true,
@@ -219,7 +225,7 @@ const presets: PresetInfo[] = [
   {
     id: "smart",
     label: "智能分流",
-    description: "校内走 VPN、国内直连、国外走订阅，自动处理 SSH",
+    description: "校内走 VPN、国内直连、国外与 AI 走订阅。未收录流量默认走订阅，避免直连暴露地址",
     recommended: true,
     chinaDirect: true,
     adblock: false,
@@ -235,7 +241,7 @@ const presets: PresetInfo[] = [
   {
     id: "strict",
     label: "严格分流",
-    description: "开启广告拦截，国内域名与 IP 直连，其余全部走订阅",
+    description: "开启广告拦截。国内域名与 IP 直连，AI 与其余流量走订阅",
     recommended: false,
     chinaDirect: true,
     adblock: true,
@@ -282,7 +288,7 @@ let logs: LogEntry[] = [
     ts: "19:41:07",
     level: "warn",
     source: "core",
-    message: "已启用 geo 规则：首次运行需下载 geosite/geoip 数据（约 20MB）",
+    message: "已预制全面分流：AI 与常见国外服务立即走订阅。MetaCubeX 规则集每日从镜像更新，不依赖 geosite.dat",
   },
   { id: 8, ts: "19:42:11", level: "info", source: "vpn", message: "KeepAlive: OK" },
   { id: 9, ts: "19:45:30", level: "info", source: "subscription", message: "订阅已更新：68 个节点，12 个代理组" },
@@ -360,8 +366,14 @@ const coreInfo = (): CoreInfo => ({
 
 const validation = (): ValidationIssue[] => {
   const issues: ValidationIssue[] = [];
-  if (config.campusVpn.enabled && !config.campusVpn.username.trim()) {
-    issues.push({ field: "campusVpn.username", level: "error", message: "请填写复旦上网账号" });
+  if (config.campusVpn.enabled && config.campusVpn.managed) {
+    if (config.campusVpn.protocol === "atrust") {
+      if (!config.campusVpn.server.trim()) {
+        issues.push({ field: "campusVpn.server", level: "error", message: "请填写 VPN 服务器地址" });
+      }
+    } else if (!config.campusVpn.username.trim()) {
+      issues.push({ field: "campusVpn.username", level: "error", message: "请填写复旦上网账号" });
+    }
   }
   if (config.subscription.enabled && !config.subscription.url.trim()) {
     issues.push({ field: "subscription.url", level: "error", message: "已启用订阅，但订阅地址为空" });
@@ -379,8 +391,10 @@ const envelope = (): ConfigEnvelope => ({
   config,
   secretsPresent: {
     [SECRET_KEYS.campusPassword]: true,
+    [SECRET_KEYS.campusTotp]: false,
     [SECRET_KEYS.sshPassword]: false,
     [SECRET_KEYS.controllerSecret]: true,
+    [campusSessionKey(config.campusVpn)]: mockAtrustSessionCached,
   },
   validation: validation(),
   paths: {
@@ -448,13 +462,15 @@ rules:
   - RULE-SET,FDUDomain,🎓 校内
   - DOMAIN-SUFFIX,git.internal.example.com,🐧 SSH 转发
   - RULE-SET,AdBlock,🛑 广告拦截
-  - GEOSITE,cn,DIRECT
-  - GEOIP,CN,DIRECT,no-resolve
+  - RULE-SET,ProxyServices,🚀 代理
+  - RULE-SET,MetaCn,DIRECT
+  - RULE-SET,MetaNotCn,🚀 代理
+  - RULE-SET,MetaCnIp,DIRECT,no-resolve
   - MATCH,🐟 漏网之鱼`;
 
 const preview = (): PreviewResult => ({
   yaml: previewYaml,
-  warnings: ["已启用 geo 规则：首次运行需下载 geosite/geoip 数据（约 20MB）", "检测到校园网：已跳过 VPN，校内流量直连"],
+  warnings: ["已预制全面分流：AI 与常见国外服务立即走订阅。MetaCubeX 规则集每日从镜像更新，不依赖 geosite.dat", "检测到校园网：已跳过 VPN，校内流量直连"],
   stats: { proxyCount: 2, groupCount: 6, providerCount: 5, ruleCount: 28, tunEnabled: true },
   rules: [
     "DOMAIN,stuvpn.fudan.edu.cn,DIRECT",
@@ -472,8 +488,9 @@ const preview = (): PreviewResult => ({
     "DOMAIN-SUFFIX,openai.com,🚀 代理",
     "DOMAIN-SUFFIX,github.com,🚀 代理",
     "RULE-SET,AdBlock,🛑 广告拦截",
-    "GEOSITE,cn,DIRECT",
-    "GEOIP,CN,DIRECT,no-resolve",
+    "RULE-SET,ProxyServices,🚀 代理",
+    "RULE-SET,MetaNotCn,🚀 代理",
+    "RULE-SET,MetaCnIp,DIRECT,no-resolve",
     "MATCH,🐟 漏网之鱼",
   ],
 });
@@ -500,26 +517,26 @@ function mockAiExposure(range: string): AiExposureData {
   const hour = 3600;
   const definitions: Record<
     string,
-    { ip: string; node: string; hoursAgo: number; durationMin: number; host: string }[]
+    { node: string | null; hoursAgo: number; host: string }[]
   > = {
     "chatgpt.com": [
-      { ip: "203.0.113.20", node: "HK-01", hoursAgo: 20, durationMin: 240, host: "chatgpt.com" },
-      { ip: "203.0.113.22", node: "🇯🇵 日本 02", hoursAgo: 8, durationMin: 90, host: "chatgpt.com" },
-      { ip: "203.0.113.20", node: "JP-02", hoursAgo: 3, durationMin: 120, host: "chatgpt.com" },
+      { node: "Test node A", hoursAgo: 20, host: "chatgpt.com" },
+      { node: "Test node B", hoursAgo: 8, host: "chatgpt.com" },
+      { node: "Test node B", hoursAgo: 7.975, host: "chatgpt.com" },
+      { node: "DIRECT", hoursAgo: 3, host: "chatgpt.com" },
     ],
     "openai.com": [
-      { ip: "203.0.113.31", node: "US-01", hoursAgo: 18, durationMin: 120, host: "api.openai.com" },
-      { ip: "198.51.100.7", node: "🇸🇬 新加坡 03", hoursAgo: 6, durationMin: 60, host: "platform.openai.com" },
+      { node: "Test node A", hoursAgo: 18, host: "api.openai.com" },
+      { node: null, hoursAgo: 6, host: "platform.openai.com" },
     ],
-    "claude.ai": [{ ip: "203.0.113.31", node: "🇺🇸 美国 01", hoursAgo: 12, durationMin: 180, host: "claude.ai" }],
-    "anthropic.com": [{ ip: "203.0.113.31", node: "🇺🇸 美国 01", hoursAgo: 11, durationMin: 30, host: "anthropic.com" }],
+    "claude.ai": [{ node: "Test node B", hoursAgo: 12, host: "claude.ai" }],
+    "anthropic.com": [{ node: "Test node B", hoursAgo: 11, host: "anthropic.com" }],
     "gemini.google.com": [],
   };
   const series: AiDomainSeries[] = Object.entries(definitions).map(([domain, entries]) => {
     const records = entries
       .map((entry) => ({
         ts: now - entry.hoursAgo * hour,
-        ip: entry.ip,
         node: entry.node,
         host: entry.host,
       }))
@@ -527,15 +544,14 @@ function mockAiExposure(range: string): AiExposureData {
     const segments: AiDomainSeries["segments"] = [];
     for (const record of records) {
       const last = segments[segments.length - 1];
-      if (last && last.ip === record.ip && last.node === record.node) {
+      if (last && last.node === record.node && record.ts - last.lastTs <= 120) {
         last.lastTs = record.ts;
         last.count += 1;
       } else {
         segments.push({
-          ip: record.ip,
           node: record.node,
           firstTs: record.ts,
-          lastTs: record.ts + (definitions[domain]?.[segments.length]?.durationMin ?? 60) * 60,
+          lastTs: record.ts,
           count: 1,
         });
       }
@@ -584,14 +600,13 @@ function mockAnalytics(range: string): AnalyticsData {
       ai: { up: 0, down: 0 },
     },
   );
-  const egress = Array.from({ length: hourly ? 8 : 12 }, (_, i) => {
-    const ts = now - ((hourly ? 3600 : 86_400) * (hourly ? 3 : 1) * (i + 1)) / (hourly ? 1 : 1);
+  const egress: EgressSampleDto[] = Array.from({ length: hourly ? 8 : 12 }, (_, i) => {
+    const ts = now - (hourly ? 3600 : 86_400) * (hourly ? 3 : 1) * (i + 1);
     return {
       ts: Math.floor(ts),
       route: i % 2 === 0 ? "proxy" : "direct",
       ip: i % 2 === 0 ? `203.0.113.${20 + (i % 5)}` : `10.188.1.${100 + (i % 10)}`,
-      node: i % 2 === 0 ? (i % 4 === 0 ? "🇭🇰 香港 01" : "🇯🇵 日本 02") : null,
-    };
+    } satisfies EgressSampleDto;
   }).reverse();
   const campus = Array.from({ length: hourly ? 6 : 10 }, (_, i) => ({
     ts: now - (i + 1) * (hourly ? 4 * 3600 : 86_400),
@@ -738,6 +753,9 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         startedAt: now(),
         pid: 51234,
       };
+      if (config.campusVpn.managed && config.campusVpn.protocol === "atrust") {
+        mockAtrustSessionCached = true;
+      }
       vpn = { ...vpn, state: "running" };
       pushLog("info", "orchestrator", "连接完成：mode=tun 校内=true");
       return outcome(true);
@@ -829,8 +847,8 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "detect_vpn_binary":
       return {
         binaryPath: "/Users/lab/LocalDocuments/fdu-connect/fdu-connect",
-        socksPort: 1080,
-        running: true,
+        socksPort: null,
+        running: false,
         serviceLabel: "com.fdu-connect",
       } satisfies ExistingVpn;
     case "start_vpn":
@@ -841,8 +859,38 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return vpn;
     case "vpn_status":
       return vpn;
+    case "answer_vpn_auth":
+      return undefined;
+    case "clear_vpn_session": {
+      mockAtrustSessionCached = false;
+      pushLog("info", "vpn", "已清除保存的 aTrust 登录态");
+      return envelope();
+    }
+    case "analyze_vpn_logs": {
+      return {
+        totalLines: 120,
+        sessions: 1,
+        keepaliveOk: 24,
+        keepaliveFail: 0,
+        successRate: 100,
+        reauthEvents: 0,
+        socksRetries: 0,
+        dialErrors: 0,
+        connectionResets: 0,
+        tunnelResets: 0,
+        failureWindows: [],
+        topErrors: [],
+        findings: ["浏览器预览模式：当前展示示例 VPN 连接分析"],
+      } satisfies VpnLogAnalysis;
+    }
     case "test_vpn_connection": {
       await delay(500);
+      if (!config.campusVpn.managed) {
+        return { ok: false, message: "浏览器预览不能访问本机 SOCKS5 / Browser preview cannot check the local SOCKS5 port", logLines: [] };
+      }
+      if (config.campusVpn.protocol === "atrust") {
+        mockAtrustSessionCached = true;
+      }
       return {
         ok: true,
         message: "登录成功：账号密码有效，VPN 服务可用",

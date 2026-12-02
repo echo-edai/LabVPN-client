@@ -31,7 +31,7 @@ export function CodeBlock({
   };
 
   return (
-    <div className={cn("relative overflow-hidden rounded-xl border border-line bg-[#04070d]/80", className)}>
+    <div className={cn("relative overflow-hidden rounded-xl border border-line bg-bg-elev/80", className)}>
       <div className="flex items-center justify-between border-b border-line px-3 py-1.5">
         <span className="font-mono text-[10.5px] uppercase tracking-wider text-ink-muted">{language}</span>
         <button
@@ -40,11 +40,11 @@ export function CodeBlock({
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-ink-muted transition hover:bg-card hover:text-ink"
         >
           {copied ? <Check size={11} /> : <Copy size={11} />}
-          {copied ? "已复制" : "复制"}
+          {t(copied ? "common.copied" : "common.copy")}
         </button>
       </div>
       <pre
-        className="scroll-slim p-3 font-mono text-[11.5px] leading-[1.65] text-[#c9d4ea]"
+        className="scroll-slim p-3 font-mono text-[11.5px] leading-[1.65] text-ink-soft"
         style={{ maxHeight }}
       >
         {code}

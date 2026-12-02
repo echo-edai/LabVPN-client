@@ -17,6 +17,26 @@ pub const FDU_IP: &str = "FDUIP";
 pub const AD_BLOCK: &str = "AdBlock";
 /// 中国大陆域名离线兜底
 pub const CHINA_DOMAIN_FALLBACK: &str = "ChinaDomainFallback";
+/// 必须走订阅的服务（离线种子）
+pub const PROXY_SERVICES: &str = "ProxyServices";
+/// MetaCubeX：非中国大陆 AI 域名
+pub const META_AI: &str = "MetaAi";
+/// MetaCubeX：Anthropic / Claude
+pub const META_ANTHROPIC: &str = "MetaAnthropic";
+/// MetaCubeX：OpenAI / ChatGPT
+pub const META_OPENAI: &str = "MetaOpenAI";
+/// MetaCubeX：中国大陆域名
+pub const META_CN: &str = "MetaCn";
+/// MetaCubeX：非中国大陆域名
+pub const META_NOT_CN: &str = "MetaNotCn";
+/// MetaCubeX：中国大陆 IP
+pub const META_CN_IP: &str = "MetaCnIp";
+/// MetaCubeX：广告域名
+pub const META_ADS: &str = "MetaAds";
+
+/// 规则集镜像。testingcf 在国内可直连，避免首次启动去拉 GitHub 上的 geosite.dat。
+const META_MIRROR: &str = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta";
+const META_INTERVAL: u32 = 24 * 3600;
 
 const FDU_DOMAIN_YAML: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -38,6 +58,10 @@ const CHINA_FALLBACK_YAML: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../resources/rules/china-domain-fallback.yaml"
 ));
+const PROXY_SERVICES_YAML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../resources/rules/proxy-services.yaml"
+));
 
 /// 一个内置规则集。
 pub struct BuiltinProvider {
@@ -53,7 +77,7 @@ pub struct BuiltinProvider {
     pub content: &'static str,
 }
 
-static BUILTIN: [BuiltinProvider; 5] = [
+static BUILTIN: [BuiltinProvider; 6] = [
     BuiltinProvider {
         name: LAN,
         file: "lan.yaml",
@@ -88,6 +112,13 @@ static BUILTIN: [BuiltinProvider; 5] = [
         behavior: "classical",
         description: "中国大陆常见域名（离线兜底）",
         content: CHINA_FALLBACK_YAML,
+    },
+    BuiltinProvider {
+        name: PROXY_SERVICES,
+        file: "proxy-services.yaml",
+        behavior: "classical",
+        description: "必须走订阅的服务（AI、开发、通讯）",
+        content: PROXY_SERVICES_YAML,
     },
 ];
 
@@ -134,10 +165,13 @@ pub struct ProviderSpec {
     pub source: ProviderSource,
     /// behavior：classical / domain / ipcidr
     pub behavior: String,
-    /// 格式：yaml / text
+    /// 格式：yaml / text / mrs
     pub format: String,
     /// 远程更新间隔（秒），本地文件为 0
     pub interval: u32,
+    /// 下载该规则集使用的出站。远程集合固定直连镜像，避免经订阅回环。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl ProviderSpec {
@@ -153,16 +187,29 @@ impl ProviderSpec {
             behavior: behavior.into(),
             format: "yaml".to_string(),
             interval: 0,
+            proxy: None,
         }
     }
 
-    /// 远程 provider。
+    /// 远程 provider，格式默认为 yaml。
     pub fn remote(
         name: impl Into<String>,
         behavior: impl Into<String>,
         url: impl Into<String>,
         path: impl Into<String>,
         interval: u32,
+    ) -> Self {
+        Self::remote_with_format(name, behavior, url, path, interval, "yaml")
+    }
+
+    /// 远程 provider，可指定 mihomo `format`（yaml / text / mrs）。
+    pub fn remote_with_format(
+        name: impl Into<String>,
+        behavior: impl Into<String>,
+        url: impl Into<String>,
+        path: impl Into<String>,
+        interval: u32,
+        format: impl Into<String>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -171,8 +218,9 @@ impl ProviderSpec {
                 path: path.into(),
             },
             behavior: behavior.into(),
-            format: "yaml".to_string(),
+            format: format.into(),
             interval,
+            proxy: Some("DIRECT".to_string()),
         }
     }
 
@@ -218,6 +266,62 @@ pub fn builtin_payloads() -> CoreResult<Vec<ProviderPayload>> {
         });
     }
     Ok(payloads)
+}
+
+/// 预制的全面分流：MetaCubeX 的 AI、国内、非中国大陆与国内 IP。
+///
+/// 使用 mrs，由 mihomo 每天从 jsDelivr 更新，不依赖约 20MB 的 geosite.dat / geoip.dat。
+/// `include_ads` 为真时附带广告域名集。
+pub fn comprehensive_providers(include_ads: bool) -> Vec<ProviderSpec> {
+    let mut providers = Vec::with_capacity(7);
+    if include_ads {
+        providers.push(meta(
+            META_ADS,
+            "domain",
+            "geo/geosite/category-ads-all.mrs",
+            "meta-ads.mrs",
+        ));
+    }
+    providers.extend([
+        meta(
+            META_ANTHROPIC,
+            "domain",
+            "geo/geosite/anthropic.mrs",
+            "meta-anthropic.mrs",
+        ),
+        meta(
+            META_OPENAI,
+            "domain",
+            "geo/geosite/openai.mrs",
+            "meta-openai.mrs",
+        ),
+        meta(
+            META_AI,
+            "domain",
+            "geo/geosite/category-ai-%21cn.mrs",
+            "meta-ai.mrs",
+        ),
+        meta(META_CN, "domain", "geo/geosite/cn.mrs", "meta-cn.mrs"),
+        meta(
+            META_NOT_CN,
+            "domain",
+            "geo/geosite/geolocation-%21cn.mrs",
+            "meta-not-cn.mrs",
+        ),
+        meta(META_CN_IP, "ipcidr", "geo/geoip/cn.mrs", "meta-cn-ip.mrs"),
+    ]);
+    providers
+}
+
+fn meta(name: &str, behavior: &str, url_path: &str, file: &str) -> ProviderSpec {
+    ProviderSpec::remote_with_format(
+        name,
+        behavior,
+        format!("{META_MIRROR}/{url_path}"),
+        format!("./rules/{file}"),
+        META_INTERVAL,
+        "mrs",
+    )
 }
 
 /// 常用远程规则集（增强规则集开关打开时启用）。
@@ -279,5 +383,52 @@ mod tests {
             .any(|rule| rule == "DOMAIN-SUFFIX,fudan.sh.cn"));
         let fdu_ip = payloads.iter().find(|p| p.name == FDU_IP).expect("fdu ip");
         assert!(fdu_ip.rules.iter().any(|rule| rule == "IP-CIDR,10.0.0.0/8"));
+    }
+
+    #[test]
+    fn proxy_services_cover_ai_and_skip_cn() {
+        let payloads = builtin_payloads().expect("parse");
+        let services = payloads
+            .iter()
+            .find(|payload| payload.name == PROXY_SERVICES)
+            .expect("proxy services");
+        for domain in ["claude.ai", "anthropic.com", "openai.com", "chatgpt.com"] {
+            assert!(
+                services
+                    .rules
+                    .iter()
+                    .any(|rule| rule == &format!("DOMAIN-SUFFIX,{domain}")),
+                "缺少 {domain}"
+            );
+        }
+        assert!(services
+            .rules
+            .iter()
+            .all(|rule| !rule.ends_with(".cn") && !rule.contains(",cn")));
+    }
+
+    #[test]
+    fn comprehensive_sets_use_mrs_mirror() {
+        let providers = comprehensive_providers(true);
+        assert!(providers.iter().any(|provider| provider.name == META_ADS));
+        let ai = providers
+            .iter()
+            .find(|provider| provider.name == META_AI)
+            .expect("ai");
+        assert_eq!(ai.format, "mrs");
+        assert_eq!(ai.behavior, "domain");
+        assert_eq!(ai.proxy.as_deref(), Some("DIRECT"));
+        match &ai.source {
+            ProviderSource::Http { url, .. } => {
+                assert!(url.contains("testingcf.jsdelivr.net"));
+                assert!(url.contains("category-ai-%21cn.mrs"));
+            }
+            other => panic!("unexpected source: {other:?}"),
+        }
+        let ip = providers
+            .iter()
+            .find(|provider| provider.name == META_CN_IP)
+            .expect("cn ip");
+        assert_eq!(ip.behavior, "ipcidr");
     }
 }

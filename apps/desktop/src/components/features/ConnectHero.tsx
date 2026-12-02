@@ -1,6 +1,9 @@
-import { Activity, Clock3, Globe2, Power, RefreshCw, ShieldCheck, Wifi } from "lucide-react";
+import { Activity, AlertTriangle, Clock3, Globe2, Power, RefreshCw, ShieldCheck, Wifi } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import { Badge, Button, Card, StatusDot } from "@/components/ui";
+import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
 import { formatDuration } from "@/lib/format";
 import { useAppStore } from "@/stores/app";
@@ -8,19 +11,30 @@ import { useAppStore } from "@/stores/app";
 export function ConnectHero() {
   const t = useAppStore((state) => state.t);
   const engine = useAppStore((state) => state.engine);
+  const vpn = useAppStore((state) => state.vpn);
   const campus = useAppStore((state) => state.campus);
   const busy = useAppStore((state) => state.busy);
   const connect = useAppStore((state) => state.connect);
   const disconnect = useAppStore((state) => state.disconnect);
   const restart = useAppStore((state) => state.restart);
   const system = useAppStore((state) => state.system);
+  const navigate = useNavigate();
 
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const running = engine?.running ?? false;
+
+  useEffect(() => {
+    if (!running || !engine?.startedAt) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running, engine?.startedAt]);
+
   const connecting = busy === "connect" || busy === "restart" || engine?.state === "starting";
   const operationBusy = Boolean(busy) || engine?.state === "starting";
   const warnings = [...new Set([...(engine?.warnings ?? []), ...(system?.proxyWarnings ?? [])])];
   const uptime = engine?.startedAt
-    ? Math.max(0, Math.floor((Date.now() - new Date(engine.startedAt).getTime()) / 1000))
+    ? Math.max(0, Math.floor((nowMs - new Date(engine.startedAt).getTime()) / 1000))
     : 0;
 
   return (
@@ -116,6 +130,23 @@ export function ConnectHero() {
                   <li key={warning}>{warning}</li>
                 ))}
               </ul>
+            </div>
+          ) : null}
+          {vpn?.enabled && vpn?.state === "error" && vpn?.lastError ? (
+            <div
+              role="alert"
+              className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--err)]/30 bg-[var(--err)]/10 px-3 py-2.5 text-[11.5px] text-[var(--err)]"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-semibold">{t("dashboard.vpnErrorTitle")}</div>
+                  <div className="mt-0.5 break-words text-ink-soft">{vpn.lastError}</div>
+                </div>
+              </div>
+              <Button size="sm" variant="secondary" onClick={() => navigate(ROUTES.setupCampus)}>
+                {t("dashboard.vpnErrorAction")}
+              </Button>
             </div>
           ) : null}
           {engine?.lastError ? (

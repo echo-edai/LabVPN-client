@@ -101,11 +101,12 @@ pub fn ping(host: &str, timeout: Duration, iface: Option<IfaceRef<'_>>) -> Probe
     match command.output() {
         Ok(output) if output.status.success() => {
             let elapsed = start.elapsed().as_millis() as u64;
+            let bound = cfg!(unix) && iface.is_some();
             ProbeAttempt {
                 ok: true,
                 elapsed_ms: elapsed,
-                bound: cfg!(unix) && iface.is_some(),
-                detail: if let Some(iface) = iface {
+                bound,
+                detail: if let Some(iface) = iface.filter(|_| bound) {
                     format!("ICMP 可达 {}ms（已绑定 {}）", elapsed, iface.name)
                 } else {
                     format!("ICMP 可达 {elapsed}ms")
@@ -284,7 +285,7 @@ fn bind_to_interface(socket: &Socket, domain: Domain, iface: IfaceRef<'_>) -> bo
     }
     #[cfg(windows)]
     {
-        // socket2 暂不支持 Windows 的 IP_UNICAST_IF，回退为不绑定（上层仍可依赖 IP 段/SSID 信号）
+        // socket2 暂不支持 Windows 的 IP_UNICAST_IF，回退为不绑定（probe/mod.rs 在无活跃 TUN 时允许回退结果）
         let _ = (socket, domain, index);
         false
     }

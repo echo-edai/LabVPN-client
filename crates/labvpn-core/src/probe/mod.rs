@@ -178,6 +178,48 @@ pub fn is_virtual_interface(name: &str, ip: IpAddr) -> bool {
     false
 }
 
+/// 判断是否存在活跃的虚拟 TUN/VPN 网卡（不含普通回环或容器桥接网卡）。
+pub fn has_active_tun_interface(ifaces: &[InterfaceInfo]) -> bool {
+    const TUN_PREFIXES: &[&str] = &[
+        "utun",
+        "tun",
+        "tap",
+        "wintun",
+        "mihomo",
+        "clash",
+        "singbox",
+        "sing-box",
+        "tailscale",
+        "zerotier",
+        "wg",
+        "wireguard",
+        "ppp",
+        "ipsec",
+        "shadowrocket",
+        "vpn",
+        "fdu",
+        "sangfor",
+        "atrust",
+        "easyconnect",
+    ];
+    ifaces.iter().any(|iface| {
+        let Some(ip) = iface.ip else {
+            return false;
+        };
+        if ip.is_loopback() {
+            return false;
+        }
+        let lower = iface.name.to_ascii_lowercase();
+        if let IpAddr::V4(v4) = ip {
+            let octets = v4.octets();
+            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                return true;
+            }
+        }
+        TUN_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+    })
+}
+
 /// 挑选主用物理网卡：优先非虚拟、IPv4 非环回/链路本地。
 pub fn pick_primary_interface(ifaces: &[InterfaceInfo]) -> Option<&InterfaceInfo> {
     ifaces
@@ -329,10 +371,24 @@ pub fn detect_with(
     ifaces: &[InterfaceInfo],
     input: &ProbeInput,
 ) -> CampusStatus {
+    detect_with_platform(runner, ifaces, input, cfg!(windows))
+}
+
+fn detect_with_platform(
+    runner: &dyn ProbeRunner,
+    ifaces: &[InterfaceInfo],
+    input: &ProbeInput,
+    allow_unbound_without_tun: bool,
+) -> CampusStatus {
+    let tun_active = has_active_tun_interface(ifaces);
     let primary = input
         .interface
         .as_deref()
-        .and_then(|name| ifaces.iter().find(|iface| iface.name == name))
+        .and_then(|name| {
+            ifaces
+                .iter()
+                .find(|iface| iface.name == name && !iface.is_virtual)
+        })
         .or_else(|| pick_primary_interface(ifaces));
 
     let mut signals = Vec::new();
@@ -371,7 +427,11 @@ pub fn detect_with(
             name: iface.name.as_str(),
             index: iface.index,
         });
-        let attempt = runner.probe(target, iface_ref);
+        let attempt = if iface_ref.is_some() {
+            runner.probe(target, iface_ref)
+        } else {
+            ProbeAttempt::failed("未找到物理网卡，未执行探测")
+        };
         let (kind, name) = match target.protocol {
             crate::config::ProbeProtocol::Tcp => {
                 (SignalKind::TcpProbe, format!("TCP {}", target.name))
@@ -392,15 +452,22 @@ pub fn detect_with(
         } else {
             "未找到物理网卡".to_string()
         };
-        let detail = if attempt.detail.contains("已绑定") {
-            attempt.detail.clone()
+        // 隧道可达不代表身处校内，未成功绑卡的结果通常仅供诊断；
+        // 在 Windows 尚未支持底层绑卡且无活跃虚拟 TUN 网卡时，允许采用默认物理路径探测结果。
+        let usable = attempt.ok && (attempt.bound || (allow_unbound_without_tun && !tun_active));
+        let detail = if attempt.ok && !usable {
+            format!("{}；未验证物理路径，不参与校内判定", attempt.detail)
+        } else if attempt.detail.contains("已绑定") || primary.is_none() {
+            attempt.detail
+        } else if attempt.ok && usable && !attempt.bound {
+            format!("{}（未检测到虚拟 TUN，按默认路径判定）", attempt.detail)
         } else {
             format!("{}；{}", attempt.detail, bind_note)
         };
         signals.push(SignalResult {
             kind,
             name,
-            ok: attempt.ok,
+            ok: usable,
             weight: target.weight.min(100),
             detail,
         });
@@ -646,6 +713,45 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_default_does_not_make_school_route_direct() {
+        struct TunnelOnlyProbe;
+
+        impl ProbeRunner for TunnelOnlyProbe {
+            fn probe(&self, _: &ProbeTarget, iface: Option<socket::IfaceRef<'_>>) -> ProbeAttempt {
+                let iface = iface.expect("探针必须指定物理网卡");
+                // 模拟隧道可达、物理绑卡失败后也能探测到同一个网关。
+                ProbeAttempt {
+                    ok: true,
+                    elapsed_ms: 5,
+                    bound: iface.name == "utun8",
+                    detail: "探测可达".into(),
+                }
+            }
+        }
+
+        let interfaces = [
+            InterfaceInfo::wifi("utun8", Some(8), "198.18.0.1".parse().ok(), Some(24), true),
+            InterfaceInfo::wifi("en0", Some(12), "192.0.2.10".parse().ok(), Some(24), false),
+        ];
+        let input = ProbeInput {
+            targets: default_probe_targets(),
+            campus_cidrs: default_campus_cidrs(),
+            interface: Some("utun8".into()),
+            ..Default::default()
+        };
+        let status = detect_with(&TunnelOnlyProbe, &interfaces, &input);
+        assert_eq!(status.interface.as_deref(), Some("en0"));
+        assert!(!status.on_campus, "{:#?}", status.signals);
+        assert!(status.signals.iter().any(|signal| {
+            signal.kind == SignalKind::PingProbe && !signal.ok && signal.detail.contains("不参与")
+        }));
+
+        let tunnel_only = detect_with(&TunnelOnlyProbe, &interfaces[..1], &input);
+        assert!(tunnel_only.interface.is_none());
+        assert!(!tunnel_only.on_campus);
+    }
+
+    #[test]
     fn off_campus_when_nothing_matches() {
         let ifaces = vec![InterfaceInfo::wifi(
             "en0",
@@ -740,5 +846,65 @@ mod tests {
     #[test]
     fn proto_default_is_tcp() {
         assert_eq!(ProbeProtocol::default(), ProbeProtocol::Tcp);
+    }
+
+    #[test]
+    fn windows_unbound_probe_works_without_active_tun_and_rejects_when_tun_active() {
+        struct UnboundProbe;
+        impl ProbeRunner for UnboundProbe {
+            fn probe(&self, target: &ProbeTarget, _: Option<socket::IfaceRef<'_>>) -> ProbeAttempt {
+                let ok = target.host == "10.134.140.1";
+                ProbeAttempt {
+                    ok,
+                    elapsed_ms: 4,
+                    bound: false,
+                    detail: if ok {
+                        "ICMP 可达 4ms".into()
+                    } else {
+                        "timeout".into()
+                    },
+                }
+            }
+        }
+
+        let input = ProbeInput {
+            targets: default_probe_targets(),
+            campus_cidrs: default_campus_cidrs(),
+            ..Default::default()
+        };
+        let clean_windows = vec![
+            InterfaceInfo::wifi(
+                "以太网",
+                Some(5),
+                "192.168.1.20".parse().ok(),
+                Some(24),
+                false,
+            ),
+            InterfaceInfo::wifi(
+                "Loopback Pseudo-Interface 1",
+                Some(1),
+                "127.0.0.1".parse().ok(),
+                Some(8),
+                true,
+            ),
+        ];
+        assert!(!has_active_tun_interface(&clean_windows));
+        let status = detect_with_platform(&UnboundProbe, &clean_windows, &input, true);
+        assert!(status.on_campus, "{:#?}", status.signals);
+        assert_eq!(status.confidence, 1.0);
+
+        let with_tun = vec![
+            InterfaceInfo::wifi(
+                "以太网",
+                Some(5),
+                "192.168.1.20".parse().ok(),
+                Some(24),
+                false,
+            ),
+            InterfaceInfo::wifi("wintun", Some(9), "198.18.0.1".parse().ok(), Some(16), true),
+        ];
+        assert!(has_active_tun_interface(&with_tun));
+        let status_tun = detect_with_platform(&UnboundProbe, &with_tun, &input, true);
+        assert!(!status_tun.on_campus, "{:#?}", status_tun.signals);
     }
 }

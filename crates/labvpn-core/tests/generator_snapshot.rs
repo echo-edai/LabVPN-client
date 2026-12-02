@@ -5,8 +5,57 @@ use labvpn_core::config::AppConfig;
 use labvpn_core::generator::{generate, RuntimeContext};
 use labvpn_core::rules::import::{self, ImportError, Issue, Outlet};
 use labvpn_core::rules::matcher::match_target;
+use labvpn_core::rules::names;
 
 const RULE_SET: &str = "https://example.org/source.list";
+
+#[test]
+fn imported_school_rule_uses_the_explicit_campus_port() {
+    let source = "mixed-port: 7890\nproxies:\n  - {name: school, type: socks5, server: 127.0.0.1, port: 1081}\n\
+                  rules:\n  - DOMAIN,ssh.school.test,school\n  - DOMAIN,direct.test,DIRECT\n  - MATCH,REJECT\n";
+    let preview = import::preview("clash.yaml", source, Outlet::Direct, &BTreeMap::new()).unwrap();
+    assert_eq!(preview.rule_count, 2);
+    assert!(preview.skipped.is_empty());
+    assert_eq!(
+        preview.profile.as_ref().unwrap().entries[0].outlet,
+        Outlet::Campus
+    );
+
+    let mut config = AppConfig::default();
+    config.engine.mixed_port = 7895;
+    config.campus_vpn.managed = false;
+    config.campus_vpn.socks_port = 1080;
+    config.routing.imported_rules = preview.profile.map(Arc::new);
+    let context = RuntimeContext {
+        on_campus: true,
+        vpn_configured: true,
+        vpn_running: true,
+        ..Default::default()
+    };
+    for (skip, first) in [(true, names::DIRECT), (false, names::PROXY_FDU)] {
+        config.campus_vpn.skip_when_on_campus = skip;
+        let generated = generate(&config, &context).unwrap();
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+        assert_eq!(yaml["mixed-port"].as_u64(), Some(7895));
+        assert_eq!(yaml["proxies"][0]["port"].as_u64(), Some(1080));
+        assert_eq!(yaml["proxies"][0]["server"].as_str(), Some("127.0.0.1"));
+        assert_eq!(yaml["proxies"][0]["type"].as_str(), Some("socks5"));
+        let campus = generated
+            .plan
+            .groups
+            .iter()
+            .find(|g| g.name == names::GROUP_CAMPUS)
+            .unwrap();
+        assert_eq!(campus.members.first().map(String::as_str), Some(first));
+        for (host, target) in [
+            ("ssh.school.test", names::GROUP_CAMPUS),
+            ("direct.test", names::DIRECT),
+            ("unlisted.test", names::REJECT),
+        ] {
+            assert_eq!(match_target(host, &generated.plan, &[]).outbound, target);
+        }
+    }
+}
 
 #[test]
 fn imports_shadowrocket_without_sensitive_sections_and_keeps_order() {
@@ -126,4 +175,41 @@ fn reports_unknown_outlet_and_never_resolves_network_or_local_references_itself(
     assert!(!serde_json::to_string(&preview)
         .unwrap()
         .contains("file:///"));
+}
+
+#[test]
+fn campus_sso_and_gateways_always_bypass_proxy_fake_ip_and_campus_dns() {
+    let config = AppConfig::default();
+    let off_campus_no_vpn = RuntimeContext {
+        on_campus: false,
+        vpn_configured: true,
+        vpn_running: false,
+        ..Default::default()
+    };
+    let generated = generate(&config, &off_campus_no_vpn).unwrap();
+    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+    let policy = yaml["dns"]["nameserver-policy"].as_mapping().unwrap();
+    assert!(!policy.contains_key(serde_yaml_ng::Value::String("+.fudan.edu.cn".into())));
+    for host in [
+        "uis.fudan.edu.cn",
+        "id.fudan.edu.cn",
+        "vpn.fudan.edu.cn",
+        "stuvpn.fudan.edu.cn",
+    ] {
+        assert_eq!(
+            match_target(host, &generated.plan, &[]).outbound,
+            names::DIRECT
+        );
+        assert!(yaml["dns"]["fake-ip-filter"]
+            .as_sequence()
+            .unwrap()
+            .contains(&serde_yaml_ng::Value::String(host.into())));
+        assert_eq!(
+            policy[serde_yaml_ng::Value::String(host.into())],
+            serde_yaml_ng::Value::Sequence(vec![
+                serde_yaml_ng::Value::String("223.5.5.5".into()),
+                serde_yaml_ng::Value::String("119.29.29.29".into()),
+            ])
+        );
+    }
 }

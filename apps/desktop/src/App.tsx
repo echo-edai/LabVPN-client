@@ -1,7 +1,8 @@
-import { useEffect } from "react";
-import { Navigate, Route, Routes, useNavigate } from "react-router-dom";
+import { useEffect, useRef } from "react";
+import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 
 import { AppShell } from "@/components/layout/AppShell";
+import { VpnAuthDialog } from "@/components/features/VpnAuthDialog";
 import { Logo } from "@/components/layout/Logo";
 import { Spinner } from "@/components/ui";
 import { EVENTS, ROUTES } from "@/lib/constants";
@@ -33,6 +34,8 @@ export function App() {
   const loading = useAppStore((state) => state.loading);
   const config = useAppStore((state) => state.config);
   const navigate = useNavigate();
+  const location = useLocation();
+  const initialRedirected = useRef(false);
 
   useEffect(() => {
     void init();
@@ -40,27 +43,34 @@ export function App() {
 
   useEffect(() => onEvent(EVENTS.navigateSettings, () => navigate(ROUTES.settings)), [navigate]);
 
-  if (loading && !ready) return <SplashScreen />;
-  if (!ready) return <SplashScreen />;
-
-  const firstRun = config ? !config.ui.setupCompleted : false;
+  useEffect(() => {
+    if (!ready || !config || initialRedirected.current) return;
+    initialRedirected.current = true;
+    if (!config.ui.setupCompleted && location.pathname === ROUTES.dashboard) {
+      navigate(ROUTES.setupSubscription, { replace: true });
+    }
+  }, [ready, config, location.pathname, navigate]);
 
   return (
-    <AppShell>
-      <Routes>
-        <Route
-          path={ROUTES.dashboard}
-          element={firstRun ? <Navigate to={ROUTES.setupSubscription} replace /> : <Dashboard />}
-        />
-        <Route path={ROUTES.analytics} element={<Analytics />} />
-        <Route path={ROUTES.setupSubscription} element={<SetupSubscription />} />
-        <Route path={ROUTES.setupCampus} element={<SetupCampusVpn />} />
-        <Route path={ROUTES.setupSsh} element={<SetupSsh />} />
-        <Route path={ROUTES.merge} element={<Merge />} />
-        <Route path={ROUTES.logs} element={<Logs />} />
-        <Route path={ROUTES.settings} element={<Settings />} />
-        <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
-      </Routes>
-    </AppShell>
+    <>
+      <VpnAuthDialog />
+      {loading || !ready ? (
+        <SplashScreen />
+      ) : (
+        <AppShell>
+          <Routes>
+            <Route path={ROUTES.dashboard} element={<Dashboard />} />
+            <Route path={ROUTES.analytics} element={<Analytics />} />
+            <Route path={ROUTES.setupSubscription} element={<SetupSubscription />} />
+            <Route path={ROUTES.setupCampus} element={<SetupCampusVpn />} />
+            <Route path={ROUTES.setupSsh} element={<SetupSsh />} />
+            <Route path={ROUTES.merge} element={<Merge />} />
+            <Route path={ROUTES.logs} element={<Logs />} />
+            <Route path={ROUTES.settings} element={<Settings />} />
+            <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
+          </Routes>
+        </AppShell>
+      )}
+    </>
   );
 }

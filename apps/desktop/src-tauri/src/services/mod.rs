@@ -22,3 +22,4 @@ pub mod stats;
 pub mod subscription;
 pub mod update;
 pub mod vpn;
+mod vpn_auth;

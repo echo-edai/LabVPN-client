@@ -1,5 +1,5 @@
-# 中国大陆常见域名离线兜底（仅在关闭 GEOSITE/GEOIP 时使用）
-# 完整规则建议开启「geo 规则」（GEOSITE,cn / GEOIP,CN）
+# 中国大陆常见域名离线兜底
+# 完整国内名单来自预制的 MetaCubeX cn 规则集；本文件在规则集下载完成前生效
 payload:
   - DOMAIN-SUFFIX,baidu.com
   - DOMAIN-SUFFIX,baidupcs.com

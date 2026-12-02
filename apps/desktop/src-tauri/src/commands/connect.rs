@@ -24,8 +24,8 @@ fn outcome(result: orchestrator::ConnectResult, campus: Option<CampusStatus>) ->
 /// 连接（完整编排）。
 #[tauri::command]
 pub async fn start_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
-    let campus = campus::current(state.inner()).await;
     let result = orchestrator::connect(state.inner()).await?;
+    let campus = campus::current(state.inner()).await;
     Ok(outcome(result, Some(campus)))
 }
 
@@ -38,20 +38,22 @@ pub async fn stop_engine(state: State<'_, AppState>) -> CmdResult<EngineStatus> 
 /// 重启连接。
 #[tauri::command]
 pub async fn restart_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
-    let campus = campus::current(state.inner()).await;
     let result = match orchestrator::apply_config(state.inner()).await? {
         Some(result) => result,
         None => orchestrator::connect(state.inner()).await?,
     };
+    let campus = campus::current(state.inner()).await;
     Ok(outcome(result, Some(campus)))
 }
 
 /// 应用配置变更（运行中则重启核心）。
 #[tauri::command]
 pub async fn apply_config(state: State<'_, AppState>) -> CmdResult<Option<ConnectOutcome>> {
-    let campus = campus::current(state.inner()).await;
     match orchestrator::apply_config(state.inner()).await? {
-        Some(result) => Ok(Some(outcome(result, Some(campus)))),
+        Some(result) => {
+            let campus = campus::current(state.inner()).await;
+            Ok(Some(outcome(result, Some(campus))))
+        }
         None => Ok(None),
     }
 }

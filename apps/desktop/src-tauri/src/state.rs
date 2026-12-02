@@ -1,6 +1,6 @@
 //! 全局应用状态。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -33,7 +33,7 @@ pub struct AppState {
     /// 配置
     pub config: RwLock<AppConfig>,
     /// 密钥库
-    pub secrets: SecretStore,
+    pub secrets: Arc<SecretStore>,
     /// 日志
     pub logs: Arc<LogStore>,
     /// 引擎
@@ -50,6 +50,8 @@ pub struct AppState {
     pub startup_error: RwLock<Option<String>>,
     /// 用户期望连接状态，独立于子进程存活状态。
     pub connection_requested: AtomicBool,
+    /// 用户主动断开或退出递增代际，阻止在途连接继续拉起内核。
+    pub disconnect_epoch: AtomicU64,
     pub exiting: AtomicBool,
     /// 校园网检测
     pub campus: tokio::sync::Mutex<CampusState>,
@@ -65,8 +67,9 @@ impl AppState {
     /// 初始化状态（加载配置、密钥、解析核心）。
     pub fn new(app: &AppHandle) -> CmdResult<Self> {
         let paths = AppPaths::init(app)?;
-        // 清理上次异常退出遗留的核心进程，避免端口被旧进程占用
+        // 清理上次异常退出遗留的核心与校内 VPN 进程，避免端口或临时文件残留
         crate::services::engine::cleanup_stale_core(&paths.core_dir);
+        crate::services::vpn::cleanup_stale_vpn(&paths.vpn_dir);
         let logs = Arc::new(LogStore::new(&paths.app_log_file));
         let (config, warnings) = config_service::load(&paths);
         for warning in &warnings {
@@ -101,7 +104,7 @@ impl AppState {
             app: app.clone(),
             paths,
             config: RwLock::new(config),
-            secrets,
+            secrets: Arc::new(secrets),
             logs,
             engine,
             vpn,
@@ -110,6 +113,7 @@ impl AppState {
             startup_ready: AtomicBool::new(false),
             startup_error: RwLock::new(None),
             connection_requested: AtomicBool::new(false),
+            disconnect_epoch: AtomicU64::new(0),
             exiting: AtomicBool::new(false),
             campus: tokio::sync::Mutex::new(CampusState { last: None }),
             campus_override: RwLock::new(None),

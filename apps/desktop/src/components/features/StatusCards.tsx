@@ -25,7 +25,7 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
   const system = useAppStore((state) => state.system);
 
   const onCampus = campus?.onCampus ?? false;
-  const override = system?.campusOverride ?? null;
+  const override = campus?.manualOverride ?? system?.campusOverride ?? null;
   const pingHost =
     config?.campusVpn.probeTargets.find((target) => target.protocol === "icmp")?.host ??
     "10.134.140.1";
@@ -137,6 +137,7 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
 export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
   const t = useAppStore((state) => state.t);
   const vpn = useAppStore((state) => state.vpn);
+  const config = useAppStore((state) => state.config);
   const testVpn = useAppStore((state) => state.testVpn);
   const busy = useAppStore((state) => state.busy);
 
@@ -152,22 +153,31 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
   const stateLabel = {
     running: t("status.vpnRunning"),
     reusing: t("status.vpnReusing"),
-    starting: t("status.vpnStopped"),
+    starting: t("status.connecting"),
     stopped: t("status.vpnStopped"),
     disabled: t("status.vpnDisabled"),
     error: t("status.error"),
     detecting: t("status.idle"),
   }[vpn?.state ?? "stopped"];
 
+  const protocolSubtitle =
+    !config && !vpn
+      ? "fdu-connect"
+      : vpn && !vpn.managed
+        ? t("setupCampus.reuse")
+        : config?.campusVpn.protocol === "atrust"
+          ? "aTrust · fdu-connect"
+          : "EasyConnect · fdu-connect";
+
   return (
     <Card>
       <CardHeader
         title={t("dashboard.vpnCard")}
-        subtitle="fdu-connect"
+        subtitle={protocolSubtitle}
         icon={<GraduationCap size={15} />}
         actions={
           <Badge tone={tone}>
-            <StatusDot tone={tone} pulse={vpn?.state === "running"} />
+            <StatusDot tone={tone} pulse={vpn?.state === "running" || vpn?.state === "starting"} />
             {stateLabel}
           </Badge>
         }
@@ -175,6 +185,11 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
       <Row label="模式" value={vpn?.managed ? "托管" : "复用已有实例"} />
       <Row label="SOCKS" value={vpn ? `127.0.0.1:${vpn.socksPort}` : "—"} mono />
       {!compact ? <Row label="可执行文件" value={vpn?.binaryPath ?? "未检测到"} mono /> : null}
+      {vpn?.message && vpn.message !== vpn.lastError ? (
+        <div className="mt-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-ink-soft">
+          {vpn.message}
+        </div>
+      ) : null}
       {vpn?.lastError ? (
         <div className="mt-2 rounded-lg border border-[var(--err)]/20 bg-[var(--err)]/10 px-2.5 py-1.5 text-[11px] text-[var(--err)]">
           {vpn.lastError}
@@ -184,8 +199,20 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
         <Link to={ROUTES.setupCampus} className="text-[11.5px] text-brand hover:underline">
           {t("nav.setupCampus")} →
         </Link>
-        <Button size="sm" variant="ghost" loading={busy === "vpn-test"} onClick={() => void testVpn()}>
-          {t("setupCampus.test")}
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={Boolean(busy)}
+          loading={busy === "vpn-test"}
+          onClick={() => void testVpn()}
+        >
+          {t(
+            vpn && !vpn.managed
+              ? "setupCampus.testSocks"
+              : config?.campusVpn.protocol === "atrust"
+                ? "setupCampus.testAtrust"
+                : "setupCampus.test",
+          )}
         </Button>
       </div>
     </Card>
@@ -210,6 +237,7 @@ export function SubscriptionCard(_props: { compact?: boolean }) {
             size="sm"
             variant="ghost"
             icon={<RefreshCw size={12} />}
+            disabled={Boolean(busy)}
             loading={busy === "subscription"}
             onClick={() => void refreshSubscription()}
           >

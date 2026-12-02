@@ -2,7 +2,7 @@
 
 use tauri::State;
 
-use crate::dto::{ExistingVpn, SshTestResult, VpnStatus, VpnTestResult};
+use crate::dto::{ConfigEnvelope, ExistingVpn, SshTestResult, VpnStatus, VpnTestResult};
 use crate::error::{CmdResult, CommandError};
 use crate::services::{orchestrator, vpn};
 use crate::state::AppState;
@@ -11,13 +11,7 @@ use crate::state::AppState;
 #[tauri::command]
 pub async fn detect_vpn_binary(state: State<'_, AppState>) -> CmdResult<ExistingVpn> {
     let config = state.config_snapshot();
-    let paths = state.paths.clone();
-    let campus = config.campus_vpn.clone();
-    let app = state.app.clone();
-    let result = tokio::task::spawn_blocking(move || vpn::detect_existing(&app, &campus, &paths))
-        .await
-        .unwrap_or_default();
-    Ok(result)
+    Ok(vpn::detect_existing(state.inner(), &config).await)
 }
 
 /// 启动校内 VPN（独立于代理核心）。
@@ -39,14 +33,26 @@ pub async fn vpn_status(state: State<'_, AppState>) -> CmdResult<VpnStatus> {
     Ok(state.vpn.status(&config.campus_vpn).await)
 }
 
-/// 登录测试（使用临时端口，不影响正式连接）。
+/// 托管登录或已有 SOCKS5 端口测试。
 #[tauri::command]
 pub async fn test_vpn_connection(state: State<'_, AppState>) -> CmdResult<VpnTestResult> {
-    let config = state.config_snapshot();
-    state
-        .vpn
-        .test(&config.campus_vpn, &state.secrets, &state.paths)
-        .await
+    orchestrator::test_vpn(state.inner()).await
+}
+
+/// 清除本地保存的 aTrust 登录会话（下次连接将重新登录）。
+#[tauri::command]
+pub async fn clear_vpn_session(state: State<'_, AppState>) -> CmdResult<ConfigEnvelope> {
+    orchestrator::clear_vpn_session(state.inner()).await
+}
+
+/// 将当前 aTrust 验证码提交给托管进程，或取消请求。
+#[tauri::command]
+pub fn answer_vpn_auth(
+    state: State<'_, AppState>,
+    id: String,
+    code: Option<String>,
+) -> CmdResult<()> {
+    state.vpn.answer_auth(&id, code)
 }
 
 /// SSH 数据面探测（欢迎行，不校验凭据）。

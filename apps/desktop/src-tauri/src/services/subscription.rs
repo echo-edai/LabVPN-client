@@ -269,16 +269,11 @@ pub async fn fetch(state: &AppState, config: &SubscriptionConfig) -> CmdResult<F
     Err(CommandError::new("subscription", "订阅拉取失败").with_detail(detail))
 }
 
-/// 保存订阅内容到缓存文件（0600）。
+/// 保存订阅内容到缓存文件（0600，原子写入并拒绝跟随符号链接）。
 pub fn save_profile(paths: &AppPaths, content: &str) -> CmdResult<()> {
     std::fs::create_dir_all(&paths.profiles_dir)?;
     let tmp = paths.profile_file.with_extension("yaml.tmp");
-    std::fs::write(&tmp, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::services::engine::write_private_file(&tmp, content.as_bytes(), true)?;
     std::fs::rename(&tmp, &paths.profile_file)?;
     Ok(())
 }

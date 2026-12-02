@@ -1,0 +1,230 @@
+import { useState } from "react";
+
+import { Button, Card, Field, Select, Switch, TextInput } from "@/components/ui";
+import type { CampusPortForward, PortForwardProtocol, ProbeTarget } from "@/lib/types";
+import { useAppStore } from "@/stores/app";
+
+export interface CampusAdvancedDraft {
+  managed: boolean;
+  autoDetectCampus: boolean;
+  skipWhenOnCampus: boolean;
+  proxyAll: boolean;
+  extraDomains: string;
+  probeTargets: ProbeTarget[];
+  campusCidrs: string;
+  portForwarding: CampusPortForward | null;
+}
+
+export function CampusAdvancedCard({
+  draft,
+  atrust,
+  onPatch,
+}: {
+  draft: CampusAdvancedDraft;
+  atrust: boolean;
+  onPatch: (patch: Partial<CampusAdvancedDraft>) => void;
+}) {
+  const t = useAppStore((state) => state.t);
+  const [advanced, setAdvanced] = useState(false);
+
+  const updateTarget = (index: number, patch: Partial<ProbeTarget>) => {
+    onPatch({
+      probeTargets: draft.probeTargets.map((target, targetIndex) =>
+        targetIndex === index ? { ...target, ...patch } : target,
+      ),
+    });
+  };
+
+  return (
+    <Card>
+      <button
+        type="button"
+        className="flex w-full items-center justify-between text-left"
+        aria-expanded={advanced}
+        onClick={() => setAdvanced((value) => !value)}
+      >
+        <span className="text-[13px] font-semibold text-ink">{t("setupCampus.advanced")}</span>
+        <span className="text-[11px] text-ink-muted">{advanced ? "−" : "+"}</span>
+      </button>
+      {advanced ? (
+        <div className="mt-4 space-y-4">
+          <Field
+            label={t("setupCampus.extraDomains")}
+            hint={t(atrust && draft.managed ? "setupCampus.atrustDomainsHint" : "setupCampus.extraDomainsHint")}
+          >
+            <TextInput
+              value={draft.extraDomains}
+              onChange={(event) => onPatch({ extraDomains: event.target.value })}
+              placeholder="science.org, nature.com"
+              className="font-mono text-[12px]"
+            />
+          </Field>
+
+          <div className="space-y-3 border-t border-line/60 pt-4">
+            <Switch
+              checked={draft.portForwarding !== null}
+              onChange={(enabled) =>
+                onPatch({
+                  portForwarding: enabled
+                    ? draft.portForwarding ?? {
+                        protocol: "tcp",
+                        bindAddress: "127.0.0.1:9898",
+                        remoteAddress: "10.10.98.98:80",
+                      }
+                    : null,
+                })
+              }
+              label={t("setupCampus.portForwarding")}
+              description={t("setupCampus.portForwardingHint")}
+            />
+            {draft.portForwarding ? (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <Field label={t("setupCampus.portForwardProtocol")}>
+                  <Select
+                    value={draft.portForwarding.protocol}
+                    onChange={(event) =>
+                      onPatch({
+                        portForwarding: {
+                          ...draft.portForwarding!,
+                          protocol: event.target.value as PortForwardProtocol,
+                        },
+                      })
+                    }
+                    options={[
+                      { value: "tcp", label: "TCP" },
+                      { value: "udp", label: "UDP" },
+                    ]}
+                  />
+                </Field>
+                <Field label={t("setupCampus.portForwardBind")}>
+                  <TextInput
+                    value={draft.portForwarding.bindAddress}
+                    onChange={(event) =>
+                      onPatch({
+                        portForwarding: {
+                          ...draft.portForwarding!,
+                          bindAddress: event.target.value,
+                        },
+                      })
+                    }
+                    placeholder="127.0.0.1:9898"
+                    className="font-mono text-[12px]"
+                  />
+                </Field>
+                <Field label={t("setupCampus.portForwardRemote")}>
+                  <TextInput
+                    value={draft.portForwarding.remoteAddress}
+                    onChange={(event) =>
+                      onPatch({
+                        portForwarding: {
+                          ...draft.portForwarding!,
+                          remoteAddress: event.target.value,
+                        },
+                      })
+                    }
+                    placeholder="10.10.98.98:80"
+                    className="font-mono text-[12px]"
+                  />
+                </Field>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="space-y-2">
+            {draft.probeTargets.map((target, index) => (
+              <div key={index} className="grid grid-cols-[0.9fr_1.3fr_0.6fr_0.5fr_auto] items-center gap-2">
+                <Select
+                  value={target.protocol}
+                  onChange={(event) =>
+                    updateTarget(index, { protocol: event.target.value as ProbeTarget["protocol"] })
+                  }
+                  options={[
+                    { value: "tcp", label: "TCP" },
+                    { value: "udpDns", label: "DNS" },
+                    { value: "icmp", label: "Ping" },
+                  ]}
+                />
+                <TextInput
+                  value={target.host}
+                  onChange={(event) => updateTarget(index, { host: event.target.value })}
+                  className="font-mono text-[11.5px]"
+                  placeholder="10.176.52.2"
+                />
+                <TextInput
+                  type="number"
+                  value={target.port}
+                  disabled={target.protocol === "icmp"}
+                  onChange={(event) => updateTarget(index, { port: Number(event.target.value) })}
+                  title={target.protocol === "icmp" ? "Ping" : "Port"}
+                />
+                <TextInput
+                  type="number"
+                  value={target.weight}
+                  onChange={(event) => updateTarget(index, { weight: Number(event.target.value) })}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    onPatch({
+                      probeTargets: draft.probeTargets.filter((_, targetIndex) => targetIndex !== index),
+                    })
+                  }
+                >
+                  {t("common.remove")}
+                </Button>
+              </div>
+            ))}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                onPatch({
+                  probeTargets: [
+                    ...draft.probeTargets,
+                    { name: "自定义探测", host: "", port: 443, protocol: "tcp", weight: 60, timeoutMs: 1500 },
+                  ],
+                })
+              }
+            >
+              {t("common.add")}
+            </Button>
+            <div className="rounded-lg border border-[var(--ok)]/20 bg-[var(--ok)]/5 px-2.5 py-1.5 text-[10.5px] leading-4 text-ink-muted">
+              Ping 探测：ping 通校内网关（默认 <span className="font-mono">10.134.140.1</span>）即
+              <span className="font-semibold text-[var(--ok)]"> 100% 判定在校内</span>，自动跳过 fdu-connect 并全部直连校内流量。
+            </div>
+          </div>
+
+          <Field label="校内 IP 段（每行或逗号分隔）">
+            <TextInput
+              value={draft.campusCidrs}
+              onChange={(event) => onPatch({ campusCidrs: event.target.value })}
+              className="font-mono text-[12px]"
+            />
+          </Field>
+
+          <div className="flex flex-wrap gap-4">
+            <Switch
+              checked={draft.autoDetectCampus}
+              onChange={(autoDetectCampus) => onPatch({ autoDetectCampus })}
+              label={t("setupCampus.campusDetect")}
+            />
+            <Switch
+              checked={draft.skipWhenOnCampus}
+              onChange={(skipWhenOnCampus) => onPatch({ skipWhenOnCampus })}
+              label={t("setupCampus.skipWhenOnCampus")}
+            />
+            {draft.managed ? (
+              <Switch
+                checked={draft.proxyAll}
+                onChange={(proxyAll) => onPatch({ proxyAll })}
+                label={t("setupCampus.proxyAll")}
+                description={t("setupCampus.proxyAllHint")}
+              />
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </Card>
+  );
+}

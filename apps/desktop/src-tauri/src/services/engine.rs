@@ -77,6 +77,7 @@ struct Inner {
     expected_import: Option<Arc<ExpectedImport>>,
     traffic_task: Option<tokio::task::JoinHandle<()>>,
     log_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
     conn_task: Option<tokio::task::JoinHandle<()>>,
     attached: bool,
     helper_port: u16,
@@ -104,6 +105,7 @@ impl EngineManager {
                 expected_import: None,
                 traffic_task: None,
                 log_task: None,
+                stderr_task: None,
                 conn_task: None,
                 attached: false,
                 helper_port: 0,
@@ -208,12 +210,23 @@ impl EngineManager {
             })?;
             // 清理上一次异常退出遗留的核心进程与含密码的配置
             cleanup_stale_core(&request.workdir);
-            self.prepare_direct_workdir(
+            if let Err(err) = self.prepare_direct_workdir(
                 &request.workdir,
                 &request.config_path,
                 &yaml,
                 &request.assets,
-            )?;
+            ) {
+                self.cleanup_start_artifacts(
+                    request.mode,
+                    &request.config_path,
+                    &request.workdir,
+                    &asset_paths,
+                );
+                inner.status.state = "error".to_string();
+                inner.status.last_error = Some(err.to_string());
+                self.emit_status(&inner.status);
+                return Err(err);
+            }
             let mut core_command = Command::new(&core_path);
             core_command
                 .arg("-d")
@@ -230,9 +243,22 @@ impl EngineManager {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 core_command.creation_flags(CREATE_NO_WINDOW);
             }
-            let mut child = core_command
-                .spawn()
-                .map_err(|err| CommandError::new("engine", format!("启动核心失败: {err}")))?;
+            let mut child = match core_command.spawn() {
+                Ok(child) => child,
+                Err(err) => {
+                    self.cleanup_start_artifacts(
+                        request.mode,
+                        &request.config_path,
+                        &request.workdir,
+                        &asset_paths,
+                    );
+                    let err = CommandError::new("engine", format!("启动核心失败: {err}"));
+                    inner.status.state = "error".to_string();
+                    inner.status.last_error = Some(err.to_string());
+                    self.emit_status(&inner.status);
+                    return Err(err);
+                }
+            };
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let logs = Arc::clone(&self.logs);
@@ -245,18 +271,18 @@ impl EngineManager {
                 }
             }));
             let logs_err = Arc::clone(&self.logs);
-            tokio::spawn(async move {
+            inner.stderr_task = Some(tokio::spawn(async move {
                 if let Some(stderr) = stderr {
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         logs_err.warn("core", line);
                     }
                 }
-            });
+            }));
             let pid = child.id();
             let pid_file = request.workdir.join("mihomo.pid");
             if let Some(pid_value) = pid {
-                let _ = std::fs::write(&pid_file, format!("{pid_value}\n"));
+                let _ = write_private_file(&pid_file, format!("{pid_value}\n").as_bytes(), false);
             }
             inner.pid_file = Some(pid_file);
             inner.child = Some(child);
@@ -275,6 +301,7 @@ impl EngineManager {
         // 等待控制 API 就绪（最多 60s；首次启动可能需要加载 geodata）
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut version = None;
+        let mut last_helper_check = Instant::now();
         while Instant::now() < deadline {
             if let Some(child) = inner.child.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
@@ -283,7 +310,46 @@ impl EngineManager {
                     inner.status.last_error = Some(message.clone());
                     inner.status.running = false;
                     self.emit_status(&inner.status);
+                    let _ = self.cleanup_locked(&mut inner).await;
+                    self.cleanup_start_artifacts(
+                        request.mode,
+                        &request.config_path,
+                        &request.workdir,
+                        &asset_paths,
+                    );
                     return Err(CommandError::new("engine", message));
+                }
+            } else if request.mode == EngineMode::Tun
+                && last_helper_check.elapsed() >= Duration::from_millis(1500)
+            {
+                last_helper_check = Instant::now();
+                if let Ok(resp) = helper::request_with_timeout(
+                    request.helper_port,
+                    &request.helper_token,
+                    HelperCommand::Status,
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    if let Some(st) = resp.status {
+                        if !st.running {
+                            let message = st
+                                .last_error
+                                .unwrap_or_else(|| "特权核心启动失败，请查看运行日志".to_string());
+                            inner.status.state = "error".to_string();
+                            inner.status.last_error = Some(message.clone());
+                            inner.status.running = false;
+                            self.emit_status(&inner.status);
+                            let _ = self.cleanup_locked(&mut inner).await;
+                            self.cleanup_start_artifacts(
+                                request.mode,
+                                &request.config_path,
+                                &request.workdir,
+                                &asset_paths,
+                            );
+                            return Err(CommandError::new("engine", message));
+                        }
+                    }
                 }
             }
             match api.version().await {
@@ -315,6 +381,12 @@ impl EngineManager {
             inner.status.last_error = Some(message.clone());
             self.emit_status(&inner.status);
             let _ = self.cleanup_locked(&mut inner).await;
+            self.cleanup_start_artifacts(
+                request.mode,
+                &request.config_path,
+                &request.workdir,
+                &asset_paths,
+            );
             return Err(CommandError::new("engine", message));
         };
         self.logs.info(
@@ -337,6 +409,12 @@ impl EngineManager {
             inner.status.running = false;
             self.emit_status(&inner.status);
             let _ = self.cleanup_locked(&mut inner).await;
+            self.cleanup_start_artifacts(
+                request.mode,
+                &request.config_path,
+                &request.workdir,
+                &asset_paths,
+            );
             return Err(CommandError::new("engine", message));
         }
 
@@ -351,6 +429,12 @@ impl EngineManager {
                 if let Some(cleanup_error) = self.cleanup_locked(&mut inner).await {
                     error = error.with_detail(cleanup_error);
                 }
+                self.cleanup_start_artifacts(
+                    request.mode,
+                    &request.config_path,
+                    &request.workdir,
+                    &asset_paths,
+                );
                 inner.status.state = "error".to_string();
                 inner.status.last_error = Some(error.to_string());
                 self.emit_status(&inner.status);
@@ -373,6 +457,12 @@ impl EngineManager {
             };
             if let Err(err) = result {
                 let _ = self.cleanup_locked(&mut inner).await;
+                self.cleanup_start_artifacts(
+                    request.mode,
+                    &request.config_path,
+                    &request.workdir,
+                    &asset_paths,
+                );
                 inner.status.state = "error".to_string();
                 inner.status.last_error = Some(err.to_string());
                 self.emit_status(&inner.status);
@@ -383,14 +473,12 @@ impl EngineManager {
         }
 
         // 安全清理：核心已完成配置解析，销毁含敏感字段的配置与私钥资产
-        if request.mode == EngineMode::SystemProxy {
-            secure_remove(&request.config_path);
-        }
-        for relative in &asset_paths {
-            if relative.starts_with("keys/") {
-                secure_remove(&request.workdir.join(relative));
-            }
-        }
+        self.cleanup_start_artifacts(
+            request.mode,
+            &request.config_path,
+            &request.workdir,
+            &asset_paths,
+        );
         self.logs
             .info("engine", "敏感配置已从磁盘清理（仅保留在内存中）");
 
@@ -457,6 +545,9 @@ impl EngineManager {
             task.abort();
         }
         if let Some(task) = inner.log_task.take() {
+            task.abort();
+        }
+        if let Some(task) = inner.stderr_task.take() {
             task.abort();
         }
         if let Some(task) = inner.conn_task.take() {
@@ -591,22 +682,18 @@ impl EngineManager {
             .ok()
     }
 
-    /// 设置校内外分流组选中项（不重启内核）。
-    pub async fn apply_campus_target(&self, on_campus: bool) -> CmdResult<()> {
+    /// 按是否跳过 VPN 设置校内分流组（不重启内核）。
+    pub async fn apply_campus_target(&self, skip_vpn: bool) -> CmdResult<()> {
         if !self.is_running().await {
             return Ok(());
         }
-        let target = if on_campus {
+        let target = if skip_vpn {
             names::DIRECT
         } else {
             names::PROXY_FDU
         };
-        if let Err(err) = self.select_proxy(names::GROUP_CAMPUS, target).await {
-            log::warn!("切换校内组到 {target} 失败（回退 DIRECT）: {err}");
-            self.select_proxy(names::GROUP_CAMPUS, names::DIRECT)
-                .await?;
-        }
-        Ok(())
+        // 校外切换失败不能悄悄改用直连；调用方应报告本次失败。
+        self.select_proxy(names::GROUP_CAMPUS, target).await
     }
 
     fn prepare_direct_workdir(
@@ -642,23 +729,30 @@ impl EngineManager {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&target, content)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-            }
+            write_private_file(&target, content.as_bytes(), true)?;
         }
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(config_path, yaml)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private_file(config_path, yaml.as_bytes(), true)?;
         Ok(())
+    }
+
+    fn cleanup_start_artifacts(
+        &self,
+        mode: EngineMode,
+        config_path: &Path,
+        workdir: &Path,
+        asset_paths: &[String],
+    ) {
+        if mode == EngineMode::SystemProxy {
+            secure_remove(config_path);
+        }
+        for relative in asset_paths {
+            if relative.starts_with("keys/") {
+                secure_remove(&workdir.join(relative));
+            }
+        }
     }
 
     fn emit_status(&self, status: &EngineStatus) {
@@ -725,14 +819,91 @@ fn spawn_connection_tail(logs: Arc<LogStore>, path: PathBuf) -> tokio::task::Joi
     })
 }
 
-/// 覆盖并删除敏感文件，降低磁盘残留风险。
-fn secure_remove(path: &Path) {
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0o400000;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "linux"
+    ))
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0;
+
+/// 使用受限权限写入文件（Unix 下创建即 0600 且不跟随符号链接）。
+pub(crate) fn write_private_file(
+    path: &Path,
+    content: &[u8],
+    private: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
-    if let Ok(metadata) = std::fs::metadata(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink",
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(if private { 0o600 } else { 0o644 })
+            .custom_flags(O_NOFOLLOW_FLAG);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if private { 0o600 } else { 0o644 };
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// 覆盖并删除敏感文件（覆盖全部长度，上限 16 MiB），降低磁盘残留风险；遇符号链接只删链接本身。
+pub(crate) fn secure_remove(path: &Path) {
+    use std::io::Write;
+    const MAX_ZERO_BYTES: u64 = 16 * 1024 * 1024;
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
         if metadata.is_file() && metadata.len() > 0 {
-            let len = metadata.len() as usize;
-            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
-                let _ = file.write_all(&vec![0u8; len.min(4096)]);
+            let mut remaining = metadata.len().min(MAX_ZERO_BYTES);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(O_NOFOLLOW_FLAG);
+            }
+            if let Ok(mut file) = options.open(path) {
+                let zeros = [0u8; 64 * 1024];
+                while remaining > 0 {
+                    let chunk = remaining.min(zeros.len() as u64) as usize;
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
                 let _ = file.sync_all();
             }
         }
@@ -745,7 +916,7 @@ pub fn cleanup_stale_core(workdir: &Path) {
     let pid_file = workdir.join("mihomo.pid");
     if let Ok(text) = std::fs::read_to_string(&pid_file) {
         if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid_alive(pid) && process_is_core(pid) {
+            if pid_alive(pid) && process_matches(pid, "mihomo") {
                 kill_pid(pid);
             }
         }
@@ -754,6 +925,12 @@ pub fn cleanup_stale_core(workdir: &Path) {
     let config = workdir.join("config.yaml");
     if config.exists() {
         secure_remove(&config);
+    }
+    let keys_dir = workdir.join("keys");
+    if let Ok(entries) = std::fs::read_dir(&keys_dir) {
+        for entry in entries.flatten() {
+            secure_remove(&entry.path());
+        }
     }
 }
 
@@ -773,33 +950,35 @@ async fn wait_port_open(port: u16, timeout: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn process_is_core(pid: u32) -> bool {
+pub(crate) fn process_matches(pid: u32, needle: &str) -> bool {
+    let needle = needle.to_ascii_lowercase();
     crate::platform::hidden_command("ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .map(|output| {
             String::from_utf8_lossy(&output.stdout)
                 .to_ascii_lowercase()
-                .contains("mihomo")
+                .contains(&needle)
         })
         .unwrap_or(false)
 }
 
 #[cfg(windows)]
-fn process_is_core(pid: u32) -> bool {
+pub(crate) fn process_matches(pid: u32, needle: &str) -> bool {
+    let needle = needle.to_ascii_lowercase();
     crate::platform::hidden_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .output()
         .map(|output| {
             String::from_utf8_lossy(&output.stdout)
                 .to_ascii_lowercase()
-                .contains("mihomo")
+                .contains(&needle)
         })
         .unwrap_or(false)
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     crate::platform::hidden_command("kill")
         .args(["-0", &pid.to_string()])
         .status()
@@ -808,7 +987,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     crate::platform::hidden_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .output()
@@ -817,14 +996,14 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn kill_pid(pid: u32) {
+pub(crate) fn kill_pid(pid: u32) {
     let _ = crate::platform::hidden_command("kill")
         .args(["-9", &pid.to_string()])
         .status();
 }
 
 #[cfg(windows)]
-fn kill_pid(pid: u32) {
+pub(crate) fn kill_pid(pid: u32) {
     let _ = crate::platform::hidden_command("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
         .status();

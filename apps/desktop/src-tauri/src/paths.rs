@@ -31,8 +31,6 @@ pub struct AppPaths {
     pub profile_file: PathBuf,
     /// fdu-connect 配置目录
     pub vpn_dir: PathBuf,
-    /// fdu-connect config.toml
-    pub vpn_config_file: PathBuf,
     /// 日志目录
     pub logs_dir: PathBuf,
     /// 网络分析数据目录
@@ -61,7 +59,6 @@ impl AppPaths {
             profiles_dir: data_dir.join("profiles"),
             profile_file: data_dir.join("profiles").join("profile.yaml"),
             vpn_dir: data_dir.join("vpn"),
-            vpn_config_file: data_dir.join("vpn").join("config.toml"),
             logs_dir: data_dir.join("logs"),
             stats_dir: data_dir.join("stats"),
             app_log_file: data_dir.join("logs").join("app.log"),

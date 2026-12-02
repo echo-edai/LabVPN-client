@@ -4,32 +4,70 @@ use std::io;
 #[cfg(unix)]
 use std::{net::SocketAddr, time::Duration};
 
+use labvpn_core::config::EngineConfig;
+
+use crate::dto::EngineStatus;
 use crate::error::{CmdResult, CommandError};
 
-/// helper 与桌面程序的绑定权限不同，不用普通用户的 bind 推断 root 是否可重用端口。
+/// 混合端口是客户端入口，只允许内部控制端口在冲突时换号。
 pub(super) async fn choose(
     mixed: u16,
     controller: u16,
+    campus_socks: Option<u16>,
+    campus_forward: Option<u16>,
     helper: bool,
-) -> CmdResult<(u16, u16, Vec<String>)> {
+) -> CmdResult<(u16, Vec<String>)> {
+    if campus_socks == Some(mixed) {
+        return Err(campus_port_conflict(mixed));
+    }
+    if campus_forward == Some(mixed) {
+        return Err(forward_port_conflict(mixed));
+    }
+    available(mixed, helper).await.map_err(|err| {
+        CommandError::new(
+            "port",
+            format!("混合代理端口 127.0.0.1:{mixed} 不可用，请释放或在设置中修改 / Mixed proxy port is unavailable; free it or change it in Settings: {err}"),
+        )
+    })?;
     let mut warnings = Vec::new();
-    let mixed = pick(
-        mixed,
-        "混合代理端口 / Mixed proxy port",
-        helper,
-        &[],
-        &mut warnings,
-    )
-    .await?;
     let controller = pick(
         controller,
         "控制端口 / Controller port",
         helper,
-        &[mixed],
+        &[
+            mixed,
+            campus_socks.unwrap_or(0),
+            campus_forward.unwrap_or(0),
+        ],
         &mut warnings,
     )
     .await?;
-    Ok((mixed, controller, warnings))
+    Ok((controller, warnings))
+}
+
+pub(super) fn campus_port_conflict(port: u16) -> CommandError {
+    CommandError::new(
+        "port",
+        format!("校内 SOCKS5 端口 {port} 不能与 LabVPN 核心端口共用 / Campus SOCKS5 must use a different port from the LabVPN core"),
+    )
+}
+
+pub(super) fn forward_port_conflict(port: u16) -> CommandError {
+    CommandError::new(
+        "vpnForward",
+        format!(
+            "转发监听端口 {port} 与核心端口冲突 / Forwarding port conflicts with core port: {port}"
+        ),
+    )
+}
+
+pub(super) fn campus_conflicts_with_core(
+    port: u16,
+    saved: &EngineConfig,
+    live: &EngineStatus,
+) -> bool {
+    [saved.mixed_port, saved.controller_port].contains(&port)
+        || (live.running && [live.mixed_port, live.controller_port].contains(&port))
 }
 
 async fn pick(
@@ -114,9 +152,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let (mixed, controller, warnings) = choose(port, port, true).await.unwrap();
-        assert_eq!(mixed, port);
-        assert_ne!(mixed, controller, "同次连接的端口不能重复");
+        let (controller, warnings) = choose(port, port, None, None, true).await.unwrap();
+        assert_ne!(port, controller, "同次连接的端口不能重复");
         assert_eq!(warnings.len(), 1);
         assert!(!warnings[0].contains("已被其他程序占用"));
     }
@@ -138,14 +175,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_preferred_port_is_skipped_without_reusing_selected_port() {
+    async fn busy_mixed_port_fails_without_switching_client_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (mixed, controller, warnings) = choose(port, port, true).await.unwrap();
-        assert_ne!(mixed, port);
-        assert_ne!(controller, port);
+        let error = choose(port, port, None, None, true).await.unwrap_err();
+        assert!(error.message.contains(&format!("127.0.0.1:{port}")));
+    }
+
+    #[tokio::test]
+    async fn controller_fallback_reserves_mixed_and_campus_ports() {
+        let mixed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mixed = mixed_listener.local_addr().unwrap().port();
+        drop(mixed_listener);
+        // 测试配置内保留的连续端口，不依赖系统按什么顺序分配临时端口。
+        let campus = if [18000, 18001].contains(&mixed) {
+            19000
+        } else {
+            18000
+        };
+        let (controller, warnings) = choose(mixed, campus, Some(campus), Some(campus + 1), true)
+            .await
+            .unwrap();
         assert_ne!(mixed, controller);
-        assert_eq!(warnings.len(), 2);
+        assert!(controller > campus + 1);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn identifies_the_effective_core_port_after_control_fallback() {
+        let config = EngineConfig::default();
+        let mut live = EngineStatus::idle(config.mixed_port, config.controller_port + 1);
+        live.running = true;
+        assert!(campus_conflicts_with_core(
+            live.controller_port,
+            &config,
+            &live
+        ));
+        assert!(campus_conflicts_with_core(
+            config.mixed_port,
+            &config,
+            &live
+        ));
+        live.running = false;
+        assert!(!campus_conflicts_with_core(
+            live.controller_port,
+            &config,
+            &live
+        ));
     }
 
     #[tokio::test]

@@ -35,27 +35,41 @@ export function Analytics() {
   }, [loadAnalytics, loadAiExposure]);
 
   useEffect(() => {
-    if (!selectedDomain && aiExposure?.domains.length) {
-      setSelectedDomain(aiExposure.domains[0]);
+    if (aiExposure && !aiExposure.domains.includes(selectedDomain)) {
+      setSelectedDomain(aiExposure.domains[0] ?? "");
     }
   }, [aiExposure, selectedDomain]);
 
-  const categories = [
-    { key: "school", label: t("analytics.school") },
-    { key: "overseas", label: t("analytics.overseas") },
-    { key: "direct", label: t("analytics.direct") },
-    { key: "ssh", label: t("analytics.ssh") },
-    { key: "other", label: t("analytics.other") },
-  ] as const;
+  const categories = useMemo(
+    () =>
+      [
+        { key: "school", label: t("analytics.school") },
+        { key: "overseas", label: t("analytics.overseas") },
+        { key: "direct", label: t("analytics.direct") },
+        { key: "ssh", label: t("analytics.ssh") },
+        { key: "other", label: t("analytics.other") },
+      ] as const,
+    [t],
+  );
 
   const totals = analytics?.totals;
-  const buckets = analytics?.buckets ?? [];
-  const bucketTotal = (bucket: (typeof buckets)[number]) =>
-    categories.reduce((sum, category) => sum + bucket[category.key].up + bucket[category.key].down, 0);
-  const maxValue = Math.max(1, ...buckets.map(bucketTotal));
+  const grand = useMemo(
+    () =>
+      totals
+        ? Object.values(totals).reduce((sum, category) => sum + category.up + category.down, 0)
+        : 0,
+    [totals],
+  );
 
+  const buckets = analytics?.buckets ?? [];
   const chart = useMemo(() => {
     if (buckets.length === 0) return null;
+    const maxValue = Math.max(
+      1,
+      ...buckets.map((bucket) =>
+        categories.reduce((sum, category) => sum + bucket[category.key].up + bucket[category.key].down, 0),
+      ),
+    );
     const width = 900;
     const height = 150;
     return buckets.map((bucket, index) => {
@@ -70,11 +84,59 @@ export function Analytics() {
       });
       return { x, segments };
     });
-  }, [buckets, maxValue, categories]);
+  }, [buckets, categories]);
 
-  const egress = analytics?.egress ?? [];
-  const proxyIps = egress.filter((item) => item.route === "proxy");
-  const directIps = egress.filter((item) => item.route === "direct");
+  const { proxyIps, directIps } = useMemo(() => {
+    const egress = analytics?.egress ?? [];
+    return {
+      proxyIps: egress.filter((item) => item.route === "proxy").slice(-5).reverse(),
+      directIps: egress.filter((item) => item.route === "direct").slice(-4).reverse(),
+    };
+  }, [analytics?.egress]);
+
+  const seriesByDomain = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof aiExposure>["series"][number]>();
+    for (const item of aiExposure?.series ?? []) {
+      map.set(item.domain, item);
+    }
+    return map;
+  }, [aiExposure]);
+
+  const timeline = useMemo(() => {
+    const series = seriesByDomain.get(selectedDomain);
+    const segments = series?.segments ?? [];
+    if (!series || segments.length === 0) return null;
+    const routes = [...new Set(segments.map((segment) => segment.node))];
+    const updatedSec = aiExposure?.updatedAt ? Math.floor(new Date(aiExposure.updatedAt).getTime() / 1000) : 0;
+    const nowTs = Math.max(
+      Number.isFinite(updatedSec) ? updatedSec : 0,
+      ...segments.map((segment) => segment.lastTs),
+      Math.floor(Date.now() / 1000),
+    );
+    const startTs = Math.min(...segments.map((segment) => segment.firstTs));
+    const span = Math.max(60, nowTs - startTs);
+    const width = 640;
+    const rowHeight = 30;
+    const chartHeight = routes.length * rowHeight + 20;
+    const timelineStart = 175;
+    const timelineWidth = width - timelineStart - 12;
+    const lastSegment = segments[segments.length - 1];
+    return {
+      series,
+      segments,
+      routes,
+      startTs,
+      span,
+      width,
+      rowHeight,
+      chartHeight,
+      timelineStart,
+      timelineWidth,
+      lastSegment,
+      recentRecords: series.records.slice(0, 20),
+    };
+  }, [aiExposure?.updatedAt, selectedDomain, seriesByDomain]);
+
   const aiDomains = analytics?.aiDomains ?? [];
 
   const addAiDomain = async () => {
@@ -138,9 +200,6 @@ export function Analytics() {
         ].map((item) => {
           const value = totals ? totals[item.key as keyof typeof totals] : { up: 0, down: 0 };
           const total = value.up + value.down;
-          const grand = totals
-            ? Object.values(totals).reduce((sum, category) => sum + category.up + category.down, 0)
-            : 0;
           return (
             <Card key={item.key} className="p-3.5">
               <div className="flex items-center gap-2 text-[11px] text-ink-muted">
@@ -205,7 +264,7 @@ export function Analytics() {
             <div>
               <div className="text-[11px] font-medium text-ink-soft">{t("analytics.directIp")}</div>
               <div className="mt-1 space-y-1">
-                {directIps.slice(-4).reverse().map((item) => (
+                {directIps.map((item) => (
                   <div key={`${item.ts}-${item.ip}`} className="flex items-center justify-between text-[11px]">
                     <span className="font-mono text-ink">{item.ip}</span>
                     <span className="text-ink-muted">{relativeTime(new Date(item.ts * 1000).toISOString())}</span>
@@ -217,10 +276,9 @@ export function Analytics() {
             <div>
               <div className="text-[11px] font-medium text-ink-soft">{t("analytics.proxyIp")}</div>
               <div className="mt-1 space-y-1">
-                {proxyIps.slice(-5).reverse().map((item) => (
+                {proxyIps.map((item) => (
                   <div key={`${item.ts}-${item.ip}`} className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="truncate font-mono text-ink">{item.ip}</span>
-                    <span className="shrink-0 text-ink-muted">{item.node ?? "—"}</span>
                     <span className="shrink-0 text-ink-muted">{relativeTime(new Date(item.ts * 1000).toISOString())}</span>
                   </div>
                 ))}
@@ -242,8 +300,8 @@ export function Analytics() {
         </Card>
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
-        <Card className="xl:col-span-2">
+      <div className="mt-4">
+        <Card>
           <CardHeader
             title={t("analytics.aiExposureTitle")}
             subtitle={t("analytics.aiExposureHint")}
@@ -254,16 +312,16 @@ export function Analytics() {
               </Button>
             }
           />
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[200px_1fr]">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[200px_minmax(0,1fr)]">
             <div className="space-y-1">
               {(aiExposure?.domains ?? []).map((domain) => {
-                const series = aiExposure?.series.find((item) => item.domain === domain);
+                const series = seriesByDomain.get(domain);
                 const recordCount = series?.records.length ?? 0;
-                const ipCount = new Set(series?.segments.map((segment) => segment.ip) ?? []).size;
                 return (
                   <button
                     key={domain}
                     type="button"
+                    aria-pressed={selectedDomain === domain}
                     onClick={() => setSelectedDomain(domain)}
                     className={`flex w-full items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition ${
                       selectedDomain === domain
@@ -273,7 +331,7 @@ export function Analytics() {
                   >
                     <span className="truncate font-mono">{domain}</span>
                     <span className="shrink-0 text-[10px] text-ink-muted">
-                      {recordCount > 0 ? `${recordCount}条/${ipCount}IP` : "—"}
+                      {recordCount || "—"}
                     </span>
                   </button>
                 );
@@ -284,139 +342,131 @@ export function Analytics() {
             </div>
 
             <div className="min-w-0">
-              {(() => {
-                const series = aiExposure?.series.find((item) => item.domain === selectedDomain);
-                const segments = series?.segments ?? [];
-                if (!series || segments.length === 0) {
-                  return (
-                    <EmptyState
-                      icon={<Clock size={22} />}
-                      title={t("analytics.aiNoRecords")}
-                      hint={t("analytics.aiNoRecordsHint")}
-                    />
-                  );
-                }
-                const rows: { key: string; ip: string; node: string | null; index: number }[] = [];
-                for (const segment of segments) {
-                  const key = `${segment.ip}|${segment.node ?? ""}`;
-                  if (!rows.some((row) => row.key === key)) {
-                    rows.push({ key, ip: segment.ip, node: segment.node, index: rows.length });
-                  }
-                }
-                const nowTs = Math.floor(Date.now() / 1000);
-                const startTs = Math.min(...segments.map((segment) => segment.firstTs));
-                const span = Math.max(60, nowTs - startTs);
-                const width = 640;
-                const rowHeight = 30;
-                const chartHeight = rows.length * rowHeight + 20;
-                const colors = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#60a5fa", "#f59e0b"];
-                const colorOf = (index: number) => colors[index % colors.length];
-                const lastSegment = segments[segments.length - 1];
-                const uniqueIps = new Set(segments.map((segment) => segment.ip)).size;
-                const uniqueNodes = new Set(segments.map((segment) => segment.node ?? "—")).size;
-                return (
-                  <>
-                    <div className="mb-2 flex flex-wrap items-center gap-3 text-[10.5px] text-ink-muted">
-                      <Badge tone="brand" className="!text-[10px]">
-                        {selectedDomain}
-                      </Badge>
-                      <span>
-                        {t("analytics.aiLastIp")}:{" "}
-                        <span className="font-mono text-ink">{lastSegment.ip}</span>
-                        {lastSegment.node ? ` · ${lastSegment.node}` : ""}
+              {!timeline ? (
+                <EmptyState icon={<Clock size={22} />} title={t("analytics.aiNoRecords")} />
+              ) : (
+                <>
+                  <div className="mb-2 flex flex-wrap items-center gap-3 text-[10.5px] text-ink-muted">
+                    <Badge tone="brand" className="!text-[10px]">
+                      {selectedDomain}
+                    </Badge>
+                    <span>
+                      {t("analytics.aiLastRoute")}:{" "}
+                      <span className="break-all font-mono text-ink">
+                        {timeline.lastSegment.node ?? t("common.unknown")}
                       </span>
-                      <span>
-                        {t("analytics.aiIpCount")}: <span className="text-ink">{uniqueIps}</span>
-                      </span>
-                      <span>
-                        {t("analytics.aiNodeCount")}: <span className="text-ink">{uniqueNodes}</span>
-                      </span>
-                      <span>
-                        {t("analytics.aiRecordCount")}: <span className="text-ink">{series.records.length}</span>
-                      </span>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <svg viewBox={`0 0 ${width} ${chartHeight}`} className="h-auto w-full min-w-[520px]">
-                        {rows.map((row) => (
-                          <g key={row.key}>
-                            <text x={0} y={row.index * rowHeight + 14} fontSize="10" fill="var(--ink-muted)">
-                              {row.ip}
-                            </text>
-                            <text x={150} y={row.index * rowHeight + 14} fontSize="9" fill="var(--ink-muted)" opacity={0.75}>
-                              {row.node ?? "—"}
-                            </text>
-                            {segments
-                              .filter((segment) => `${segment.ip}|${segment.node ?? ""}` === row.key)
-                              .map((segment) => {
-                                const x = 230 + ((segment.firstTs - startTs) / span) * (width - 240);
-                                const segmentWidth = Math.max(2, ((segment.lastTs - segment.firstTs) / span) * (width - 240));
-                                return (
-                                  <rect
-                                    key={`${segment.firstTs}-${segment.ip}`}
-                                    x={x}
-                                    y={row.index * rowHeight + 4}
-                                    width={segmentWidth}
-                                    height={rowHeight - 12}
-                                    rx={2}
-                                    fill={colorOf(row.index)}
-                                    opacity={0.85}
-                                  >
-                                    <title>
-                                      {`${segment.ip}${segment.node ? ` · ${segment.node}` : ""}
+                    </span>
+                    <span>
+                      {t("analytics.aiRouteCount")}: <span className="text-ink">{timeline.routes.length}</span>
+                    </span>
+                    <span>
+                      {t("analytics.aiRecordCount")}: <span className="text-ink">{timeline.series.records.length}</span>
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <svg
+                      aria-hidden="true"
+                      viewBox={`0 0 ${timeline.width} ${timeline.chartHeight}`}
+                      className="h-auto w-full min-w-[520px]"
+                    >
+                      <defs>
+                        <clipPath id="route-label-clip">
+                          <rect width={timeline.timelineStart - 8} height={timeline.chartHeight} />
+                        </clipPath>
+                      </defs>
+                      {timeline.routes.map((node, index) => (
+                        <g key={JSON.stringify(node)}>
+                          <text
+                            x={0}
+                            y={index * timeline.rowHeight + 14}
+                            fontSize="10"
+                            fill="var(--ink-soft)"
+                            clipPath="url(#route-label-clip)"
+                          >
+                            {node ?? t("common.unknown")}
+                          </text>
+                          {timeline.segments
+                            .filter((segment) => segment.node === node)
+                            .map((segment) => {
+                              const x =
+                                timeline.timelineStart +
+                                ((segment.firstTs - timeline.startTs) / timeline.span) * timeline.timelineWidth;
+                              const segmentWidth = Math.max(
+                                2,
+                                ((segment.lastTs - segment.firstTs) / timeline.span) * timeline.timelineWidth,
+                              );
+                              return (
+                                <rect
+                                  key={segment.firstTs}
+                                  x={x}
+                                  y={index * timeline.rowHeight + 4}
+                                  width={segmentWidth}
+                                  height={timeline.rowHeight - 12}
+                                  rx={2}
+                                  fill="var(--brand)"
+                                  opacity={0.85}
+                                >
+                                  <title>
+                                    {`${node ?? t("common.unknown")}
 ${new Date(
-                                        segment.firstTs * 1000,
-                                      ).toLocaleString()} → ${new Date(segment.lastTs * 1000).toLocaleString()}（${segment.count}次）`}
-                                    </title>
-                                  </rect>
-                                );
-                              })}
-                          </g>
-                        ))}
-                        <line
-                          x1={230}
-                          x2={width}
-                          y1={chartHeight - 10}
-                          y2={chartHeight - 10}
-                          stroke="var(--line)"
-                          strokeDasharray="3 4"
-                        />
-                        <text x={230} y={chartHeight - 1} fontSize="9" fill="var(--ink-muted)">
-                          {new Date(startTs * 1000).toLocaleDateString()}
-                        </text>
-                        <text x={width - 60} y={chartHeight - 1} fontSize="9" fill="var(--ink-muted)">
-                          现在
-                        </text>
-                      </svg>
-                    </div>
-                    <div className="mt-2 max-h-[150px] space-y-1 overflow-y-auto scroll-slim pr-1">
-                      {series.records.slice(0, 20).map((record) => (
-                        <div
-                          key={`${record.ts}-${record.ip}-${record.host}`}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-1 text-[10.5px]"
-                        >
-                          <span className="w-[120px] shrink-0 text-ink-muted">
-                            {new Date(record.ts * 1000).toLocaleString()}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate font-mono text-ink">{record.ip ?? "未知"}</span>
-                          <span className="w-[130px] shrink-0 truncate text-right text-ink-muted">
-                            {record.node ?? "—"}
-                          </span>
-                          <span className="w-[150px] shrink-0 truncate text-right font-mono text-[10px] text-ink-muted">
-                            {record.host}
-                          </span>
-                        </div>
+                                      segment.firstTs * 1000,
+                                    ).toLocaleString()} → ${new Date(segment.lastTs * 1000).toLocaleString()} · ${t("analytics.aiRecordCount")}: ${segment.count}`}
+                                  </title>
+                                </rect>
+                              );
+                            })}
+                        </g>
                       ))}
-                    </div>
-                  </>
-                );
-              })()}
+                      <line
+                        x1={timeline.timelineStart}
+                        x2={timeline.width}
+                        y1={timeline.chartHeight - 10}
+                        y2={timeline.chartHeight - 10}
+                        stroke="var(--line)"
+                        strokeDasharray="3 4"
+                      />
+                      <text x={timeline.timelineStart} y={timeline.chartHeight - 1} fontSize="9" fill="var(--ink-muted)">
+                        {new Date(timeline.startTs * 1000).toLocaleDateString()}
+                      </text>
+                      <text
+                        x={timeline.width - 12}
+                        y={timeline.chartHeight - 1}
+                        textAnchor="end"
+                        fontSize="9"
+                        fill="var(--ink-muted)"
+                      >
+                        {t("analytics.now")}
+                      </text>
+                    </svg>
+                  </div>
+                  <div className="mt-2 max-h-[150px] space-y-1 overflow-y-auto scroll-slim pr-1">
+                    {timeline.recentRecords.map((record) => (
+                      <div
+                        key={JSON.stringify([record.ts, record.node, record.host])}
+                        className="grid items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] sm:gap-3"
+                      >
+                        <span className="text-ink-muted">
+                          {new Date(record.ts * 1000).toLocaleString()}
+                        </span>
+                        <span className="break-all font-mono text-ink">
+                          {record.node ?? t("common.unknown")}
+                        </span>
+                        <span className="break-all font-mono text-ink-muted sm:text-right">
+                          {record.host}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
             <TextInput
               value={aiInput}
               onChange={(event) => setAiInput(event.target.value)}
-              placeholder="chatgpt.com"
+              placeholder="example.com"
+              aria-label={t("analytics.addDomain")}
               className="min-w-[180px] flex-1 font-mono text-[12px]"
             />
             <Button
@@ -449,19 +499,6 @@ ${new Date(
           </div>
         </Card>
 
-        <Card>
-          <CardHeader title={t("analytics.aiPrincipleTitle")} subtitle={t("analytics.aiPrincipleHint")} icon={<ShieldCheck size={15} />} />
-          <ul className="space-y-2.5 text-[11px] leading-5 text-ink-muted">
-            <li>· 每次检测到对 AI 平台域名的连接，记录：时间、命中域名、代理链最终节点、该节点当时的出口 IP。</li>
-            <li>· 出口 IP 通过混合代理端口实时查询（平台看到的即该 IP）；节点切换会立即产生新记录。</li>
-            <li>· 同一平台同一节点 60 秒内只记一次，避免刷屏；无流量时不会产生记录。</li>
-            <li>· 数据仅保存在本机 <span className="font-mono">stats/ai-exposure-*.jsonl</span>。</li>
-            <li>· 如出口 IP 暂时查询失败，记录为「未知」，后续访问会补记。</li>
-          </ul>
-          <div className="mt-3 rounded-lg border border-line bg-card px-2.5 py-2 text-[10.5px] leading-4 text-ink-muted">
-            {t("analytics.aiPrincipleFooter")}
-          </div>
-        </Card>
       </div>
     </>
   );

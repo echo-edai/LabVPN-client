@@ -7,12 +7,13 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::net::{SocketAddr, SocketAddrV4};
 
 use crate::error::{CoreError, CoreResult};
 use crate::util;
 
 /// 当前配置版本，结构变更时 +1 并在 [`AppConfig::migrate`] 中补迁移。
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 3;
 
 /// 默认参数（与 demand.md §9 保持一致）。
 pub mod defaults {
@@ -22,8 +23,16 @@ pub mod defaults {
     pub const CONTROLLER_PORT: u16 = 9097;
     /// fdu-connect SOCKS 端口（托管模式）
     pub const VPN_SOCKS_PORT: u16 = 11080;
-    /// 校内 VPN 服务器
+    /// 复旦旧版 SSL VPN 服务器
     pub const VPN_SERVER: &str = "stuvpn.fudan.edu.cn";
+    /// 复旦新版 aTrust VPN 服务器
+    pub const ATRUST_SERVER: &str = "vpn.fudan.edu.cn";
+    /// 复旦统一身份认证。
+    pub const ATRUST_IDP: &str = "id.fudan.edu.cn";
+    /// 复旦 UIS 登录入口。
+    pub const FUDAN_UIS: &str = "uis.fudan.edu.cn";
+    /// 复旦 aTrust 公网网关使用的直连解析器。
+    pub const ATRUST_PUBLIC_DNS: &str = "223.5.5.5";
     /// 校内 VPN 端口
     pub const VPN_PORT: u16 = 443;
     /// 复旦校内 DNS
@@ -269,6 +278,10 @@ pub struct CampusVpnConfig {
     pub enabled: bool,
     /// true：由 LabVPN 启动并托管 fdu-connect；false：复用已运行的实例
     pub managed: bool,
+    /// 托管连接使用的协议。旧配置迁移时沿用 EasyConnect。
+    pub protocol: CampusVpnProtocol,
+    /// aTrust 登录域留空时从网关选择浏览器认证方式。
+    pub login_domain: String,
     /// 上网账号
     pub username: String,
     /// 密码的密钥引用
@@ -310,6 +323,65 @@ pub struct CampusVpnConfig {
     pub keepalive_host: String,
     /// TCP KeepAlive 探测端口（默认 53）
     pub keepalive_port: u16,
+    /// 可选的单条校内端口转发（由 fdu-connect 在 RVPN 内监听）。
+    pub port_forwarding: Option<CampusPortForward>,
+}
+
+/// fdu-connect 校内 VPN 协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CampusVpnProtocol {
+    /// 旧版 SSL VPN。
+    EasyConnect,
+    /// 新版零信任 VPN，使用浏览器认证。
+    ATrust,
+}
+
+/// fdu-connect 端口转发配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CampusPortForward {
+    /// 转发协议。
+    pub protocol: PortForwardProtocol,
+    /// 本机监听地址，只允许回环地址，避免意外暴露校内服务。
+    pub bind_address: String,
+    /// RVPN 内的目标地址（IPv4:port）。
+    pub remote_address: String,
+}
+
+impl CampusPortForward {
+    /// 返回有效的回环监听地址。
+    pub fn bind_endpoint(&self) -> Option<SocketAddr> {
+        self.bind_address
+            .trim()
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|address| address.ip().is_loopback() && address.port() != 0)
+    }
+
+    /// 返回本机监听端口。
+    pub fn bind_port(&self) -> Option<u16> {
+        self.bind_endpoint().map(|address| address.port())
+    }
+
+    /// fdu-connect 的托管转发栈只支持 IPv4 文本地址。
+    pub fn remote_endpoint(&self) -> Option<SocketAddrV4> {
+        self.remote_address
+            .trim()
+            .parse::<SocketAddrV4>()
+            .ok()
+            .filter(|address| !address.ip().is_unspecified() && address.port() != 0)
+    }
+}
+
+/// fdu-connect 支持的转发协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortForwardProtocol {
+    /// TCP 端口转发。
+    Tcp,
+    /// UDP 端口转发。
+    Udp,
 }
 
 impl Default for CampusVpnConfig {
@@ -317,10 +389,12 @@ impl Default for CampusVpnConfig {
         Self {
             enabled: true,
             managed: true,
+            protocol: CampusVpnProtocol::ATrust,
+            login_domain: String::new(),
             username: String::new(),
             password_ref: Some(secret_keys::CAMPUS_PASSWORD.to_string()),
             totp_secret_ref: None,
-            server: defaults::VPN_SERVER.to_string(),
+            server: defaults::ATRUST_SERVER.to_string(),
             port: defaults::VPN_PORT,
             server_ip_override: None,
             socks_port: defaults::VPN_SOCKS_PORT,
@@ -336,6 +410,7 @@ impl Default for CampusVpnConfig {
             disable_fdu_dns: false,
             keepalive_host: "223.5.5.5".to_string(),
             keepalive_port: 53,
+            port_forwarding: None,
         }
     }
 }
@@ -453,9 +528,11 @@ impl RoutingPreset {
     /// 中文说明
     pub fn description_zh(self) -> &'static str {
         match self {
-            Self::Smart => "校内走 VPN、国内直连、国外走订阅，自动处理 SSH",
+            Self::Smart => {
+                "校内走 VPN、国内直连、国外与 AI 走订阅。未收录流量默认走订阅，避免直连暴露地址"
+            }
             Self::Minimal => "仅区分校内 / SSH / 订阅三类出口，不做国内直连",
-            Self::Strict => "开启广告拦截，国内域名与 IP 直连，其余全部走订阅",
+            Self::Strict => "开启广告拦截。国内域名与 IP 直连，AI 与其余流量走订阅",
             Self::Global => "所有流量都走代理（仍保留防环与局域网直连）",
             Self::Direct => "全部直连，仅用于排查网络问题",
         }
@@ -505,7 +582,7 @@ pub struct RoutingConfig {
     pub imported_rules: Option<std::sync::Arc<crate::rules::import::Profile>>,
     /// 是否拦截广告域名
     pub adblock: bool,
-    /// 是否使用 GEOSITE/GEOIP（需要 geo 数据文件）
+    /// 是否启用预制的全面分流（MetaCubeX 国内 / 非中国大陆 / AI 规则集）
     pub geo_rules: bool,
     /// 是否启用增强规则集（ACL4SSR 远程 rule-provider，需要联网）
     pub enhanced_rules: bool,
@@ -951,10 +1028,51 @@ impl AppConfig {
                 "混合代理端口不能与控制端口相同",
             ));
         }
-        if !self.campus_vpn.managed && self.campus_vpn.socks_port == self.engine.mixed_port {
+        if self.campus_vpn.enabled {
+            let socks = self.campus_vpn.socks_port;
+            if socks == self.engine.mixed_port || socks == self.engine.controller_port {
+                issues.push(ValidationIssue::error(
+                    "campusVpn.socksPort",
+                    "校内 SOCKS5 端口不能与混合代理或控制端口相同 / Campus SOCKS5 must use a separate port",
+                ));
+            }
+        }
+        self.validate_port_forwarding(issues);
+    }
+
+    fn validate_port_forwarding(&self, issues: &mut Vec<ValidationIssue>) {
+        if !self.campus_vpn.enabled {
+            return;
+        }
+        let Some(forward) = self.campus_vpn.port_forwarding.as_ref() else {
+            return;
+        };
+        if !self.campus_vpn.managed {
             issues.push(ValidationIssue::error(
-                "campusVpn.socksPort",
-                "复用模式的 SOCKS 端口不能与混合代理端口相同",
+                "campusVpn.portForwarding",
+                "端口转发需要由 LabVPN 托管 fdu-connect / Port forwarding requires managed fdu-connect",
+            ));
+        }
+        match forward.bind_port() {
+            None => issues.push(ValidationIssue::error(
+                "campusVpn.portForwarding.bindAddress",
+                "本地监听必须使用回环地址和非零端口 / Bind requires a loopback address and nonzero port",
+            )),
+            Some(port) if [
+                self.engine.mixed_port,
+                self.engine.controller_port,
+                self.campus_vpn.socks_port,
+            ]
+            .contains(&port) => issues.push(ValidationIssue::error(
+                "campusVpn.portForwarding.bindAddress",
+                "端口转发监听端口必须独立于 LabVPN 和校内 SOCKS5 端口 / Forward bind port must be separate",
+            )),
+            Some(_) => {}
+        }
+        if forward.remote_endpoint().is_none() {
+            issues.push(ValidationIssue::error(
+                "campusVpn.portForwarding.remoteAddress",
+                "托管端口转发的远端必须是 IPv4 地址和非零端口 / Managed forward requires an IPv4 destination and nonzero port",
             ));
         }
     }
@@ -1009,23 +1127,31 @@ impl AppConfig {
         if !vpn.enabled {
             return;
         }
-        if vpn.username.trim().is_empty() {
-            issues.push(ValidationIssue::error(
-                "campusVpn.username",
-                "请填写复旦上网账号",
-            ));
-        }
-        if vpn.password_ref.is_none() {
-            issues.push(ValidationIssue::error(
-                "campusVpn.password",
-                "请填写复旦上网密码",
-            ));
-        }
-        if vpn.server.trim().is_empty() {
-            issues.push(ValidationIssue::error(
-                "campusVpn.server",
-                "校内 VPN 服务器地址不能为空",
-            ));
+        if vpn.managed {
+            if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.username.trim().is_empty() {
+                issues.push(ValidationIssue::error(
+                    "campusVpn.username",
+                    "请填写复旦上网账号",
+                ));
+            }
+            if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.password_ref.is_none() {
+                issues.push(ValidationIssue::error(
+                    "campusVpn.password",
+                    "请填写复旦上网密码",
+                ));
+            }
+            if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.server.trim().is_empty() {
+                issues.push(ValidationIssue::error(
+                    "campusVpn.server",
+                    "校内 VPN 服务器地址不能为空",
+                ));
+            }
+            if vpn.protocol == CampusVpnProtocol::ATrust && !vpn.atrust_gateway_valid() {
+                issues.push(ValidationIssue::error(
+                    "campusVpn.server",
+                    "aTrust 需要网关域名和有效端口 / aTrust requires a gateway hostname and valid port",
+                ));
+            }
         }
         if let Some(ip) = vpn.server_ip_override.as_deref() {
             if !ip.trim().is_empty() && util::parse_ip(ip).is_none() {
@@ -1227,8 +1353,18 @@ impl AppConfig {
             )));
         }
         if version < CONFIG_VERSION {
-            // v0 -> v1：补全版本号并回填默认值（serde default 已覆盖大部分场景）
-            value["version"] = serde_json::json!(CONFIG_VERSION);
+            // 已保存的账号和网关继续使用旧协议，即使之前采用了非默认域名。
+            if value.get("campusVpn").is_none() {
+                value["campusVpn"] = serde_json::json!({});
+            }
+            if let Some(vpn) = value["campusVpn"].as_object_mut() {
+                vpn.entry("protocol")
+                    .or_insert_with(|| serde_json::json!("easyconnect"));
+                if vpn.get("protocol").and_then(serde_json::Value::as_str) == Some("easyconnect") {
+                    vpn.entry("server")
+                        .or_insert_with(|| serde_json::json!(defaults::VPN_SERVER));
+                }
+            }
         }
         let mut config: AppConfig = serde_json::from_value(value)?;
         config.version = CONFIG_VERSION;
@@ -1255,14 +1391,74 @@ impl AppConfig {
     }
 }
 
+impl CampusVpnConfig {
+    /// aTrust 保留网关域名，以校验证书和认证回调。
+    pub fn atrust_gateway_valid(&self) -> bool {
+        let host = self.server.trim();
+        self.port != 0
+            && !host.starts_with("*.")
+            && !host.ends_with('.')
+            && !host.contains('_')
+            && util::parse_ip(host).is_none()
+            && util::is_domain(host)
+    }
+
+    /// 判断托管的网关是否采用复旦新版 VPN 入口。
+    pub fn uses_fudan_atrust(&self) -> bool {
+        self.enabled
+            && self.managed
+            && self.protocol == CampusVpnProtocol::ATrust
+            && self
+                .server
+                .trim()
+                .eq_ignore_ascii_case(defaults::ATRUST_SERVER)
+    }
+
+    /// 返回必须直连并绕过 Fake-IP / 校内 DNS 的校内 VPN 控制面与认证域名。
+    pub fn control_hosts(&self) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let server = self.server.trim().to_ascii_lowercase();
+        let mut hosts = Vec::new();
+        if !server.is_empty() && util::parse_ip(&server).is_none() {
+            hosts.push(server.clone());
+        }
+        let is_fudan_gateway = server.is_empty()
+            || server == "fudan.edu.cn"
+            || server.ends_with(".fudan.edu.cn")
+            || server.eq_ignore_ascii_case(defaults::ATRUST_SERVER)
+            || server.eq_ignore_ascii_case(defaults::VPN_SERVER);
+        if is_fudan_gateway {
+            for host in [
+                defaults::ATRUST_IDP,
+                defaults::FUDAN_UIS,
+                defaults::VPN_SERVER,
+                defaults::ATRUST_SERVER,
+            ] {
+                hosts.push(host.to_string());
+            }
+        }
+        hosts.sort();
+        hosts.dedup();
+        hosts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn default_config_is_valid_enough() {
-        let config = AppConfig::default();
-        // 默认未配置账号，必然有错误，但不应 panic 或产生空消息
+        let mut config = AppConfig::default();
+        // 默认配置使用 aTrust 浏览器认证，不含致命错误，也不应 panic 或产生空消息
+        let issues = config.validate();
+        assert!(issues.iter().all(|i| !i.message.is_empty()));
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+
+        // EasyConnect 模式未填写账号时必须报 username 错误
+        config.campus_vpn.protocol = CampusVpnProtocol::EasyConnect;
         let issues = config.validate();
         assert!(issues.iter().any(|i| i.field == "campusVpn.username"));
         assert!(issues.iter().all(|i| !i.message.is_empty()));
@@ -1294,6 +1490,136 @@ mod tests {
         config.engine.controller_port = config.engine.mixed_port;
         let errors = config.errors();
         assert!(errors.iter().any(|e| e.field == "engine.mixedPort"));
+    }
+
+    #[test]
+    fn campus_port_must_be_separate_in_both_modes() {
+        let mut config = AppConfig::default();
+        let core_ports = [config.engine.mixed_port, config.engine.controller_port];
+        for managed in [true, false] {
+            config.campus_vpn.managed = managed;
+            for port in core_ports {
+                config.campus_vpn.socks_port = port;
+                assert!(config
+                    .errors()
+                    .iter()
+                    .any(|e| e.field == "campusVpn.socksPort"));
+            }
+        }
+        config.campus_vpn.enabled = false;
+        assert!(!config
+            .errors()
+            .iter()
+            .any(|e| e.field == "campusVpn.socksPort"));
+    }
+
+    #[test]
+    fn explicit_campus_socks_reuse_requires_no_login_fields() {
+        let mut config = AppConfig::default();
+        config.subscription.enabled = false;
+        config.campus_vpn.managed = false;
+        config.campus_vpn.username.clear();
+        config.campus_vpn.server.clear();
+        config.campus_vpn.password_ref = None;
+        assert!(config.errors().is_empty());
+
+        config.campus_vpn.managed = true;
+        assert!(config
+            .errors()
+            .iter()
+            .any(|e| e.field == "campusVpn.server"));
+
+        config.campus_vpn.protocol = CampusVpnProtocol::EasyConnect;
+        for field in [
+            "campusVpn.username",
+            "campusVpn.server",
+            "campusVpn.password",
+        ] {
+            assert!(config.errors().iter().any(|e| e.field == field));
+        }
+    }
+
+    #[test]
+    fn control_hosts_cover_fudan_sso_and_gateways_when_enabled() {
+        let mut vpn = CampusVpnConfig::default();
+        assert_eq!(
+            vpn.control_hosts(),
+            vec![
+                "id.fudan.edu.cn",
+                "stuvpn.fudan.edu.cn",
+                "uis.fudan.edu.cn",
+                "vpn.fudan.edu.cn",
+            ]
+        );
+        vpn.managed = false;
+        vpn.protocol = CampusVpnProtocol::EasyConnect;
+        vpn.server = "stuvpn.fudan.edu.cn".into();
+        assert!(vpn
+            .control_hosts()
+            .contains(&"uis.fudan.edu.cn".to_string()));
+        assert!(vpn.control_hosts().contains(&"id.fudan.edu.cn".to_string()));
+        vpn.server = "vpn.example.test".into();
+        assert_eq!(vpn.control_hosts(), vec!["vpn.example.test"]);
+        vpn.enabled = false;
+        assert!(vpn.control_hosts().is_empty());
+    }
+
+    #[test]
+    fn validates_one_loopback_port_forward_without_collisions() {
+        let mut config = AppConfig::default();
+        config.campus_vpn.username = "u".into();
+        config.campus_vpn.port_forwarding = Some(CampusPortForward {
+            protocol: PortForwardProtocol::Tcp,
+            bind_address: "127.0.0.1:9898".into(),
+            remote_address: "10.10.98.98:80".into(),
+        });
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+
+        config.campus_vpn.port_forwarding = Some(CampusPortForward {
+            protocol: PortForwardProtocol::Udp,
+            bind_address: "0.0.0.0:9898".into(),
+            remote_address: "10.10.98.98".into(),
+        });
+        let errors = config.errors();
+        assert!(errors
+            .iter()
+            .any(|issue| issue.field == "campusVpn.portForwarding.bindAddress"));
+        assert!(errors
+            .iter()
+            .any(|issue| issue.field == "campusVpn.portForwarding.remoteAddress"));
+
+        config.campus_vpn.port_forwarding = Some(CampusPortForward {
+            protocol: PortForwardProtocol::Tcp,
+            bind_address: "127.0.0.1:7897".into(),
+            remote_address: "10.10.98.98:80".into(),
+        });
+        assert!(config
+            .errors()
+            .iter()
+            .any(|issue| { issue.field == "campusVpn.portForwarding.bindAddress" }));
+    }
+
+    #[test]
+    fn managed_forward_accepts_only_the_sidecars_ipv4_target_format() {
+        let mut forward = CampusPortForward {
+            protocol: PortForwardProtocol::Tcp,
+            bind_address: " [::1]:9898 ".into(),
+            remote_address: " 192.0.2.10:22 ".into(),
+        };
+        assert_eq!(forward.bind_port(), Some(9898));
+        assert_eq!(
+            forward.remote_endpoint().unwrap().to_string(),
+            "192.0.2.10:22"
+        );
+        for bad in [
+            "server.school.test:22",
+            "[2001:db8::1]:22",
+            "192.0.2.10:0",
+            "0.0.0.0:22",
+        ] {
+            forward.remote_address = bad.into();
+            assert!(forward.remote_endpoint().is_none(), "{bad}");
+        }
     }
 
     #[test]

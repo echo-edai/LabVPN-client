@@ -34,20 +34,9 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    /// 加载（不存在或损坏时以空库启动；损坏文件会备份为 `.bak`）。
+    /// 加载（不存在时以空库启动；仅在确认文件损坏或硬件标识确定时备份，避免 I/O 或临时探测失败覆盖密钥库）。
     pub fn load(path: PathBuf) -> Self {
-        let key = derive_key();
-        let cache = match read_file(&path, &key) {
-            Ok(map) => map,
-            Err(message) => {
-                if path.exists() {
-                    log::warn!("密钥库读取失败（{message}），已备份并重新开始");
-                    let backup = path.with_extension("enc.bak");
-                    let _ = std::fs::rename(&path, backup);
-                }
-                BTreeMap::new()
-            }
-        };
+        let (key, cache) = load_store_state(&path);
         Self {
             path,
             key,
@@ -124,8 +113,144 @@ pub fn random_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn derive_key() -> [u8; 32] {
-    let machine = machine_id();
+#[derive(Debug, PartialEq, Eq)]
+enum ReadSecretError {
+    Io(String),
+    Corrupt(String),
+    DecryptMismatch(String),
+}
+
+impl std::fmt::Display for ReadSecretError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(msg) | Self::Corrupt(msg) | Self::DecryptMismatch(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn load_store_state(path: &Path) -> ([u8; 32], BTreeMap<String, String>) {
+    let fallback_path = fallback_id_path(path);
+    if let Some(hw_id) = platform_machine_id() {
+        let key = derive_key_from(&hw_id);
+        match read_file(path, &key) {
+            Ok(map) => return (key, map),
+            Err(ReadSecretError::Io(message)) => {
+                log::warn!("密钥库读取 I/O 失败（保留原文件不覆盖）: {message}");
+                return (key, BTreeMap::new());
+            }
+            Err(ReadSecretError::DecryptMismatch(message)) => {
+                if let Some((compat_key, map)) = try_compat_keys(path, &fallback_path) {
+                    return (compat_key, map);
+                }
+                log::warn!("密钥库解密失败（{message}），已备份损坏文件并重新开始");
+                backup_corrupted_file(path);
+                return (key, BTreeMap::new());
+            }
+            Err(ReadSecretError::Corrupt(message)) => {
+                log::warn!("密钥库格式损坏（{message}），已备份并重新开始");
+                backup_corrupted_file(path);
+                return (key, BTreeMap::new());
+            }
+        }
+    }
+
+    if let Some(fallback_id) = read_fallback_id(&fallback_path) {
+        let key = derive_key_from(&fallback_id);
+        match read_file(path, &key) {
+            Ok(map) => return (key, map),
+            Err(ReadSecretError::Io(message)) => {
+                log::warn!("密钥库读取 I/O 失败（保留原文件不覆盖）: {message}");
+                return (key, BTreeMap::new());
+            }
+            Err(ReadSecretError::DecryptMismatch(message)) => {
+                if let Some((legacy_key, map)) = try_legacy_key(path) {
+                    return (legacy_key, map);
+                }
+                log::warn!("硬件机器标识暂不可用且兜底密钥不匹配（{message}），保留原密钥库不覆盖");
+                return (key, BTreeMap::new());
+            }
+            Err(ReadSecretError::Corrupt(message)) => {
+                log::warn!("密钥库格式损坏（{message}），已备份并重新开始");
+                backup_corrupted_file(path);
+                return (key, BTreeMap::new());
+            }
+        }
+    }
+
+    let path_exists = std::fs::symlink_metadata(path).is_ok();
+    if path_exists {
+        if let Some((legacy_key, map)) = try_legacy_key(path) {
+            return (legacy_key, map);
+        }
+        let ephemeral_key = derive_key_from(&legacy_host_user_id());
+        log::warn!("硬件机器标识暂不可用，保留既有密钥库等待恢复");
+        return (ephemeral_key, BTreeMap::new());
+    }
+
+    let persisted_id = create_fallback_id(&fallback_path);
+    (derive_key_from(&persisted_id), BTreeMap::new())
+}
+
+fn try_compat_keys(
+    path: &Path,
+    fallback_path: &Path,
+) -> Option<([u8; 32], BTreeMap<String, String>)> {
+    if let Some(fallback_id) = read_fallback_id(fallback_path) {
+        let fallback_key = derive_key_from(&fallback_id);
+        if let Ok(map) = read_file(path, &fallback_key) {
+            return Some((fallback_key, map));
+        }
+    }
+    try_legacy_key(path)
+}
+
+fn try_legacy_key(path: &Path) -> Option<([u8; 32], BTreeMap<String, String>)> {
+    let legacy_key = derive_key_from(&legacy_host_user_id());
+    read_file(path, &legacy_key)
+        .ok()
+        .map(|map| (legacy_key, map))
+}
+
+fn fallback_id_path(path: &Path) -> PathBuf {
+    path.with_extension("id")
+}
+
+fn read_fallback_id(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    let trimmed = content.trim();
+    (trimmed.len() >= 16).then(|| trimmed.to_string())
+}
+
+fn create_fallback_id(path: &Path) -> String {
+    let id = random_hex(16);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if crate::services::engine::write_private_file(path, id.as_bytes(), true).is_ok() {
+        return id;
+    }
+    legacy_host_user_id()
+}
+
+fn backup_corrupted_file(path: &Path) {
+    let base_backup = path.with_extension("enc.bak");
+    let target = if std::fs::symlink_metadata(&base_backup).is_err() {
+        base_backup
+    } else {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        path.with_extension(format!("enc.bak.{ts}"))
+    };
+    let _ = std::fs::rename(path, target);
+}
+
+fn derive_key_from(machine: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(KEY_CONTEXT.as_bytes());
     hasher.update(machine.as_bytes());
@@ -135,7 +260,7 @@ fn derive_key() -> [u8; 32] {
     key
 }
 
-fn machine_id() -> String {
+fn platform_machine_id() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = crate::platform::hidden_command("ioreg")
@@ -146,7 +271,10 @@ fn machine_id() -> String {
             if let Some(index) = text.find("IOPlatformUUID") {
                 let rest = &text[index..];
                 if let Some(uuid) = rest.split('"').nth(3) {
-                    return uuid.trim().to_string();
+                    let trimmed = uuid.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
                 }
             }
         }
@@ -157,7 +285,7 @@ fn machine_id() -> String {
             if let Ok(content) = std::fs::read_to_string(path) {
                 let trimmed = content.trim();
                 if !trimmed.is_empty() {
-                    return trimmed.to_string();
+                    return Some(trimmed.to_string());
                 }
             }
         }
@@ -176,12 +304,15 @@ fn machine_id() -> String {
             let text = String::from_utf8_lossy(&output.stdout);
             if let Some(last) = text.split_whitespace().last() {
                 if last.len() > 8 {
-                    return last.to_string();
+                    return Some(last.to_string());
                 }
             }
         }
     }
-    // 兜底：主机名 + 用户名（仍能保证不同机器密钥不同）
+    None
+}
+
+fn legacy_host_user_id() -> String {
     let host = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "labvpn-host".to_string());
@@ -191,33 +322,47 @@ fn machine_id() -> String {
     format!("{host}-{user}")
 }
 
-fn read_file(path: &Path, key: &[u8; 32]) -> Result<BTreeMap<String, String>, String> {
-    if !path.exists() {
-        return Ok(BTreeMap::new());
+fn read_file(path: &Path, key: &[u8; 32]) -> Result<BTreeMap<String, String>, ReadSecretError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(ReadSecretError::Io(format!("读取元信息失败: {err}"))),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(ReadSecretError::Io("拒绝读取符号链接密钥库".to_string()));
     }
-    let raw = std::fs::read_to_string(path).map_err(|err| format!("读取失败: {err}"))?;
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| ReadSecretError::Io(format!("读取失败: {err}")))?;
     if raw.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
-    let file: SecretFile = serde_json::from_str(&raw).map_err(|err| format!("格式非法: {err}"))?;
+    let file: SecretFile = serde_json::from_str(&raw)
+        .map_err(|err| ReadSecretError::Corrupt(format!("格式非法: {err}")))?;
     if file.version != FILE_VERSION {
-        return Err(format!("版本不支持: {}", file.version));
+        return Err(ReadSecretError::Corrupt(format!(
+            "版本不支持: {}",
+            file.version
+        )));
     }
     let engine = base64::engine::general_purpose::STANDARD;
     let nonce = engine
         .decode(file.nonce.as_bytes())
-        .map_err(|err| format!("nonce 解码失败: {err}"))?;
+        .map_err(|err| ReadSecretError::Corrupt(format!("nonce 解码失败: {err}")))?;
     if nonce.len() != 12 {
-        return Err("nonce 长度非法".to_string());
+        return Err(ReadSecretError::Corrupt("nonce 长度非法".to_string()));
     }
     let data = engine
         .decode(file.data.as_bytes())
-        .map_err(|err| format!("数据解码失败: {err}"))?;
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|err| format!("密钥非法: {err}"))?;
+        .map_err(|err| ReadSecretError::Corrupt(format!("数据解码失败: {err}")))?;
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|err| ReadSecretError::Corrupt(format!("密钥非法: {err}")))?;
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), data.as_ref())
-        .map_err(|_| "解密失败（密钥不匹配或文件被篡改）".to_string())?;
-    serde_json::from_slice(&plaintext).map_err(|err| format!("内容解析失败: {err}"))
+        .map_err(|_| {
+            ReadSecretError::DecryptMismatch("解密失败（密钥不匹配或文件被篡改）".to_string())
+        })?;
+    serde_json::from_slice(&plaintext)
+        .map_err(|err| ReadSecretError::Corrupt(format!("内容解析失败: {err}")))
 }
 
 fn persist(path: &Path, key: &[u8; 32], cache: &BTreeMap<String, String>) -> CmdResult<()> {
@@ -237,13 +382,11 @@ fn persist(path: &Path, key: &[u8; 32], cache: &BTreeMap<String, String>) -> Cmd
         data: engine.encode(ciphertext),
     };
     let serialized = serde_json::to_string_pretty(&file)?;
-    let tmp = path.with_extension("enc.tmp");
-    std::fs::write(&tmp, serialized)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let tmp = path.with_extension("enc.tmp");
+    crate::services::engine::write_private_file(&tmp, serialized.as_bytes(), true)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -272,5 +415,57 @@ mod tests {
         let second = random_hex(16);
         assert_eq!(first.len(), 32);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn read_file_distinguishes_decrypt_mismatch_and_corrupt_json() {
+        let dir = std::env::temp_dir().join(format!("labvpn-secrets-err-{}", random_uuid()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("secrets.enc");
+        let k1 = derive_key_from("machine-a");
+        let k2 = derive_key_from("machine-b");
+        let mut data = BTreeMap::new();
+        data.insert("a".into(), "b".into());
+        persist(&path, &k1, &data).expect("persist");
+        assert!(matches!(
+            read_file(&path, &k2),
+            Err(ReadSecretError::DecryptMismatch(_))
+        ));
+
+        std::fs::write(&path, "{not-json").expect("write corrupt");
+        assert!(matches!(
+            read_file(&path, &k1),
+            Err(ReadSecretError::Corrupt(_))
+        ));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn backup_corrupted_file_never_overwrites_existing_backup() {
+        let dir = std::env::temp_dir().join(format!("labvpn-secrets-bak-{}", random_uuid()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let path = dir.join("secrets.enc");
+        let first_bak = path.with_extension("enc.bak");
+        std::fs::write(&first_bak, "important-first-backup").expect("write bak");
+        std::fs::write(&path, "{corrupt").expect("write corrupt");
+
+        backup_corrupted_file(&path);
+
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(&first_bak).expect("read first bak"),
+            "important-first-backup"
+        );
+        let timestamped: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("secrets.enc.bak.")
+            })
+            .collect();
+        assert_eq!(timestamped.len(), 1);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

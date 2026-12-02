@@ -87,3 +87,29 @@ export function newId(): string {
   }
   return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
+
+/** 合并并去重域名/网段列表（保持首次出现顺序）。 */
+export function mergeUniqueEntries(primary: string[], secondary: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of [...primary, ...secondary]) {
+    const item = raw.trim();
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}
+
+/** 解析逗号或换行分隔的文本为去重后的非空条目列表。 */
+export function parseEntryList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[\n,]/)) {
+    const item = part.trim();
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}

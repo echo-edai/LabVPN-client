@@ -13,6 +13,7 @@ import type {
   AppSnapshot,
   CampusStatus,
   ConfigEnvelope,
+  ConnectOutcome,
   CoreInfo,
   DiagnosticsResult,
   EngineStatus,
@@ -100,6 +101,7 @@ export interface AppStore {
   closeUpdateDialog: () => void;
   loadProxyGroups: () => Promise<void>;
   saveConfig: (config: AppConfig, secrets?: SecretUpdates) => Promise<boolean>;
+  importConfig: (json: string, secrets?: SecretUpdates) => Promise<boolean>;
   applyConfig: () => Promise<boolean>;
   connect: () => Promise<boolean>;
   disconnect: () => Promise<void>;
@@ -110,6 +112,7 @@ export interface AppStore {
   testSubscription: (url: string) => Promise<SubscriptionInfo | null>;
   refreshSubscription: () => Promise<void>;
   testVpn: () => Promise<VpnTestResult | null>;
+  clearVpnSession: () => Promise<boolean>;
   testSsh: (host: string, port: number) => Promise<SshTestResult | null>;
   selectProxy: (group: string, name: string) => Promise<void>;
   loadNodeCandidates: () => Promise<void>;
@@ -140,7 +143,15 @@ export interface AppStore {
 }
 
 let initialized = false;
+let initInFlight = false;
+let listenersRegistered = false;
 let mockTrafficTimer: ReturnType<typeof setInterval> | null = null;
+
+type Translator = (key: MessageKey, vars?: Record<string, string | number>) => string;
+
+function makeTranslator(language: Language): Translator {
+  return (key, vars) => translate(language, key, vars);
+}
 
 function messageOf(error: unknown): string {
   if (error instanceof IpcError) {
@@ -148,6 +159,77 @@ function messageOf(error: unknown): string {
   }
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+function envelopePatch(envelope: ConfigEnvelope, prevLanguage: Language) {
+  const themeMode = envelope.config.ui.theme;
+  const language = envelope.config.ui.language;
+  const resolvedTheme = resolveTheme(themeMode);
+  applyThemeClass(resolvedTheme);
+  return {
+    envelope,
+    config: envelope.config,
+    themeMode,
+    resolvedTheme,
+    language,
+    ...(language !== prevLanguage ? { t: makeTranslator(language) } : {}),
+  };
+}
+
+function handleValidatedEnvelope(
+  envelope: ConfigEnvelope,
+  get: () => AppStore,
+  set: (partial: Partial<AppStore>) => void,
+): boolean {
+  set({
+    ...envelopePatch(envelope, get().language),
+    busy: null,
+  });
+  const errors = envelope.validation.filter((issue) => issue.level === "error");
+  if (errors.length > 0) {
+    get().pushToast(
+      "error",
+      get().t("toast.validationFailed"),
+      errors.map((issue) => issue.message).join("；"),
+    );
+    return false;
+  }
+  get().pushToast("success", get().t("toast.saved"));
+  return true;
+}
+
+function handleConnectOutcome(
+  outcome: ConnectOutcome,
+  successKey: "toast.connected" | "toast.applied",
+  get: () => AppStore,
+  set: (partial: Partial<AppStore>) => void,
+) {
+  set({
+    engine: outcome.engine,
+    vpn: outcome.vpn,
+    campus: outcome.campus ?? get().campus,
+    busy: null,
+  });
+  const vpnFailed = outcome.vpn.enabled && outcome.vpn.state === "error";
+  const warnings = [...new Set(outcome.warnings.filter(Boolean))];
+  if (vpnFailed) {
+    get().pushToast(
+      "error",
+      get().t("toast.vpnError"),
+      outcome.vpn.lastError ?? warnings[0] ?? get().t("toast.failed"),
+    );
+    const extra = warnings.filter((warning) => warning !== outcome.vpn.lastError);
+    if (extra.length > 0) {
+      get().pushToast("error", get().t("common.warning"), extra.join("；"));
+    }
+  } else {
+    get().pushToast("success", get().t(successKey));
+    if (warnings.length === 1) {
+      get().pushToast("warn", get().t("common.warning"), warnings[0]);
+    } else if (warnings.length > 1) {
+      get().pushToast("warn", get().t("common.warning"), warnings.join("；"));
+    }
+  }
 }
 
 export const useAppStore = create<AppStore>()((set, get) => ({
@@ -181,15 +263,44 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   updateDialogOpen: false,
 
   init: async () => {
-    if (initialized) return;
-    initialized = true;
+    if (initialized || initInFlight) return;
+    initInFlight = true;
     set({ loading: true });
+
+    if (!listenersRegistered) {
+      listenersRegistered = true;
+      onEvent<EngineStatus>(EVENTS.engineStatus, (engine) => {
+        set({ engine });
+        if (engine.running) {
+          void get().loadProxyGroups();
+        }
+      });
+      onEvent<VpnStatus>(EVENTS.vpnStatus, (vpn) => set({ vpn }));
+      onEvent<CampusStatus>(EVENTS.campusStatus, (campus) => set({ campus }));
+      onEvent<TrafficPoint>(EVENTS.traffic, (point) => {
+        set((state) => ({
+          traffic: [...state.traffic, point].slice(-MAX_TRAFFIC_POINTS),
+        }));
+      });
+
+      if (typeof window !== "undefined" && window.matchMedia) {
+        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+          if (get().themeMode === "system") {
+            const theme = resolveTheme("system");
+            applyThemeClass(theme);
+            set({ resolvedTheme: theme });
+          }
+        });
+      }
+    }
+
     try {
       const snapshot = await api.getSnapshot();
       const themeMode = snapshot.config.config.ui.theme;
       const language = snapshot.config.config.ui.language;
       const resolvedTheme = resolveTheme(themeMode);
       applyThemeClass(resolvedTheme);
+      initialized = true;
       set({
         snapshot,
         ready: true,
@@ -207,33 +318,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         themeMode,
         resolvedTheme,
         language,
+        t: makeTranslator(language),
       });
 
-      onEvent<EngineStatus>(EVENTS.engineStatus, (engine) => {
-        set({ engine });
-        if (engine.running) {
-          void get().loadProxyGroups();
-        }
-      });
-      onEvent<VpnStatus>(EVENTS.vpnStatus, (vpn) => set({ vpn }));
-      onEvent<CampusStatus>(EVENTS.campusStatus, (campus) => set({ campus }));
-      onEvent<TrafficPoint>(EVENTS.traffic, (point) => {
-        set((state) => ({
-          traffic: [...state.traffic, point].slice(-MAX_TRAFFIC_POINTS),
-        }));
-      });
-
-      if (window.matchMedia) {
-        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-          if (get().themeMode === "system") {
-            const theme = resolveTheme("system");
-            applyThemeClass(theme);
-            set({ resolvedTheme: theme });
-          }
-        });
-      }
-
-      if (!isTauri) {
+      if (!isTauri && !mockTrafficTimer) {
         // 浏览器预览：预填历史流量 + 每秒追加，便于图表预览
         const prefill: TrafficPoint[] = [];
         let previous: TrafficPoint | undefined;
@@ -261,16 +349,25 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         }, 3000);
       }
     } catch (error) {
+      initialized = false;
       set({ loading: false, ready: true });
-      get().pushToast("error", "初始化失败", messageOf(error));
+      get().pushToast("error", get().t("toast.initFailed"), messageOf(error));
+    } finally {
+      initInFlight = false;
     }
   },
 
-  t: (key, vars) => translate(get().language, key, vars),
+  t: makeTranslator("zh-CN"),
 
   refresh: async () => {
+    const ownsBusy = !get().busy;
+    if (ownsBusy) set({ busy: "refresh" });
     try {
       const snapshot = await api.getSnapshot();
+      const language = snapshot.config.config.ui.language;
+      const themeMode = snapshot.config.config.ui.theme;
+      const resolvedTheme = resolveTheme(themeMode);
+      applyThemeClass(resolvedTheme);
       set({
         snapshot,
         config: snapshot.config.config,
@@ -283,9 +380,15 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         core: snapshot.core,
         presets: snapshot.presets,
         logs: snapshot.logs,
+        themeMode,
+        resolvedTheme,
+        language,
+        ...(language !== get().language ? { t: makeTranslator(language) } : {}),
       });
     } catch (error) {
-      get().pushToast("error", "刷新失败", messageOf(error));
+      get().pushToast("error", get().t("toast.failed"), messageOf(error));
+    } finally {
+      if (ownsBusy && get().busy === "refresh") set({ busy: null });
     }
   },
 
@@ -343,18 +446,23 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "save" });
     try {
       const envelope = await api.saveConfig(config, secrets);
-      set({
-        envelope,
-        config: envelope.config,
-        themeMode: envelope.config.ui.theme,
-        language: envelope.config.ui.language,
-        busy: null,
-      });
-      get().pushToast("success", get().t("toast.saved"));
-      return true;
+      return handleValidatedEnvelope(envelope, get, set);
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", "保存失败", messageOf(error));
+      get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+      return false;
+    }
+  },
+
+  importConfig: async (json, secrets = {}) => {
+    if (get().busy) return false;
+    set({ busy: "save" });
+    try {
+      const envelope = await api.importConfig(json, secrets);
+      return handleValidatedEnvelope(envelope, get, set);
+    } catch (error) {
+      set({ busy: null });
+      get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
       return false;
     }
   },
@@ -368,17 +476,16 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         set({ busy: null });
         return false;
       }
-      set({ engine: outcome.engine, vpn: outcome.vpn, campus: outcome.campus ?? get().campus });
-      set({ busy: null });
-      get().pushToast("success", get().t("toast.applied"));
+      handleConnectOutcome(outcome, "toast.applied", get, set);
       void get().refreshSystemInfo();
-      if (outcome?.warnings.length) {
-        get().pushToast("warn", get().t("common.warning"), outcome.warnings[0]);
-      }
+      void get().loadLogs();
       return true;
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
+      void get().refreshSystemInfo();
+      void get().loadLogs();
       return false;
     }
   },
@@ -388,23 +495,18 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "connect" });
     try {
       const outcome = await api.startEngine();
-      set({
-        engine: outcome.engine,
-        vpn: outcome.vpn,
-        campus: outcome.campus ?? get().campus,
-        busy: null,
-      });
-      get().pushToast("success", get().t("toast.connected"));
+      handleConnectOutcome(outcome, "toast.connected", get, set);
       void get().refreshSystemInfo();
-      if (outcome.warnings.length > 0) {
-        get().pushToast("warn", get().t("common.warning"), outcome.warnings[0]);
-      }
       void get().loadProxyGroups();
       void get().loadLogs();
       return true;
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      void api.engineStatus().then((engine) => set({ engine })).catch(() => undefined);
+      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
+      void get().refreshSystemInfo();
+      void get().loadLogs();
       return false;
     }
   },
@@ -416,11 +518,19 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       const engine = await api.stopEngine();
       set({ engine, proxyGroups: [], busy: null });
       get().pushToast("info", get().t("toast.disconnected"));
-      void get().refreshSystemInfo();
-      void get().loadLogs();
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      try {
+        const engine = await api.engineStatus();
+        set({ engine, proxyGroups: engine.running ? get().proxyGroups : [] });
+      } catch {
+        // 忽略二次状态同步失败
+      }
+    } finally {
+      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
+      void get().refreshSystemInfo();
+      void get().loadLogs();
     }
   },
 
@@ -429,13 +539,17 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "restart" });
     try {
       const outcome = await api.restartEngine();
-      set({ engine: outcome.engine, vpn: outcome.vpn, busy: null });
-      get().pushToast("success", get().t("toast.connected"));
+      handleConnectOutcome(outcome, "toast.connected", get, set);
       void get().refreshSystemInfo();
       void get().loadProxyGroups();
+      void get().loadLogs();
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      void api.engineStatus().then((engine) => set({ engine })).catch(() => undefined);
+      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
+      void get().refreshSystemInfo();
+      void get().loadLogs();
     }
   },
 
@@ -459,6 +573,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   importSubscription: async (url, name) => {
+    if (get().busy) return false;
     set({ busy: "subscription" });
     try {
       const subscription = await api.importSubscription(url, name);
@@ -468,12 +583,13 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       return true;
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", get().t("toast.importOk") + "失败", messageOf(error));
+      get().pushToast("error", get().t("toast.importFailed"), messageOf(error));
       return false;
     }
   },
 
   testSubscription: async (url) => {
+    if (get().busy) return null;
     set({ busy: "subscription-test" });
     try {
       const info = await api.testSubscription(url);
@@ -488,6 +604,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   refreshSubscription: async () => {
+    if (get().busy) return;
     set({ busy: "subscription" });
     try {
       const subscription = await api.refreshSubscription();
@@ -500,6 +617,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   testVpn: async () => {
+    if (get().busy) return null;
     set({ busy: "vpn-test" });
     try {
       const result = await api.testVpnConnection();
@@ -517,7 +635,26 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
+  clearVpnSession: async () => {
+    if (get().busy) return false;
+    set({ busy: "vpn-clear" });
+    try {
+      const envelope = await api.clearVpnSession();
+      set({
+        ...envelopePatch(envelope, get().language),
+        busy: null,
+      });
+      get().pushToast("info", get().t("setupCampus.sessionCleared"));
+      return true;
+    } catch (error) {
+      set({ busy: null });
+      get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      return false;
+    }
+  },
+
   testSsh: async (host, port) => {
+    if (get().busy) return null;
     set({ busy: "ssh-test" });
     try {
       const result = await api.testSsh(host, port);
@@ -601,6 +738,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   testProxyDelay: async () => {
+    if (get().busy) return;
     set({ busy: "delay" });
     try {
       const groups = get().proxyGroups;
@@ -610,7 +748,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     } catch (error) {
       get().pushToast("error", get().t("toast.testFailed"), messageOf(error));
     } finally {
-      set({ busy: null });
+      if (get().busy === "delay") set({ busy: null });
     }
   },
 
@@ -624,6 +762,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   installHelper: async () => {
+    if (get().busy) return;
     set({ busy: "helper" });
     try {
       const result = await api.installHelper();
@@ -637,6 +776,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   uninstallHelper: async () => {
+    if (get().busy) return;
     set({ busy: "helper" });
     try {
       const result = await api.uninstallHelper();
@@ -650,6 +790,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   startHelperElevated: async () => {
+    if (get().busy) return;
     set({ busy: "helper" });
     try {
       const result = await api.startHelperElevated();
@@ -699,7 +840,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   setLanguage: (language) => {
-    set({ language });
+    set({ language, t: makeTranslator(language) });
     const config = get().config;
     if (config) set({ config: { ...config, ui: { ...config.ui, language } } });
   },
@@ -744,6 +885,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   diagnose: async (input) => {
+    if (get().busy) return null;
     set({ busy: "diagnose" });
     try {
       const result = await api.diagnoseTarget(input);
@@ -798,10 +940,14 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   resetConfig: async () => {
+    if (get().busy) return false;
     set({ busy: "reset" });
     try {
       const envelope = await api.resetConfig();
-      set({ envelope, config: envelope.config, busy: null });
+      set({
+        ...envelopePatch(envelope, get().language),
+        busy: null,
+      });
       get().pushToast("info", get().t("settings.reset"));
       return true;
     } catch (error) {

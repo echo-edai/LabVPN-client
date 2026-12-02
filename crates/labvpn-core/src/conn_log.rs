@@ -4,10 +4,10 @@
 //!
 //! - **外网连接**：走 `🚀 代理` 组（订阅节点）
 //! - **校园网连接**：走 `🎓 校内` 组（fdu-connect RVPN）
-//! - **直连**：`using DIRECT`
+//! - **直连**：实际出口为 `DIRECT`，也包含代理组选择直连的情况
 //! - **SSH 连接**：目标端口 22 / 进程名为 ssh / mihomo `🖥 SSH-*` 出站
 //!
-//! 分类优先级：SSH > 校园网 > 代理 > 直连。这样「ssh 到校内主机」会出现在 SSH 页，
+//! 分类优先级：SSH > 直连 > 校园网 > 代理。这样「ssh 到校内主机」会出现在 SSH 页，
 //! 方便单独排查 SSH 场景；普通校内流量仍在校园网页。
 
 use serde::{Deserialize, Serialize};
@@ -51,14 +51,17 @@ pub fn classify(line: &str) -> Option<ConnCategory> {
     if is_ssh(line) {
         return Some(ConnCategory::Ssh);
     }
+    if line.rsplit_once(" using ").is_some_and(|(_, route)| {
+        let route = route.trim_end().trim_end_matches('"');
+        route == "DIRECT" || route.ends_with("[DIRECT]")
+    }) {
+        return Some(ConnCategory::Direct);
+    }
     if line.contains("🎓 校内") || line.contains("[🏫 校内 VPN]") {
         return Some(ConnCategory::Campus);
     }
     if line.contains("🚀 代理") {
         return Some(ConnCategory::Proxy);
-    }
-    if line.contains("using DIRECT") || line.contains("[DIRECT]") {
-        return Some(ConnCategory::Direct);
     }
     // 其他命名策略组（用户自定义）按代理处理
     line.contains("using ").then_some(ConnCategory::Proxy)
@@ -97,6 +100,20 @@ mod tests {
     fn classifies_direct_connection() {
         let line = r#"time="2026-10-27T16:02:24.429423000+08:00" level=info msg="[TCP] 198.18.0.1:54972(WeChat) --> szextshort.weixin.qq.com:80 match RuleSet(ChinaDomainFallback) using DIRECT""#;
         assert_eq!(classify(line), Some(ConnCategory::Direct));
+    }
+
+    #[test]
+    fn effective_direct_wins_over_group() {
+        for group in ["🎓 校内", "🚀 代理", "🐟 漏网之鱼"] {
+            let prefix = "[TCP] 127.0.0.1:45000 --> example.test:443 match Match";
+            assert_eq!(
+                classify(&format!("{prefix} using {group}[DIRECT]\"")),
+                Some(ConnCategory::Direct)
+            );
+        }
+        let via_node =
+            "[TCP] 127.0.0.1:45000 --> example.test:443 match Match using 🚀 代理[node[DIRECT]]";
+        assert_eq!(classify(via_node), Some(ConnCategory::Proxy));
     }
 
     #[test]

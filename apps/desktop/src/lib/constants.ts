@@ -36,9 +36,24 @@ export const SECRET_KEYS = {
 export const EVENTS = {
   engineStatus: "engine://status",
   vpnStatus: "vpn://status",
+  vpnAuth: "vpn://auth",
+  vpnAuthDone: "vpn://auth-done",
   campusStatus: "campus://status",
   traffic: "traffic://update",
   navigateSettings: "navigate://settings",
 } as const;
+
+export const CAMPUS_GATEWAYS = {
+  atrust: "vpn.fudan.edu.cn",
+  easyconnect: "stuvpn.fudan.edu.cn",
+} as const;
+
+export function campusSessionKey(campus: {
+  server: string;
+  port: number;
+  loginDomain: string;
+}): string {
+  return `campus_vpn.atrust:${campus.server.trim().toLowerCase()}:${campus.port}:${campus.loginDomain.trim()}`;
+}
 
 export const MAX_TRAFFIC_POINTS = 60;

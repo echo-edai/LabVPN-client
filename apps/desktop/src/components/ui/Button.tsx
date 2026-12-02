@@ -17,13 +17,12 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variants: Record<Variant, string> = {
   primary:
-    "text-white bg-gradient-to-br from-[var(--brand)] to-[var(--brand-strong)] shadow-[0_10px_30px_-12px_rgba(37,99,235,0.7)] hover:brightness-110 active:brightness-95",
+    "text-white bg-gradient-to-br from-[var(--brand)] to-[var(--brand-strong)] shadow-lg shadow-brand/25 hover:brightness-110 active:brightness-95",
   secondary:
     "border border-line bg-card text-ink hover:bg-card-strong hover:border-line-strong",
   ghost: "text-ink-soft hover:text-ink hover:bg-card",
-  danger: "text-white bg-err/90 hover:bg-err shadow-[0_10px_30px_-14px_rgba(244,63,94,0.6)]",
-  success:
-    "text-white bg-emerald-500/90 hover:bg-emerald-500 shadow-[0_10px_30px_-14px_rgba(16,185,129,0.6)]",
+  danger: "text-white bg-err/90 hover:bg-err shadow-lg shadow-err/25",
+  success: "text-white bg-ok/90 hover:bg-ok shadow-lg shadow-ok/25",
 };
 
 const sizes: Record<Size, string> = {

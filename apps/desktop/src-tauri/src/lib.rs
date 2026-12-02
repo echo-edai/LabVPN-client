@@ -27,7 +27,7 @@ use crate::state::AppState;
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -100,6 +100,8 @@ pub fn run() {
             commands::vpn::stop_vpn,
             commands::vpn::vpn_status,
             commands::vpn::test_vpn_connection,
+            commands::vpn::answer_vpn_auth,
+            commands::vpn::clear_vpn_session,
             commands::vpn::analyze_vpn_logs,
             commands::vpn::test_ssh,
             commands::system::inspect_environment,
@@ -123,53 +125,61 @@ pub fn run() {
             commands::system::detect_campus_now,
         ])
         .build(tauri::generate_context!())
-        .expect("构建 LabVPN 失败")
-        .run(|app, event| {
-            // macOS：点击 Dock 图标时若没有可见窗口（窗口被关闭按钮隐藏到托盘/菜单栏），
-            // 重新显示主窗口。没有这段处理时，窗口隐藏后点 Dock 图标会“没反应”。
-            #[cfg(target_os = "macos")]
-            if let RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } = &event
-            {
-                if !*has_visible_windows {
-                    show_main_window(app);
-                }
+    {
+        Ok(app) => app,
+        Err(err) => {
+            log::error!("构建 LabVPN 失败: {err}");
+            eprintln!("构建 LabVPN 失败: {err}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|app, event| {
+        // macOS：点击 Dock 图标时若没有可见窗口（窗口被关闭按钮隐藏到托盘/菜单栏），
+        // 重新显示主窗口。没有这段处理时，窗口隐藏后点 Dock 图标会“没反应”。
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = &event
+        {
+            if !*has_visible_windows {
+                show_main_window(app);
             }
-            // 退出时务必断开核心并关闭系统代理，避免留下指向已停止端口的代理设置；
-            // 同时覆盖托盘「退出」（app.exit）与窗口全部关闭两种路径，只执行一次。
-            if matches!(&event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-                if EXIT_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                if let Some(state) = app.try_state::<AppState>() {
-                    state
-                        .exiting
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    tauri::async_runtime::block_on(async {
-                        if let Err(err) = services::orchestrator::disconnect(state.inner()).await {
-                            state.logs.error(
-                                "shutdown",
-                                format!("退出清理未完成，下次启动将重试：{err}"),
-                            );
-                        }
-                        // Windows 等「提权临时启动」模式：退出时关闭 helper
-                        if !services::helper::is_installed() {
-                            if let Ok(token) =
-                                services::helper::ensure_token(&state.paths.token_file)
-                            {
-                                let _ = services::helper::shutdown(
-                                    services::helper::default_port(),
-                                    &token,
-                                )
-                                .await;
-                            }
-                        }
-                    });
-                }
+        }
+        // 退出时务必断开核心并关闭系统代理，避免留下指向已停止端口的代理设置；
+        // 同时覆盖托盘「退出」（app.exit）与窗口全部关闭两种路径，只执行一次。
+        if matches!(&event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+            if EXIT_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
-        });
+            if let Some(state) = app.try_state::<AppState>() {
+                state
+                    .exiting
+                    .store(true, std::sync::atomic::Ordering::Release);
+                state
+                    .disconnect_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.vpn.cancel_inflight();
+                tauri::async_runtime::block_on(async {
+                    if let Err(err) = services::orchestrator::disconnect(state.inner()).await {
+                        state
+                            .logs
+                            .error("shutdown", format!("退出清理未完成，下次启动将重试：{err}"));
+                    }
+                    // Windows 等「提权临时启动」模式：退出时关闭 helper
+                    if !services::helper::is_installed() {
+                        if let Ok(token) = services::helper::ensure_token(&state.paths.token_file) {
+                            let _ = services::helper::shutdown(
+                                services::helper::default_port(),
+                                &token,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+        }
+    });
 }
 
 /// 系统托盘。

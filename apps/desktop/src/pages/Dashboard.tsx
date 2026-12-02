@@ -31,7 +31,8 @@ export function Dashboard() {
           <Button
             size="sm"
             variant="secondary"
-            icon={<RefreshCw size={13} className={busy ? "animate-spin" : ""} />}
+            disabled={busy === "refresh"}
+            icon={<RefreshCw size={13} className={busy === "refresh" ? "animate-spin" : ""} />}
             onClick={() => void refresh()}
           >
             {t("common.refresh")}

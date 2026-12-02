@@ -49,6 +49,10 @@
 - Rust 应用层：配置真相源、生成 mihomo 配置、编排生命周期、系统集成。
 - React：只渲染与交互，不拼配置。
 
+混合代理端口是固定入口，可同时接受 HTTP 和 SOCKS5；只有内部控制端口可临时避让。校内 SOCKS5 是独立出站端口，即使因处于校内暂未连接，也不会分配给控制接口。托管模式不接管已有监听器；复用模式仅对所配置的 `127.0.0.1` 端口做无认证 SOCKS5 握手，不从握手结果推断进程身份或远端可达性。
+
+可选的单条校内端口转发由托管的 fdu-connect 提供，不是 `school` SOCKS5 出站的前置条件。LabVPN 校验回环监听地址、IPv4 目标和端口隔离，按 TCP/UDP 检查绑定后才登录。`[[port_forwarding]]` 位于 TOML 末尾，避免将根级的 DNS 和域名配置读入转发表。托管启动检查 SOCKS5 和转发监听，登录测试只使用临时 SOCKS5。
+
 ## 3. 进程模型与两种运行模式
 
 | 模式 | 谁运行 mihomo | 权限 | 能力 | 默认 |
@@ -90,7 +94,7 @@
 
 ### 4.3 流量路径（校内）
 
-校园网检测命中 → 不启动 fdu-connect → `🎓 校内` 组切到 `DIRECT` → 校内流量走本地网络，其余规则不变。
+校园网检测命中且启用「校内自动跳过 VPN」→ 不启动 fdu-connect → `🎓 校内` 组切到 `DIRECT` → 校内流量走本地网络，其余规则不变。离校时先热切换校内组，再恢复 VPN 连接，后台登录期间不会沿用旧的直连选择。
 
 ### 4.4 校园网检测
 
@@ -105,11 +109,11 @@
 | Wi-Fi SSID | `fduwireless*`、`FudanUniversity`、`eduroam`（尽力而为） | 中 |
 | 默认路由特征 | 网关/接口提示（辅助诊断） | 低 |
 
-关键实现：**探针绑定物理接口**以绕过第三方 TUN（Shadowrocket/Clash TUN）对默认路由的劫持：
+关键实现：**探针绑定物理接口**，不把 `utun` 等虚拟默认网卡当作校园网网卡。未成功绑定的探针即使可达，也只显示为诊断信息，不计入校内评分：
 
 - macOS：`setsockopt(IPPROTO_IP, IP_BOUND_IF, ifindex)`（免提权）
-- Windows：`setsockopt(IPPROTO_IP, IP_UNICAST_IF, ifindex)`（免提权）
-- Linux：优先 `SO_BINDTODEVICE`（需 root/helper），否则绑定源 IP 后普通探测，仍失败则仅用 IP 段/SSID 信号
+- Windows：当前探针未实现绑卡，自动判定依赖本地 IP 段和 Wi-Fi SSID，可手动覆盖。
+- Linux：尝试按接口索引绑定；平台或权限不允许时仅使用 IP 段/SSID 信号。
 
 结果结构：`CampusStatus { on_campus, confidence, signals[], checked_at, manual_override }`。
 状态机每 60s 或网络变更（接口 up/down、默认路由变化）时重检；`manual_override` 优先。

@@ -90,13 +90,16 @@ impl Supervisor {
                 write_file(&rules_dir.join(name), content.as_bytes(), false)
                     .map_err(|err| format!("写入内置规则失败: {err}"))?;
             }
-            // 内置 geodata（避免 mihomo 首次启动联网下载）
+            // 内置 geodata（避免 mihomo 首次启动联网下载，拒绝跟随符号链接）
             if let Some(bin_dir) = self.core_path.parent() {
                 for name in ["GeoSite.dat", "geoip.metadb"] {
                     let source = bin_dir.join(name);
                     let target = self.workdir.join(name);
-                    if source.is_file() && !target.exists() {
-                        let _ = fs::copy(&source, &target);
+                    let source_regular = fs::symlink_metadata(&source)
+                        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if source_regular && fs::symlink_metadata(&target).is_err() {
+                        let _ = copy_regular_nofollow(&source, &target);
                     }
                 }
             }
@@ -124,14 +127,28 @@ impl Supervisor {
 
             // 核心日志轮转：长期运行会持续追加，超过 20MB 时归档一份，避免无限增长
             const MAX_CORE_LOG_BYTES: u64 = 20 * 1024 * 1024;
-            if let Ok(metadata) = fs::metadata(&self.log_path) {
+            if let Ok(metadata) = fs::symlink_metadata(&self.log_path) {
+                if metadata.file_type().is_symlink() {
+                    return Err("核心日志路径不能为符号链接".to_string());
+                }
                 if metadata.len() > MAX_CORE_LOG_BYTES {
-                    let _ = fs::rename(&self.log_path, self.workdir.join("core.log.1"));
+                    let rotated = self.workdir.join("core.log.1");
+                    if let Ok(rot_meta) = fs::symlink_metadata(&rotated) {
+                        if rot_meta.file_type().is_symlink() {
+                            let _ = fs::remove_file(&rotated);
+                        }
+                    }
+                    let _ = fs::rename(&self.log_path, rotated);
                 }
             }
-            let stdout = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
+            let mut log_opts = fs::OpenOptions::new();
+            log_opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                log_opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+            }
+            let stdout = log_opts
                 .open(&self.log_path)
                 .map_err(|err| format!("打开核心日志失败: {err}"))?;
             let stderr = stdout
@@ -157,7 +174,11 @@ impl Supervisor {
                 .spawn()
                 .map_err(|err| format!("启动核心失败（{}）: {err}", self.core_path.display()))?;
             let pid = child.id();
-            let _ = fs::write(self.workdir.join("mihomo.pid"), format!("{pid}\n"));
+            let _ = write_file(
+                &self.workdir.join("mihomo.pid"),
+                format!("{pid}\n").as_bytes(),
+                false,
+            );
             inner.child = Some(child);
             inner.started_at = Some(Instant::now());
             inner.last_error = None;
@@ -321,14 +342,51 @@ fn status_locked(log_path: &Path, inner: &mut Inner) -> CoreStatus {
     }
 }
 
-/// 覆盖并删除敏感文件。
+/// 复制常规文件到目标（拒绝符号链接，目标必须尚不存在）。
+fn copy_regular_nofollow(source: &Path, target: &Path) -> io::Result<()> {
+    let mut src_opts = fs::OpenOptions::new();
+    src_opts.read(true);
+    let mut dst_opts = fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        src_opts.custom_flags(libc::O_NOFOLLOW);
+        dst_opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut src = src_opts.open(source)?;
+    let mut dst = dst_opts.open(target)?;
+    io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
+}
+
+/// 覆盖并删除敏感文件（覆盖全部长度，上限 16 MiB）；遇符号链接仅删除链接本身。
 fn secure_remove(path: &Path) {
     use std::io::Write;
-    if let Ok(metadata) = fs::metadata(path) {
+    const MAX_ZERO_BYTES: u64 = 16 * 1024 * 1024;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            let _ = fs::remove_file(path);
+            return;
+        }
         if metadata.is_file() && metadata.len() > 0 {
-            let len = metadata.len() as usize;
-            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
-                let _ = file.write_all(&vec![0u8; len.min(4096)]);
+            let mut options = fs::OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Ok(mut file) = options.open(path) {
+                let zeros = [0u8; 64 * 1024];
+                let mut remaining = metadata.len().min(MAX_ZERO_BYTES);
+                while remaining > 0 {
+                    let chunk = (remaining as usize).min(zeros.len());
+                    if file.write_all(&zeros[..chunk]).is_err() {
+                        break;
+                    }
+                    remaining -= chunk as u64;
+                }
                 let _ = file.sync_all();
             }
         }
@@ -628,5 +686,44 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
         assert!(result.is_err());
         assert!(!retained_key && !retained_config);
+    }
+
+    #[test]
+    fn secure_remove_zeroes_full_length_and_removes_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "labvpn-secure-rm-{}-{}",
+            std::process::id(),
+            next_generation()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.yaml");
+        let payload = vec![b'A'; 128 * 1024 + 17];
+        write_file(&target, &payload, true).unwrap();
+
+        secure_remove(&target);
+
+        assert!(!target.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_remove_unlinks_symlink_without_zeroing_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "labvpn-secure-sym-{}-{}",
+            std::process::id(),
+            next_generation()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let real_file = dir.join("real.txt");
+        let link_file = dir.join("link.yaml");
+        fs::write(&real_file, b"keep-me-intact").unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        secure_remove(&link_file);
+
+        assert!(fs::symlink_metadata(&link_file).is_err());
+        assert_eq!(fs::read(&real_file).unwrap(), b"keep-me-intact");
+        fs::remove_dir_all(dir).unwrap();
     }
 }

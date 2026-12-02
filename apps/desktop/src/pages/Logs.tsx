@@ -97,6 +97,8 @@ export function Logs() {
     [logs, tab, connFilter, level, query],
   );
 
+  const reversed = useMemo(() => [...filtered].reverse(), [filtered]);
+
   const runAnalysis = async () => {
     setAnalyzing(true);
     try {
@@ -267,7 +269,7 @@ export function Logs() {
           <EmptyState icon={<ScrollText size={22} />} title={t("logs.empty")} />
         ) : (
           <div className="scroll-slim max-h-[calc(100vh-320px)] space-y-0.5 overflow-y-auto pr-1 font-mono text-[11px] leading-5">
-            {[...filtered].reverse().map((entry) => (
+            {reversed.map((entry) => (
               <div key={entry.id} className="flex gap-2 rounded px-2 py-0.5 hover:bg-card">
                 <span className="shrink-0 text-ink-muted">{entry.ts}</span>
                 <span className={cn("w-[44px] shrink-0 uppercase", levelColor[entry.level] ?? "text-ink-muted")}>

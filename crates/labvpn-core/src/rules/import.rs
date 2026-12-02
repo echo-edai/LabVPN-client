@@ -353,6 +353,7 @@ fn parse_outlet(policy: &str, groups: &BTreeMap<String, String>) -> Option<Outle
             "PROXY" => return Some(Outlet::Proxy),
             "DIRECT" => return Some(Outlet::Direct),
             "REJECT" | "REJECT-DROP" | "REJECT-NO-DROP" => return Some(Outlet::Reject),
+            "SCHOOL" => return Some(Outlet::Campus),
             _ if label == names::GROUP_PROXY => return Some(Outlet::Proxy),
             _ if label == names::GROUP_CAMPUS => return Some(Outlet::Campus),
             _ if label == names::GROUP_SSH => return Some(Outlet::Ssh),

@@ -2,6 +2,24 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.0] — 2026-12-02
+
+### Added
+- **校园网内核切换为 `AkiraSalvare/fdu-connect`（默认 `aTrust` 协议）**：集成上游 `1cc606fb7a76` 与桌面认证补丁，支持原生 WebView 窗口完成复旦 UIS / 微信扫码 / MFA 登录、本地加密缓存登录态免弹窗秒连、一键清除会话以及授信终端解绑（`CodeDevice`）。
+- **校园托管端口转发与默认规则完善**：支持一条受限回环 TCP/UDP 端口转发，固定 `mixed-port` 入口与复用模式 SOCKS5 握手验证；预置 MetaCubeX 分流与 AI 服务清单，支持导入规则实时核验与历史出站统计。
+
+### Fixed & Security
+- **彻底修复反复无法登录的链路问题**：移除 `vpn.rs` 4 个废弃 TOML 键，修复 aTrust 中继裸 IP TLS 报错、过期会话永久死循环、WebView 跳转过窄、EasyConnect 正则 panic、Windows 校内探测误判、`on_campus_changed` / `start_vpn` 启停顺序倒置，以及 `uis/id/vpn/stuvpn.fudan.edu.cn` DNS/Fake-IP/路由自劫持；aTrust 设置 `proxy_all = false` 与 `auto_detect_interface = true`。
+- **前端弹窗死锁与状态同步修复**：修复 `VpnAuthDialog` 取消/超时无法关闭与托盘启动丢事件竞态，显式呈现 VPN 失败原因与引导，修复中英文实时切换并完成英文词条 100% 对齐。
+- **特权 Helper 与密钥/路径安全加固**：`labvpn-helper 0.2.0` 支持 `SIGTERM`/`SIGINT` 优雅回收 `mihomo`、Unix `O_NOFOLLOW` 防护与全长安全擦除；收紧 `open_path` 白名单并脱敏诊断/导出配置中的 Token 与订阅链接。
+
+## [0.1.25]
+
+- 固定 Clash 兼容的 `mixed-port` 入口；端口被占用时明确失败，不再偷偷改用相邻端口。
+- 复用模式只核验用户指定的 SOCKS5 端口；`school` 规则映射到校内出口，并校验校内 SOCKS5 与核心端口隔离。
+- 托管模式支持一条 fdu-connect TCP/UDP `port_forwarding`，默认只允许回环监听并加入端口冲突校验。
+- 关闭校内 VPN 自动跳过时，校内分流组不再错误地优先选择直连。
+
 ## [0.1.24]
 
 - 导入档案卡片区分未保存、待应用和实时核验；重连后从 mihomo 读回所加载的规则及命中次数。

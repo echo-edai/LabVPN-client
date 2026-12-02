@@ -248,6 +248,9 @@ pub struct RuleProvider {
     /// 更新间隔（秒）
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub interval: u32,
+    /// 下载规则集使用的出站
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 /// 域名嗅探。

@@ -40,9 +40,29 @@ export interface ProbeTarget {
   timeoutMs: number;
 }
 
+export type PortForwardProtocol = "tcp" | "udp";
+
+export interface CampusPortForward {
+  protocol: PortForwardProtocol;
+  bindAddress: string;
+  remoteAddress: string;
+}
+
+export type CampusVpnProtocol = "easyconnect" | "atrust";
+
+export type VpnAuthKind = "sms" | "totp" | "radius" | "device";
+
+export interface VpnAuthPrompt {
+  id: string;
+  kind: VpnAuthKind;
+  message?: string;
+}
+
 export interface CampusVpnConfig {
   enabled: boolean;
   managed: boolean;
+  protocol: CampusVpnProtocol;
+  loginDomain: string;
   username: string;
   passwordRef: string | null;
   totpSecretRef: string | null;
@@ -65,6 +85,8 @@ export interface CampusVpnConfig {
   keepaliveHost: string;
   /** TCP KeepAlive 探测端口（53 = TCP DNS） */
   keepalivePort: number;
+  /** 可选的一条校内端口转发 */
+  portForwarding: CampusPortForward | null;
 }
 
 export type SshAuthType = "password" | "privateKey";
@@ -171,7 +193,6 @@ export interface EgressSampleDto {
   ts: number;
   route: "direct" | "proxy" | string;
   ip: string;
-  node: string | null;
 }
 
 export interface CampusPointDto {
@@ -192,13 +213,11 @@ export interface AnalyticsData {
 
 export interface AiExposureRecord {
   ts: number;
-  ip: string | null;
   node: string | null;
   host: string;
 }
 
-export interface AiIpSegment {
-  ip: string;
+export interface AiRouteSegment {
   node: string | null;
   firstTs: number;
   lastTs: number;
@@ -208,7 +227,7 @@ export interface AiIpSegment {
 export interface AiDomainSeries {
   domain: string;
   records: AiExposureRecord[];
-  segments: AiIpSegment[];
+  segments: AiRouteSegment[];
 }
 
 export interface AiExposureData {

@@ -95,7 +95,10 @@ pub fn envelope(paths: &AppPaths, config: &AppConfig, secrets: &SecretStore) -> 
 
 /// 配置中引用到的全部密钥键。
 pub fn referenced_secret_keys(config: &AppConfig) -> Vec<String> {
-    let mut keys = vec![config.engine.controller_secret_ref.clone()];
+    let mut keys = vec![
+        config.engine.controller_secret_ref.clone(),
+        crate::services::vpn::session_key(&config.campus_vpn),
+    ];
     if let Some(key) = &config.campus_vpn.password_ref {
         keys.push(key.clone());
     }
@@ -130,7 +133,32 @@ pub fn ensure_controller_secret(secrets: &SecretStore, config: &AppConfig) -> Cm
     secrets.get_or_create(key, 24)
 }
 
-/// 供测试/诊断使用：把配置序列化为 JSON。
+/// 供测试/诊断使用：把配置序列化为 JSON（脱敏订阅 URL 中的敏感查询参数）。
 pub fn export_json(config: &AppConfig) -> CmdResult<String> {
-    Ok(serde_json::to_string_pretty(config)?)
+    let mut sanitized = config.clone();
+    sanitized.subscription.url = crate::util::redact_url(&sanitized.subscription.url);
+    Ok(serde_json::to_string_pretty(&sanitized)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn referenced_secret_keys_includes_atrust_session_key() {
+        let config = AppConfig::default();
+        let expected = crate::services::vpn::session_key(&config.campus_vpn);
+        let keys = referenced_secret_keys(&config);
+        assert!(keys.contains(&expected));
+    }
+
+    #[test]
+    fn export_json_redacts_subscription_url_query_secrets() {
+        let mut config = AppConfig::default();
+        config.subscription.url =
+            "https://sub.example.com/api/v1/client/subscribe?token=super-secret-123&flag=1".into();
+        let exported = export_json(&config).expect("export config");
+        assert!(!exported.contains("super-secret-123"));
+        assert!(exported.contains("https://sub.example.com/api/v1/client/subscribe"));
+    }
 }

@@ -171,7 +171,7 @@ pub fn generate(config: &AppConfig, ctx: &RuntimeContext) -> CoreResult<Generate
             store_selected: false,
             store_fake_ip: true,
         },
-        dns: build_dns(config),
+        dns: build_dns(config, ctx),
         tun,
         proxies,
         proxy_providers,
@@ -210,7 +210,7 @@ fn build_rule_context(config: &AppConfig, ctx: &RuntimeContext) -> RuleContext {
         on_campus: ctx.on_campus,
         vpn_configured: ctx.vpn_configured,
         vpn_running: ctx.vpn_running,
-        vpn_server_host: config.campus_vpn.server.clone(),
+        vpn_server_host: config.campus_vpn.server.trim().to_ascii_lowercase(),
         vpn_server_ips: ctx.vpn_server_ips.clone(),
         vpn_process_name: ctx.vpn_process_name.clone(),
         core_process_name: ctx.core_process_name.clone(),
@@ -229,7 +229,7 @@ fn ssh_routes_configured(config: &AppConfig) -> bool {
             .any(|route| !route.value.trim().is_empty())
 }
 
-fn build_dns(config: &AppConfig) -> DnsSection {
+fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
     let dns = &config.routing.dns;
     let mut fake_ip_filter = vec![
         "*.lan".to_string(),
@@ -239,15 +239,21 @@ fn build_dns(config: &AppConfig) -> DnsSection {
         "*.msftncsi.com".to_string(),
     ];
     fake_ip_filter.extend(dns.fake_ip_filter_extra.iter().cloned());
-    fake_ip_filter.sort();
-    fake_ip_filter.dedup();
-
     let mut nameserver_policy = BTreeMap::new();
-    if !dns.campus_dns.trim().is_empty() {
+    // 仅在处于校园网或校内 VPN 隧道已运行时，才把复旦域名交给校内 DNS（202.120.224.26），
+    // 避免离校且未连 VPN 时所有复旦域名 DNS 查询被不可达的内网 DNS 黑洞。
+    if (ctx.on_campus || ctx.vpn_running) && !dns.campus_dns.trim().is_empty() {
         for domain in campus_domains(config) {
             nameserver_policy.insert(format!("+.{domain}"), vec![dns.campus_dns.clone()]);
         }
     }
+    for host in config.campus_vpn.control_hosts() {
+        // 登录入口与校内 VPN 控制面始终需要真实公网 DNS 解析，避免绕回尚未连接的校内组或 Fake-IP。
+        fake_ip_filter.push(host.clone());
+        nameserver_policy.insert(host, dns.nameservers.clone());
+    }
+    fake_ip_filter.sort();
+    fake_ip_filter.dedup();
 
     DnsSection {
         enable: true,
@@ -429,6 +435,7 @@ fn provider_to_section(provider: &rules::providers::ProviderSpec) -> RuleProvide
             path: path.clone(),
             payload: None,
             interval: 0,
+            proxy: None,
         },
         rules::providers::ProviderSource::Http { url, path } => RuleProvider {
             kind: "http".to_string(),
@@ -438,6 +445,7 @@ fn provider_to_section(provider: &rules::providers::ProviderSpec) -> RuleProvide
             path: path.clone(),
             payload: None,
             interval: provider.interval,
+            proxy: provider.proxy.clone(),
         },
         rules::providers::ProviderSource::Inline { payload } => RuleProvider {
             kind: "inline".to_string(),
@@ -447,6 +455,7 @@ fn provider_to_section(provider: &rules::providers::ProviderSpec) -> RuleProvide
             path: String::new(),
             payload: Some(payload.clone()),
             interval: 0,
+            proxy: None,
         },
     }
 }
@@ -476,7 +485,8 @@ fn build_sniffer() -> SnifferSection {
 
 fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
     let mut warnings = Vec::new();
-    if ctx.vpn_configured && !ctx.vpn_running && !ctx.on_campus {
+    let skip_vpn = ctx.on_campus && config.campus_vpn.skip_when_on_campus;
+    if ctx.vpn_configured && !ctx.vpn_running && !skip_vpn {
         warnings.push("校内 VPN 尚未连接：10.0.0.0/8 的访问可能失败".to_string());
     }
     if config.ssh_proxy.enabled && ctx.ssh_runtime.is_none() {
@@ -489,7 +499,10 @@ fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
         warnings.push("控制端口密钥为空：外部控制 API 将不可用".to_string());
     }
     if config.routing.geo_rules {
-        warnings.push("已启用 geo 规则：首次运行需下载 geosite/geoip 数据（约 20MB）".to_string());
+        warnings.push(
+            "已预制全面分流：AI 与常见国外服务立即走订阅。MetaCubeX 规则集每日从镜像更新，不依赖 geosite.dat"
+                .to_string(),
+        );
     }
     warnings
 }
@@ -637,5 +650,73 @@ mod tests {
             })
             .replace("\r\n", "\n");
         assert_eq!(expected, actual, "生成结果与快照不一致");
+    }
+
+    #[test]
+    fn exempts_fudan_sso_and_avoids_off_campus_dns_blackhole() {
+        let mut config = demo_config();
+        config.campus_vpn.managed = false;
+        config.campus_vpn.protocol = crate::config::CampusVpnProtocol::EasyConnect;
+        config.campus_vpn.server = crate::config::defaults::VPN_SERVER.into();
+
+        // 离校且 VPN 未启动时，绝不能把 +.fudan.edu.cn 指向不可达的 202.120.224.26
+        let mut ctx = demo_context();
+        ctx.on_campus = false;
+        ctx.vpn_running = false;
+        let generated = generate(&config, &ctx).expect("generate off-campus");
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+        let policy = yaml["dns"]["nameserver-policy"].as_mapping().unwrap();
+        assert!(
+            !policy.contains_key(serde_yaml_ng::Value::String("+.fudan.edu.cn".into())),
+            "off-campus without VPN must not route +.fudan.edu.cn to 202.120.224.26"
+        );
+        let fake_ip_filter = yaml["dns"]["fake-ip-filter"].as_sequence().unwrap();
+        for host in [
+            "id.fudan.edu.cn",
+            "uis.fudan.edu.cn",
+            "vpn.fudan.edu.cn",
+            "stuvpn.fudan.edu.cn",
+        ] {
+            assert!(
+                fake_ip_filter.contains(&serde_yaml_ng::Value::String(host.into())),
+                "missing fake-ip-filter for {host}"
+            );
+            assert_eq!(
+                policy[serde_yaml_ng::Value::String(host.into())],
+                serde_yaml_ng::Value::Sequence(vec![
+                    serde_yaml_ng::Value::String("223.5.5.5".into()),
+                    serde_yaml_ng::Value::String("119.29.29.29".into()),
+                ]),
+                "expected public DNS policy for {host}"
+            );
+            assert!(
+                generated
+                    .plan
+                    .rules
+                    .contains(&format!("DOMAIN,{host},DIRECT")),
+                "missing DIRECT prelude rule for {host}"
+            );
+        }
+
+        // VPN 运行时，+.fudan.edu.cn 走校内 DNS，而 SSO/控制面域名仍走公网 DNS
+        ctx.vpn_running = true;
+        let running = generate(&config, &ctx).expect("generate with vpn");
+        let yaml_running: serde_yaml_ng::Value = serde_yaml_ng::from_str(&running.yaml).unwrap();
+        let running_policy = yaml_running["dns"]["nameserver-policy"]
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            running_policy[serde_yaml_ng::Value::String("+.fudan.edu.cn".into())],
+            serde_yaml_ng::Value::Sequence(vec![serde_yaml_ng::Value::String(
+                "202.120.224.26".into()
+            )])
+        );
+        assert_eq!(
+            running_policy[serde_yaml_ng::Value::String("uis.fudan.edu.cn".into())],
+            serde_yaml_ng::Value::Sequence(vec![
+                serde_yaml_ng::Value::String("223.5.5.5".into()),
+                serde_yaml_ng::Value::String("119.29.29.29".into()),
+            ])
+        );
     }
 }

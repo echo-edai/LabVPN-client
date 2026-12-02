@@ -271,6 +271,30 @@ mod tests {
     }
 
     #[test]
+    fn ai_services_use_proxy_before_remote_sets() {
+        let plan = plan_fixture();
+        let payloads = crate::rules::providers::builtin_payloads().expect("payloads");
+        for input in [
+            "claude.ai",
+            "api.anthropic.com",
+            "chatgpt.com",
+            "github.com",
+        ] {
+            let outcome = match_target(input, &plan, &payloads);
+            assert!(outcome.matched, "{input}");
+            assert!(
+                outcome.rule.contains("ProxyServices"),
+                "{input} 命中了 {}",
+                outcome.rule
+            );
+            assert_eq!(outcome.outbound, crate::rules::names::GROUP_PROXY);
+        }
+        let direct = match_target("www.baidu.com", &plan, &payloads);
+        assert!(direct.rule.contains("ChinaDomainFallback"));
+        assert_eq!(direct.outbound, "DIRECT");
+    }
+
+    #[test]
     fn falls_through_to_match() {
         let plan = plan_fixture();
         let payloads = crate::rules::providers::builtin_payloads().expect("payloads");

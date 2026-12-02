@@ -20,7 +20,7 @@
 | `🎓 校内` | select | `DIRECT`、`🏫 FDU-RVPN` | **校园网检测结果决定**：校内=`DIRECT`，校外=`FDU-RVPN` |
 | `🐧 SSH 转发` | select | `DIRECT`、`🖥 SSH-*`、`🚀 代理` | SSH 绑定目标出口 |
 | `🛑 广告拦截` | select | `REJECT`、`DIRECT` | 广告规则命中处 |
-| `🐟 漏网之鱼` | select | `🚀 代理`、`DIRECT` | `MATCH` 兜底 |
+| `🐟 漏网之鱼` | select | 有订阅时 `🚀 代理`、`DIRECT`；否则反过来 | `MATCH` 兜底。未收录流量默认走订阅 |
 
 > 组切换通过 mihomo REST API（`PUT /proxies/:name`）热生效，**不重启核心**。
 
@@ -37,9 +37,13 @@
  8  RULE-SET,FDUDomain,🎓 校内                       # 复旦域名
  9  <SSH 绑定规则（若配置）>                          # DOMAIN/IP-CIDR → 🐧 SSH 转发
 10  RULE-SET,ADBlock,🛑 广告拦截                      # 若开启
-11  RULE-SET,ChinaDomain,DIRECT                     # 国内域名
-12  GEOIP,CN,DIRECT,no-resolve                      # 国内 IP
-13  MATCH,🐟 漏网之鱼                                # 其余 → 订阅
+11  RULE-SET,ProxyServices,🚀 代理                 # 内置 AI / 国外服务，无需等待下载
+12  RULE-SET,MetaAnthropic / MetaOpenAI / MetaAi   # MetaCubeX AI 全集
+13  DOMAIN-SUFFIX,cn + ChinaDomainFallback,DIRECT  # 国内域名
+14  RULE-SET,MetaCn,DIRECT                          # MetaCubeX 国内域名
+15  RULE-SET,MetaNotCn,🚀 代理                      # 非中国大陆域名
+16  RULE-SET,MetaCnIp,DIRECT,no-resolve             # 国内 IP
+17  MATCH,🐟 漏网之鱼                                # 未收录 → 订阅
 ```
 
 设计要点：
@@ -91,7 +95,11 @@
 
 策略组映射到 LabVPN 的订阅、直连、拦截、校内、SSH 出口，不保留 Shadowrocket 的单独节点选择、地区测速组、DNS、脚本、URL 重写和 MITM。`USER-AGENT`、`URL-REGEX`、逻辑表达式、`IP-ASN`（需要另一个数据文件）等会显示为跳过。规则上限 100,000 条，单次内容和转换结果分别限制为 3 MiB。
 
-顺序为：防环、已有高优先级手写规则、LAN/校内/SSH、已有普通手写规则、导入档案、内置广告与国内规则、兜底。`global` 和 `direct` 模式不执行规则分流。导入档案只在加入草稿并保存后持久化；卡片中的「保存并重连」会保存规则页的草稿并更换会话，已有 SSH 和代理连接会中断。
+Clash YAML 规则引用 `school`（不区分大小写）时，映射到 LabVPN 的「校内」组。端口由「校内 VPN」页管理，不从 `proxies` 或 `mixed-port` 自动导入。校内启用「校内自动跳过 VPN」时，校内组仍按 LabVPN 的配置直连。
+
+普通 `school` 规则只需要一个校内 SOCKS5 出站，不需要另开端口转发。仅在需把一个固定服务映射到本机时，才配置一条 TCP/UDP 转发：本机监听用回环地址（如 `127.0.0.1:9898` 或 `[::1]:9898`），远端用 `IPv4:端口`。这条转发只在托管模式写入 `[[port_forwarding]]`，监听端口与混合端口、控制端口、校内 SOCKS5 端口隔离。
+
+顺序为：防环、已有高优先级手写规则、LAN/校内/SSH、已有普通手写规则、导入档案、广告、内置国外服务、国内规则、兜底。`global` 和 `direct` 模式不执行规则分流。导入档案只在加入草稿并保存后持久化；卡片中的「保存并重连」会保存规则页的草稿并更换会话，已有 SSH 和代理连接会中断。
 
 「核心已核验」由 mihomo 的回环控制接口返回，不是配置预览。LabVPN 检查规则模式、导入规则在实时列表中的位置、策略及兜底，并逐个校验内联集合的条数和内容。档案与当前会话不同、规则被禁用、模式或接口不可用时不会显示完整生效。命中次数来自运行中的导入规则，不含共享的 `MATCH` 计数；它不是远端看到的公网 IP，也不证明每个请求走了同一条出口。
 
@@ -102,11 +110,21 @@
 | `fdu-domain.yaml` | `DOMAIN-SUFFIX,fudan.edu.cn` / `fducslg.com` / `fduhole.com` / `fudan.sh.cn` 等 | [fdu-netrules](https://github.com/AkiraSalvare/fdu-netrules) + 官方域名核对 | `npm run sync:rules` 同步 |
 | `fdu-ip.yaml` | `IP-CIDR,10.0.0.0/8` | fdu-netrules | 同上 |
 | `lan.yaml` | 私有/保留网段 | 内置 | 手工 |
-| `china-domain.yaml` | CN 域名（离线兜底） | ACL4SSR / meta-rules-dat | 同步脚本 |
-| `china-ip.yaml` | CN IP（离线兜底） | meta-rules-dat | 同步脚本 |
+| `china-domain-fallback.yaml` | 常见国内域名（离线兜底） | 手工维护 | 随版本 |
+| `proxy-services.yaml` | 必须走订阅的 AI / 开发 / 通讯后缀 | 按 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 的 AI 与国外服务归并 | 随版本 |
 | `adblock.yaml` | 广告域名 | ACL4SSR BanAD | 同步脚本 |
 
-> mihomo 也支持 `GEOSITE,cn` / `GEOIP,CN`（依赖 geo 数据文件）；生成器优先使用内置离线 rule-provider（可用、可审计），geo 规则作为可选开关。
+> 「全面分流」默认开启，不再依赖约 20MB 的 `geosite.dat` / `geoip.dat`。生成器预制这些 mihomo rule-provider（`format: mrs`，每天从 jsDelivr 的 `testingcf` 镜像更新，下载走 DIRECT）：
+>
+> | 规则集 | 上游 | 出口 |
+> |---|---|---|
+> | `MetaAnthropic` / `MetaOpenAI` / `MetaAi` | `geosite/anthropic`、`openai`、`category-ai-!cn` | 🚀 代理 |
+> | `MetaCn` | `geosite/cn` | DIRECT |
+> | `MetaNotCn` | `geosite/geolocation-!cn` | 🚀 代理 |
+> | `MetaCnIp` | `geoip/cn` | DIRECT, no-resolve |
+> | `MetaAds` | `geosite/category-ads-all` | 🛑 广告拦截（仅广告拦截或严格预设） |
+>
+> 顺序按 [机场世界对规则顺序的说明](https://jichangl.world/knowledge/rule-sets/) 和 [Clash 分流规则生成器](https://clashv.com/tools/rules/)：具体服务域名在国内规则之前，国内 IP 在域名之后，`MATCH` 兜底走代理。内置 `ProxyServices` 在远程集合下载完成前就生效。
 >
 > 本地补充域名（上游未覆盖）在 `scripts/sync-rules.mjs` 的 `EXTRA_DOMAINS` 维护，目前为
 > `fdu.edu.cn`、`fudanpress.com`、`fudan.sh.cn`（`yjsxktest.fudan.sh.cn`，研究生选课/课表备用站）。
@@ -214,17 +232,16 @@ tun:
 
 ## 国内直连与兜底策略
 
-规则顺序（在自定义规则之后）：
+规则顺序（在自定义规则、校内和 SSH 之后）：
 
-1. `DOMAIN-SUFFIX,cn` → DIRECT（所有 .cn 域名）
-2. 内置 `ChinaDomainFallback` 规则集 → DIRECT（常见国内站点兜底）
-3. `GEOSITE,cn` → DIRECT（国内域名库）
-4. `GEOIP,CN` → DIRECT（国内 IP 库，no-resolve）
-5. `GEOSITE,geolocation-!cn` → 🚀 代理（国外域名显式走订阅代理）
+1. 内置 `ProxyServices` → 🚀 代理（Claude、ChatGPT、Google、GitHub 等，离线即生效）
+2. `MetaAnthropic` / `MetaOpenAI` / `MetaAi` → 🚀 代理
+3. `DOMAIN-SUFFIX,cn` 与 `ChinaDomainFallback`、`MetaCn` → DIRECT
+4. `MetaNotCn` → 🚀 代理
+5. `MetaCnIp` → DIRECT（no-resolve）
 6. `MATCH,🐟 漏网之鱼`
 
-**🐟 漏网之鱼 默认出口为 DIRECT**（可手动切换到代理）。因此未命中任何规则的流量默认直连，
-不会被动走代理；国外流量由第 5 条显式路由到订阅节点，不再依赖兜底组。
+有订阅时，**🐟 漏网之鱼 的默认出口是 🚀 代理**（仍可手动改成直连）。国内站点靠前面的域名和 IP 规则直连；还没被规则集收录的国外服务不会直连出去。未配置订阅时，兜底仍是直连。
 
 > `GLOBAL` 是 mihomo 内置的全局出口组（Global 模式下使用），规则模式下不参与分流，
 > UI 已隐藏。

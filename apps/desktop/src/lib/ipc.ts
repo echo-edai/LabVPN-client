@@ -137,6 +137,8 @@ export const api = {
   stopVpn: () => call<VpnStatus>("stop_vpn"),
   vpnStatus: () => call<VpnStatus>("vpn_status"),
   testVpnConnection: () => call<VpnTestResult>("test_vpn_connection"),
+  clearVpnSession: () => call<ConfigEnvelope>("clear_vpn_session"),
+  answerVpnAuth: (id: string, code: string | null) => call<void>("answer_vpn_auth", { id, code }),
   analyzeVpnLogs: () => call<VpnLogAnalysis>("analyze_vpn_logs"),
   testSsh: (host: string, port: number) => call<SshTestResult>("test_ssh", { host, port }),
 

@@ -75,8 +75,8 @@ LabVPN 把「Clash 订阅 + 复旦 RVPN + 公网 SSH 中转」整合进一个桌
   - **AI 平台 IP 暴露记录**：按域名记录 ChatGPT/Claude/Gemini 等平台实际看到的出口 IP 与节点，
     点击平台查看 IP 暴露时间线；支持自定义平台域名。
   - 数据仅存本机 `stats/`（默认保留 90 天），不上传云端。
-- **分流规则**：`10.0.0.0/8`/复旦域名 → 校内；`DOMAIN-SUFFIX,cn` + `GEOSITE,cn` + `GEOIP,CN` → 直连；
-  `GEOSITE,geolocation-!cn` → 订阅代理；`🐟 漏网之鱼` 默认直连（可手动切换代理）。
+- **分流规则**：`10.0.0.0/8`/复旦域名 → 校内；内置 AI 与国外服务、MetaCubeX 非中国大陆域名 → 订阅；
+  国内域名与 IP → 直连。有订阅时 `🐟 漏网之鱼` 默认走订阅，避免未收录的国外服务直连。
 - **TUN 全流量 + 系统代理双模式**：TUN 一次提权启用（helper），不可用时自动降级。
 - **跨平台**：macOS（ARM/Intel）、Windows 10/11、Ubuntu 22.04+、AlmaLinux 9+。
 - **可扩展**：纯逻辑核心库（`labvpn-core`）、数据驱动的规则/预设、平台 trait。

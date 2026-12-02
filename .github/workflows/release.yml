@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.25.10"
           cache: false
 
       - name: Install Linux dependencies
@@ -162,7 +162,7 @@ jobs:
             详见该标签下的 `docs/RELEASE-${{ inputs.tag || github.ref_name }}.md`。
             使用 TUN 的用户请在断开后更新特权服务。macOS 的 ad-hoc 签名不代表 Apple 公证。
           releaseDraft: true
-          prerelease: true
+          prerelease: false
           args: ${{ matrix.args }}
 
       - name: Verify macOS bundle signature
@@ -187,8 +187,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 打包的 fdu-connect 是「上游 a904877 + vendor/fdu-connect/robust-socks.patch」的
-          # 修改版，因此这里附带**修改后的完整源码**（AGPL-3.0 §6 Corresponding Source）。
-          ARCHIVE="fdu-connect-source-a904877-robust-socks.tar.gz"
-          tar -czf "$ARCHIVE" -C vendor fdu-connect
-          gh release upload "${{ inputs.tag || github.ref_name }}" "$ARCHIVE" --clobber
+          # 上传构建该二进制时实际使用的完整源码。
+          gh release upload "${{ inputs.tag || github.ref_name }}" work/sidecars/fdu-connect-source-*.tar.gz --clobber
+
+  publish:
+    name: Finalize Release
+    needs: build
+    if: inputs.platform != 'macos-arm'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          NOTES_FILE="docs/RELEASE-${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            gh release edit "$TAG" --draft=false --prerelease=false --title "LabVPN ${TAG}" --notes-file "$NOTES_FILE"
+          else
+            gh release edit "$TAG" --draft=false --prerelease=false --title "LabVPN ${TAG}"
+          fi
