@@ -84,42 +84,52 @@ export function EnvironmentPanel() {
   const startupPending = report?.startupItems.some((item) => item.disabled !== true);
   return (
     <Card>
-      <CardHeader title={t("environment.title")} subtitle={t("environment.subtitle")} icon={<Activity size={16} />} />
-      <p className="mb-4 text-sm leading-6 text-ink-soft">{t("settings.cleanLaunchHint")}</p>
-      <div className="flex flex-wrap gap-3">
+      <CardHeader
+        title={t("environment.title")}
+        subtitle={t("environment.subtitle")}
+        icon={<Activity size={16} />}
+        actions={
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={disabled}
+            loading={working === "network"}
+            icon={<ScanLine size={13} />}
+            onClick={() => void inspect(true)}
+          >
+            {t("environment.check")}
+          </Button>
+        }
+      />
+      <div className="flex flex-wrap items-center gap-2">
         <Button
-          disabled={disabled}
-          loading={working === "network"}
-          icon={<ScanLine size={16} />}
-          onClick={() => void inspect(true)}
-        >
-          {t("environment.check")}
-        </Button>
-        <Button
+          size="sm"
           disabled={
             disabled ||
             !report ||
             (report.startupReady && !report.coreRunning && !report.vpnPid && !report.proxyLeasePending)
           }
           loading={working === "disconnect"}
-          icon={<Power size={16} />}
+          icon={<Power size={13} />}
           onClick={() => void action("disconnect", disconnect)}
         >
           {t("environment.disconnect")}
         </Button>
         {report?.canDisableStartup ? (
           <Button
+            size="sm"
             disabled={disabled || !startupPending}
             loading={working === "startup"}
-            icon={<ShieldCheck size={16} />}
+            icon={<ShieldCheck size={13} />}
             onClick={() => void action("startup", api.disableProxyStartup)}
           >
             {t("environment.disableStartup")}
           </Button>
         ) : null}
         <Button
+          size="sm"
           disabled={disabled}
-          icon={<ExternalLink size={16} />}
+          icon={<ExternalLink size={13} />}
           onClick={() => void action("settings", api.openStartupSettings)}
         >
           {t("environment.startupSettings")}

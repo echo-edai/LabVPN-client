@@ -53,6 +53,17 @@ impl Version {
     }
 }
 
+/// Release 附件信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    /// 文件名
+    pub name: String,
+    /// 下载地址
+    pub download_url: String,
+    /// 文件大小（字节）
+    pub size: u64,
+}
+
 /// 一个可供升级的 Release 候选。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseCandidate {
@@ -70,6 +81,8 @@ pub struct ReleaseCandidate {
     pub published_at: Option<String>,
     /// 是否为预发布
     pub prerelease: bool,
+    /// 附件列表
+    pub assets: Vec<ReleaseAsset>,
 }
 
 /// 解析单个 GitHub release JSON；draft 或版本号不可解析时返回 `None`。
@@ -79,6 +92,32 @@ pub fn parse_release(value: &Value) -> Option<ReleaseCandidate> {
     }
     let tag = value.get("tag_name")?.as_str()?.trim().to_string();
     let version = Version::parse(&tag)?;
+    let assets = value
+        .get("assets")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name")?.as_str()?.trim().to_string();
+                    let download_url = item
+                        .get("browser_download_url")?
+                        .as_str()?
+                        .trim()
+                        .to_string();
+                    if name.is_empty() || !download_url.starts_with("https://") {
+                        return None;
+                    }
+                    let size = item.get("size").and_then(Value::as_u64).unwrap_or(0);
+                    Some(ReleaseAsset {
+                        name,
+                        download_url,
+                        size,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(ReleaseCandidate {
         tag,
         version,
@@ -107,7 +146,41 @@ pub fn parse_release(value: &Value) -> Option<ReleaseCandidate> {
             .get("prerelease")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        assets,
     })
+}
+
+/// 按运行平台挑选最合适的安装包附件。
+pub fn pick_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    os: &str,
+    arch: &str,
+) -> Option<&'a ReleaseAsset> {
+    let find_by = |predicate: &dyn Fn(&str) -> bool| {
+        assets
+            .iter()
+            .find(|asset| predicate(&asset.name.to_ascii_lowercase()))
+    };
+    match os {
+        "macos" => {
+            if arch == "aarch64" {
+                find_by(&|n| n.ends_with(".dmg") && (n.contains("aarch64") || n.contains("arm64")))
+                    .or_else(|| find_by(&|n| n.ends_with(".app.tar.gz") && n.contains("aarch64")))
+                    .or_else(|| find_by(&|n| n.ends_with(".dmg")))
+            } else {
+                find_by(&|n| n.ends_with(".dmg") && (n.contains("x64") || n.contains("x86_64")))
+                    .or_else(|| find_by(&|n| n.ends_with(".app.tar.gz") && n.contains("x64")))
+                    .or_else(|| find_by(&|n| n.ends_with(".dmg")))
+            }
+        }
+        "windows" => find_by(&|n| n.ends_with("-setup.exe"))
+            .or_else(|| find_by(&|n| n.ends_with(".msi")))
+            .or_else(|| find_by(&|n| n.ends_with(".exe"))),
+        "linux" => find_by(&|n| n.ends_with(".appimage"))
+            .or_else(|| find_by(&|n| n.ends_with(".deb")))
+            .or_else(|| find_by(&|n| n.ends_with(".rpm"))),
+        _ => None,
+    }
 }
 
 /// 从 GitHub `/releases` 返回的 JSON 数组里挑选**比当前版本新**的最新 Release。
@@ -212,5 +285,47 @@ mod tests {
         assert!(pick_latest(&json!({"message": "rate limited"}), "0.1.0").is_none());
         assert!(pick_latest(&json!([]), "0.1.0").is_none());
         assert!(pick_latest(&json!([]), "not-a-version").is_none());
+    }
+
+    #[test]
+    fn picks_platform_installer_asset() {
+        let assets = vec![
+            ReleaseAsset {
+                name: "LabVPN_0.2.1_aarch64.dmg".into(),
+                download_url: "https://github.com/example/LabVPN_0.2.1_aarch64.dmg".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "LabVPN_0.2.1_x64.dmg".into(),
+                download_url: "https://github.com/example/LabVPN_0.2.1_x64.dmg".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "LabVPN_0.2.1_x64-setup.exe".into(),
+                download_url: "https://github.com/example/LabVPN_0.2.1_x64-setup.exe".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "LabVPN_0.2.1_amd64.AppImage".into(),
+                download_url: "https://github.com/example/LabVPN_0.2.1_amd64.AppImage".into(),
+                size: 100,
+            },
+        ];
+        assert_eq!(
+            pick_asset(&assets, "macos", "aarch64").map(|a| a.name.as_str()),
+            Some("LabVPN_0.2.1_aarch64.dmg")
+        );
+        assert_eq!(
+            pick_asset(&assets, "macos", "x86_64").map(|a| a.name.as_str()),
+            Some("LabVPN_0.2.1_x64.dmg")
+        );
+        assert_eq!(
+            pick_asset(&assets, "windows", "x86_64").map(|a| a.name.as_str()),
+            Some("LabVPN_0.2.1_x64-setup.exe")
+        );
+        assert_eq!(
+            pick_asset(&assets, "linux", "x86_64").map(|a| a.name.as_str()),
+            Some("LabVPN_0.2.1_amd64.AppImage")
+        );
     }
 }

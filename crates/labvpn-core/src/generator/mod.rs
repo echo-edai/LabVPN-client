@@ -338,6 +338,7 @@ fn build_tun(config: &AppConfig, ctx: &RuntimeContext) -> Option<TunSection> {
         route_exclude_address: exclude,
         mtu: config.engine.tun.mtu.max(576),
         strict_route: config.engine.tun.strict_route,
+        inet6_address: vec!["fdfe:dcba:9876::1/126".to_string()],
     })
 }
 

@@ -103,7 +103,7 @@ export function SetupCampusVpn() {
   const t = useAppStore((state) => state.t);
   const config = useAppStore((state) => state.config);
   const envelope = useAppStore((state) => state.envelope);
-  const saveConfig = useAppStore((state) => state.saveConfig);
+  const patchConfig = useAppStore((state) => state.patchConfig);
   const testVpn = useAppStore((state) => state.testVpn);
   const clearVpnSession = useAppStore((state) => state.clearVpnSession);
   const detectVpnBinary = useAppStore((state) => state.detectVpnBinary);
@@ -153,71 +153,79 @@ export function SetupCampusVpn() {
     return errors;
   };
 
-  const persist = async (): Promise<boolean> => {
-    if (!config || !draft) return false;
-    const errors = validateDraft(draft);
+  const persist = async (
+    override?: Partial<DraftState>,
+    options?: { quietValidation?: boolean },
+  ): Promise<boolean> => {
+    if (!draft) return false;
+    const next = { ...draft, ...override };
+    const errors = validateDraft(next);
     if (errors.length > 0) {
-      setShowValidation(true);
-      pushToast("error", t("toast.validationFailed"), errors.join("；"));
+      if (!options?.quietValidation) {
+        setShowValidation(true);
+        pushToast("error", t("toast.validationFailed"), errors.join("；"));
+      }
       return false;
     }
 
     const secrets: Record<string, string> = {};
-    if (draft.managed && draft.protocol === "easyconnect" && draft.password.trim()) {
-      secrets[SECRET_KEYS.campusPassword] = draft.password;
+    if (next.managed && next.protocol === "easyconnect" && next.password.trim()) {
+      secrets[SECRET_KEYS.campusPassword] = next.password;
     }
-    if (draft.managed && draft.protocol === "easyconnect" && draft.totp.trim()) {
-      secrets[SECRET_KEYS.campusTotp] = draft.totp;
+    if (next.managed && next.protocol === "easyconnect" && next.totp.trim()) {
+      secrets[SECRET_KEYS.campusTotp] = next.totp;
     }
-    const extraDomains = parseEntryList(draft.extraDomains);
-    const campusCidrs = parseEntryList(draft.campusCidrs);
+    const extraDomains = parseEntryList(next.extraDomains);
+    const campusCidrs = parseEntryList(next.campusCidrs);
 
-    const ok = await saveConfig(
-      {
-        ...config,
+    const ok = await patchConfig(
+      (latest) => ({
+        ...latest,
         campusVpn: {
-          ...config.campusVpn,
+          ...latest.campusVpn,
           enabled: true,
-          protocol: draft.protocol,
-          loginDomain: draft.loginDomain.trim(),
+          protocol: next.protocol,
+          loginDomain: next.loginDomain.trim(),
           totpSecretRef:
-            draft.managed && draft.protocol === "easyconnect" && draft.totp.trim()
+            next.managed && next.protocol === "easyconnect" && next.totp.trim()
               ? SECRET_KEYS.campusTotp
-              : config.campusVpn.totpSecretRef,
-          username: draft.username.trim(),
-          server: draft.server.trim(),
-          port: draft.port,
-          serverIpOverride: draft.serverIpOverride.trim() || null,
-          socksPort: draft.socksPort,
-          managed: draft.managed,
-          binaryPath: draft.protocol === "atrust" ? null : draft.binaryPath.trim() || null,
-          autoDetectCampus: draft.autoDetectCampus,
-          skipWhenOnCampus: draft.skipWhenOnCampus,
-          proxyAll: draft.proxyAll,
-          probeTargets: draft.probeTargets.filter((target) => target.host.trim()),
+              : latest.campusVpn.totpSecretRef,
+          username: next.username.trim(),
+          server: next.server.trim(),
+          port: next.port,
+          serverIpOverride: next.serverIpOverride.trim() || null,
+          socksPort: next.socksPort,
+          managed: next.managed,
+          binaryPath: next.protocol === "atrust" ? null : next.binaryPath.trim() || null,
+          autoDetectCampus: next.autoDetectCampus,
+          skipWhenOnCampus: next.skipWhenOnCampus,
+          proxyAll: next.proxyAll,
+          probeTargets: next.probeTargets.filter((target) => target.host.trim()),
           campusCidrs,
           customProxyDomains: extraDomains,
-          keepaliveHost: draft.keepaliveHost.trim() || "223.5.5.5",
-          keepalivePort: draft.keepalivePort,
-          portForwarding: draft.portForwarding
+          keepaliveHost: next.keepaliveHost.trim() || "223.5.5.5",
+          keepalivePort: next.keepalivePort,
+          portForwarding: next.portForwarding
             ? {
-                protocol: draft.portForwarding.protocol,
-                bindAddress: draft.portForwarding.bindAddress.trim(),
-                remoteAddress: draft.portForwarding.remoteAddress.trim(),
+                protocol: next.portForwarding.protocol,
+                bindAddress: next.portForwarding.bindAddress.trim(),
+                remoteAddress: next.portForwarding.remoteAddress.trim(),
               }
             : null,
         },
         routing: {
-          ...config.routing,
+          ...latest.routing,
           extraCampusDomains: extraDomains,
         },
-      },
-      secrets,
+      }),
+      { secrets },
     );
     if (ok) {
       dirtyRef.current = false;
       setShowValidation(false);
-      setDraft((current) => (current ? { ...current, password: "", totp: "" } : current));
+      if (Object.keys(secrets).length > 0) {
+        setDraft((current) => (current ? { ...current, password: "", totp: "" } : current));
+      }
     }
     return ok;
   };
@@ -259,6 +267,7 @@ export function SetupCampusVpn() {
         eyebrow={t("configTabs.parallel")}
         title={t("setupCampus.title")}
         subtitle={draft.managed && atrust ? t("setupCampus.atrustSubtitle") : undefined}
+        showSaveState
       />
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
@@ -273,6 +282,7 @@ export function SetupCampusVpn() {
                   max={65535}
                   value={draft.socksPort}
                   onChange={(event) => patchDraft({ socksPort: Number(event.target.value) })}
+                  onBlur={() => void persist(undefined, { quietValidation: true })}
                 />
               </Field>
               <Switch
@@ -281,6 +291,7 @@ export function SetupCampusVpn() {
                   patchDraft({ managed });
                   setTestResult(null);
                   setShowValidation(false);
+                  void persist({ managed }, { quietValidation: true });
                 }}
                 label={draft.managed ? t("setupCampus.managed") : t("setupCampus.reuse")}
               />
@@ -310,16 +321,18 @@ export function SetupCampusVpn() {
                         (protocol === "atrust" &&
                           (trimmedServer.toLowerCase() === CAMPUS_GATEWAYS.easyconnect ||
                             looksLikeIpLiteral(trimmedServer)));
-                      patchDraft({
+                      const nextPatch: Partial<DraftState> = {
                         protocol,
                         server: shouldReplaceServer ? CAMPUS_GATEWAYS[protocol] : draft.server,
                         binaryPath: protocol === "atrust" ? "" : draft.binaryPath,
                         password: "",
                         totp: "",
-                      });
+                      };
+                      patchDraft(nextPatch);
                       setDetected(null);
                       setTestResult(null);
                       setShowValidation(false);
+                      void persist(nextPatch, { quietValidation: true });
                     }}
                   />
                 </Field>
@@ -332,6 +345,7 @@ export function SetupCampusVpn() {
                   <TextInput
                     value={draft.server}
                     onChange={(event) => patchDraft({ server: event.target.value })}
+                    onBlur={() => void persist(undefined, { quietValidation: true })}
                     placeholder={CAMPUS_GATEWAYS[draft.protocol]}
                     invalid={Boolean(serverError)}
                     className="font-mono text-[12px]"
@@ -379,6 +393,7 @@ export function SetupCampusVpn() {
                   <TextInput
                     value={draft.username}
                     onChange={(event) => patchDraft({ username: event.target.value })}
+                    onBlur={() => void persist(undefined, { quietValidation: true })}
                     placeholder={t("setupCampus.accountPlaceholder")}
                     autoComplete="username"
                     invalid={Boolean(usernameError)}
@@ -393,6 +408,7 @@ export function SetupCampusVpn() {
                   <PasswordInput
                     value={draft.password}
                     onChange={(event) => patchDraft({ password: event.target.value })}
+                    onBlur={() => void persist(undefined, { quietValidation: true })}
                     placeholder={passwordSaved ? "••••••••" : undefined}
                     autoComplete="current-password"
                     invalid={Boolean(passwordError)}
@@ -406,6 +422,7 @@ export function SetupCampusVpn() {
                   <PasswordInput
                     value={draft.totp}
                     onChange={(event) => patchDraft({ totp: event.target.value })}
+                    onBlur={() => void persist(undefined, { quietValidation: true })}
                     placeholder={totpSaved ? "••••••••" : "JBSWY3DPEHPK3PXP"}
                     className="font-mono text-[12px]"
                   />
@@ -429,6 +446,7 @@ export function SetupCampusVpn() {
               <TextInput
                 value={pingHost}
                 onChange={(event) => setPingHost(event.target.value)}
+                onBlur={() => void persist(undefined, { quietValidation: true })}
                 placeholder="10.134.140.1"
                 className="font-mono text-[12px]"
               />
@@ -446,6 +464,7 @@ export function SetupCampusVpn() {
                     max={65535}
                     value={draft.port}
                     onChange={(event) => patchDraft({ port: Number(event.target.value) })}
+                    onBlur={() => void persist(undefined, { quietValidation: true })}
                   />
                 </Field>
                 {atrust ? (
@@ -457,6 +476,7 @@ export function SetupCampusVpn() {
                     <TextInput
                       value={draft.loginDomain}
                       onChange={(event) => patchDraft({ loginDomain: event.target.value })}
+                      onBlur={() => void persist(undefined, { quietValidation: true })}
                       spellCheck={false}
                     />
                   </Field>
@@ -470,6 +490,7 @@ export function SetupCampusVpn() {
                       <TextInput
                         value={draft.serverIpOverride}
                         onChange={(event) => patchDraft({ serverIpOverride: event.target.value })}
+                        onBlur={() => void persist(undefined, { quietValidation: true })}
                         placeholder="202.120.224.58"
                         className="font-mono text-[12px]"
                       />
@@ -478,6 +499,7 @@ export function SetupCampusVpn() {
                       <TextInput
                         value={draft.keepaliveHost}
                         onChange={(event) => patchDraft({ keepaliveHost: event.target.value })}
+                        onBlur={() => void persist(undefined, { quietValidation: true })}
                         placeholder="223.5.5.5"
                         className="font-mono text-[12px]"
                       />
@@ -487,6 +509,7 @@ export function SetupCampusVpn() {
                         type="number"
                         value={draft.keepalivePort}
                         onChange={(event) => patchDraft({ keepalivePort: Number(event.target.value) })}
+                        onBlur={() => void persist(undefined, { quietValidation: true })}
                       />
                     </Field>
                   </>
@@ -511,6 +534,7 @@ export function SetupCampusVpn() {
                       <TextInput
                         value={draft.binaryPath}
                         onChange={(event) => patchDraft({ binaryPath: event.target.value })}
+                        onBlur={() => void persist(undefined, { quietValidation: true })}
                         placeholder={t("setupCampus.binaryPlaceholder")}
                         className="font-mono text-[12px]"
                       />
@@ -532,20 +556,14 @@ export function SetupCampusVpn() {
             </Card>
           ) : null}
 
-          <CampusAdvancedCard draft={draft} atrust={atrust} onPatch={patchDraft} />
+          <CampusAdvancedCard
+            draft={draft}
+            atrust={atrust}
+            onPatch={patchDraft}
+            onCommit={(patch) => void persist(patch, { quietValidation: true })}
+          />
 
           <div className="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              loading={busy === "save"}
-              disabled={Boolean(busy)}
-              onClick={async () => {
-                const ok = await persist();
-                if (ok) setTestResult(null);
-              }}
-            >
-              {t("common.save")}
-            </Button>
             <Button
               variant="secondary"
               loading={busy === "vpn-test"}
@@ -615,17 +633,6 @@ export function SetupCampusVpn() {
       <div className="mt-6 flex items-center justify-between">
         <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={() => navigate(ROUTES.dashboard)}>
           {t("nav.dashboard")}
-        </Button>
-        <Button
-          variant="primary"
-          loading={busy === "save"}
-          disabled={Boolean(busy)}
-          onClick={async () => {
-            const ok = await persist();
-            if (ok) navigate(ROUTES.dashboard);
-          }}
-        >
-          {t("common.save")}
         </Button>
       </div>
     </>

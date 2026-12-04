@@ -45,7 +45,7 @@ export function SetupSsh() {
   const t = useAppStore((state) => state.t);
   const config = useAppStore((state) => state.config);
   const envelope = useAppStore((state) => state.envelope);
-  const saveConfig = useAppStore((state) => state.saveConfig);
+  const patchConfig = useAppStore((state) => state.patchConfig);
   const testSsh = useAppStore((state) => state.testSsh);
   const busy = useAppStore((state) => state.busy);
   const navigate = useNavigate();
@@ -55,53 +55,56 @@ export function SetupSsh() {
 
   useEffect(() => {
     if (!config) return;
-    setDraft({
+    setDraft((prev) => ({
       enabled: config.sshProxy.enabled,
       host: config.sshProxy.host,
       port: config.sshProxy.port,
       username: config.sshProxy.username,
       auth: config.sshProxy.auth,
-      password: "",
+      password: prev?.password ?? "",
       keyPath: config.sshProxy.privateKeyPath ?? "",
-      passphrase: "",
+      passphrase: prev?.passphrase ?? "",
       routes: config.sshProxy.routes.map((route) => route.value),
-    });
+    }));
   }, [config]);
 
   const passwordSaved = envelope?.secretsPresent?.[SECRET_KEYS.sshPassword] ?? false;
 
-  const persist = async (): Promise<boolean> => {
-    if (!config || !draft) return false;
+  const persist = async (override?: Partial<DraftState>): Promise<boolean> => {
+    if (!draft) return false;
+    const next = { ...draft, ...override };
     const secrets: Record<string, string> = {};
-    if (draft.auth === "password" && draft.password.trim()) {
-      secrets[SECRET_KEYS.sshPassword] = draft.password;
+    if (next.auth === "password" && next.password.trim()) {
+      secrets[SECRET_KEYS.sshPassword] = next.password;
     }
-    if (draft.auth === "privateKey" && draft.passphrase.trim()) {
-      secrets[SECRET_KEYS.sshKeyPassphrase] = draft.passphrase;
+    if (next.auth === "privateKey" && next.passphrase.trim()) {
+      secrets[SECRET_KEYS.sshKeyPassphrase] = next.passphrase;
     }
-    const ok = await saveConfig(
-      {
-        ...config,
+    const ok = await patchConfig(
+      (latest) => ({
+        ...latest,
         sshProxy: {
-          ...config.sshProxy,
-          enabled: draft.enabled,
-          host: draft.host.trim(),
-          port: draft.port,
-          username: draft.username.trim(),
-          auth: draft.auth,
-          privateKeyPath: draft.auth === "privateKey" ? draft.keyPath.trim() || null : null,
-          passwordRef: draft.auth === "password" ? SECRET_KEYS.sshPassword : null,
+          ...latest.sshProxy,
+          enabled: next.enabled,
+          host: next.host.trim(),
+          port: next.port,
+          username: next.username.trim(),
+          auth: next.auth,
+          privateKeyPath: next.auth === "privateKey" ? next.keyPath.trim() || null : null,
+          passwordRef: next.auth === "password" ? SECRET_KEYS.sshPassword : null,
           privateKeyPassphraseRef:
-            draft.auth === "privateKey" ? SECRET_KEYS.sshKeyPassphrase : null,
-          routes: draft.routes
+            next.auth === "privateKey" ? SECRET_KEYS.sshKeyPassphrase : null,
+          routes: next.routes
             .map((value) => value.trim())
             .filter(Boolean)
             .map((value) => ({ value })),
         },
-      },
-      secrets,
+      }),
+      { secrets },
     );
-    if (ok) setDraft({ ...draft, password: "", passphrase: "" });
+    if (ok && Object.keys(secrets).length > 0) {
+      setDraft((curr) => (curr ? { ...curr, password: "", passphrase: "" } : curr));
+    }
     return ok;
   };
 
@@ -114,6 +117,7 @@ export function SetupSsh() {
         eyebrow={t("configTabs.parallel")}
         title={t("setupSsh.title")}
         subtitle={t("setupSsh.subtitle")}
+        showSaveState
         actions={<Badge tone="warn" icon={<TerminalSquare size={11} />}>ssh outbound</Badge>}
       />
 
@@ -126,7 +130,10 @@ export function SetupSsh() {
               actions={
                 <Switch
                   checked={draft.enabled}
-                  onChange={(enabled) => setDraft({ ...draft, enabled })}
+                  onChange={(enabled) => {
+                    setDraft({ ...draft, enabled });
+                    void persist({ enabled });
+                  }}
                 />
               }
             />
@@ -135,6 +142,7 @@ export function SetupSsh() {
                 <TextInput
                   value={draft.host}
                   onChange={(event) => setDraft({ ...draft, host: event.target.value })}
+                  onBlur={() => void persist()}
                   placeholder={t("setupSsh.hostPlaceholder")}
                   className="font-mono text-[12px]"
                   disabled={!draft.enabled}
@@ -145,6 +153,7 @@ export function SetupSsh() {
                   type="number"
                   value={draft.port}
                   onChange={(event) => setDraft({ ...draft, port: Number(event.target.value) })}
+                  onBlur={() => void persist()}
                   disabled={!draft.enabled}
                 />
               </Field>
@@ -152,6 +161,7 @@ export function SetupSsh() {
                 <TextInput
                   value={draft.username}
                   onChange={(event) => setDraft({ ...draft, username: event.target.value })}
+                  onBlur={() => void persist()}
                   className="font-mono text-[12px]"
                   disabled={!draft.enabled}
                 />
@@ -162,7 +172,10 @@ export function SetupSsh() {
               <span className="label !mb-0">{t("setupSsh.authType")}</span>
               <Segmented
                 value={draft.auth}
-                onChange={(auth) => setDraft({ ...draft, auth })}
+                onChange={(auth) => {
+                  setDraft({ ...draft, auth });
+                  void persist({ auth });
+                }}
                 options={[
                   { value: "password", label: t("setupSsh.password") },
                   { value: "privateKey", label: t("setupSsh.privateKey") },
@@ -240,6 +253,7 @@ export function SetupSsh() {
                         ),
                       })
                     }
+                    onBlur={() => void persist()}
                     placeholder={t("setupSsh.routePlaceholder")}
                     className="font-mono text-[12px]"
                     disabled={!draft.enabled}
@@ -248,7 +262,11 @@ export function SetupSsh() {
                     size="sm"
                     variant="ghost"
                     className="shrink-0 whitespace-nowrap"
-                    onClick={() => setDraft({ ...draft, routes: draft.routes.filter((_, i) => i !== index) })}
+                    onClick={() => {
+                      const routes = draft.routes.filter((_, i) => i !== index);
+                      setDraft({ ...draft, routes });
+                      void persist({ routes });
+                    }}
                   >
                     {t("common.remove")}
                   </Button>
@@ -258,9 +276,6 @@ export function SetupSsh() {
           </Card>
 
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" loading={busy === "save"} onClick={() => void persist()}>
-              {t("setupSsh.save")}
-            </Button>
             <Button
               variant="secondary"
               icon={<KeyRound size={14} />}
@@ -320,16 +335,7 @@ export function SetupSsh() {
 
       <div className="mt-6 flex items-center justify-between">
         <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={() => navigate(ROUTES.dashboard)}>
-          返回总览
-        </Button>
-        <Button
-          variant="primary"
-          onClick={async () => {
-            const ok = await persist();
-            if (ok) navigate(ROUTES.dashboard);
-          }}
-        >
-          {t("common.save")}
+          {t("nav.dashboard")}
         </Button>
       </div>
     </>

@@ -78,6 +78,9 @@ pub struct CoreStatus {
     pub config_generation: Option<u64>,
     /// 核心日志文件路径（供诊断）
     pub log_path: Option<String>,
+    /// TUN 路由守卫当前是否健康（`None` 表示非 TUN 模式或未启用守卫）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_healthy: Option<bool>,
 }
 
 /// 响应。

@@ -38,9 +38,10 @@ struct Inner {
 }
 
 impl Supervisor {
-    /// 创建托管器（不启动），并清理上次异常退出遗留的核心进程。
+    /// 创建托管器（不启动），并清理上次异常退出遗留的核心进程与残留 TUN 路由。
     pub fn new(core_path: PathBuf, workdir: PathBuf) -> Self {
         cleanup_stale(&workdir);
+        tun_guard::cleanup_stale_tun_routes(None);
         let log_path = workdir.join("core.log");
         Self {
             core_path,
@@ -170,6 +171,9 @@ impl Supervisor {
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr));
+            let tun_plan = tun_guard::plan_from_config(config_yaml);
+            tun_guard::cleanup_stale_tun_routes(tun_plan.as_ref());
+
             let child = command
                 .spawn()
                 .map_err(|err| format!("启动核心失败（{}）: {err}", self.core_path.display()))?;
@@ -187,7 +191,7 @@ impl Supervisor {
             {
                 inner.route_guard_ready = false;
             }
-            inner.tun_plan = tun_guard::plan_from_config(config_yaml);
+            inner.tun_plan = tun_plan;
             logging::info(format!(
                 "核心已启动 pid={pid} config={}",
                 config_path.display()
@@ -207,6 +211,7 @@ impl Supervisor {
         {
             inner.route_guard_ready = false;
         }
+        let prev_plan = inner.tun_plan.take();
         if let Some(child) = inner.child.as_mut() {
             let pid = child.id();
             terminate(child)
@@ -218,7 +223,9 @@ impl Supervisor {
         cleanup_sensitive(&mut inner);
         inner.started_at = None;
         inner.config_generation = None;
-        inner.tun_plan = None;
+        // 等待极短窗口让内核摘除 utun，并显式清理残留路由避免重连时出现 file exists
+        std::thread::sleep(Duration::from_millis(80));
+        tun_guard::cleanup_stale_tun_routes(prev_plan.as_ref());
         Ok(status_locked(&self.log_path, &mut inner))
     }
 
@@ -309,14 +316,31 @@ fn status_locked(log_path: &Path, inner: &mut Inner) -> CoreStatus {
         };
     };
     match child.try_wait() {
-        Ok(None) => CoreStatus {
-            running: true,
-            pid: Some(child.id()),
-            uptime_secs: inner.started_at.map(|start| start.elapsed().as_secs()),
-            last_error: inner.last_error.clone(),
-            config_generation: inner.config_generation,
-            log_path,
-        },
+        Ok(None) => {
+            let tun_healthy = {
+                #[cfg(target_os = "macos")]
+                {
+                    if inner.route_guard_ready {
+                        inner.tun_plan.as_ref().map(tun_guard::check_tun_healthy)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    None
+                }
+            };
+            CoreStatus {
+                running: true,
+                pid: Some(child.id()),
+                uptime_secs: inner.started_at.map(|start| start.elapsed().as_secs()),
+                last_error: inner.last_error.clone(),
+                config_generation: inner.config_generation,
+                log_path,
+                tun_healthy,
+            }
+        }
         Ok(Some(status)) => {
             inner.child = None;
             inner.started_at = None;

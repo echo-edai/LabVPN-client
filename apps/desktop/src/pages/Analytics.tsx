@@ -1,4 +1,4 @@
-import { Activity, Clock, Cpu, Globe2, GraduationCap, Plus, RefreshCw, Save, ShieldCheck, TerminalSquare, X } from "lucide-react";
+import { Activity, Clock, Cpu, Globe2, GraduationCap, Plus, RefreshCw, ShieldCheck, TerminalSquare, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -486,15 +486,6 @@ ${new Date(
               onClick={() => void removeAiDomain(selectedDomain)}
             >
               {t("analytics.removeDomain")}
-            </Button>
-            <Button
-              size="md"
-              variant="primary"
-              icon={<Save size={13} />}
-              disabled={aiSaving}
-              onClick={() => void updateAiDomains(aiDomains)}
-            >
-              {t("common.save")}
             </Button>
           </div>
         </Card>

@@ -59,6 +59,16 @@ function applyThemeClass(theme: ResolvedTheme) {
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.classList.toggle("light", theme === "light");
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", theme === "dark" ? "#171716" : "#f6f4ef");
+  }
+}
+
+function runtimeFingerprint(config: AppConfig | null | undefined): string | null {
+  if (!config) return null;
+  const { ui: _ui, update: _update, ...rest } = config;
+  return JSON.stringify(rest);
 }
 
 export interface AppStore {
@@ -90,17 +100,31 @@ export interface AppStore {
   preview: PreviewResult | null;
   update: UpdateInfo | null;
   updateChecking: boolean;
+  updateDownloading: boolean;
   updateDialogOpen: boolean;
+  saving: boolean;
+  lastSavedAt: number | null;
+  appliedRuntimeFingerprint: string | null;
+  needsApply: boolean;
 
   init: () => Promise<void>;
   t: (key: MessageKey, vars?: Record<string, string | number>) => string;
   refresh: () => Promise<void>;
   checkUpdate: (force?: boolean) => Promise<UpdateInfo | null>;
+  downloadUpdate: () => Promise<boolean>;
   skipUpdate: (version: string) => Promise<void>;
   openUpdateDialog: () => void;
   closeUpdateDialog: () => void;
   loadProxyGroups: () => Promise<void>;
-  saveConfig: (config: AppConfig, secrets?: SecretUpdates) => Promise<boolean>;
+  saveConfig: (
+    config: AppConfig,
+    secrets?: SecretUpdates,
+    options?: { silent?: boolean },
+  ) => Promise<boolean>;
+  patchConfig: (
+    updater: (current: AppConfig) => AppConfig,
+    options?: { silent?: boolean; secrets?: SecretUpdates },
+  ) => Promise<boolean>;
   importConfig: (json: string, secrets?: SecretUpdates) => Promise<boolean>;
   applyConfig: () => Promise<boolean>;
   connect: () => Promise<boolean>;
@@ -146,6 +170,7 @@ let initialized = false;
 let initInFlight = false;
 let listenersRegistered = false;
 let mockTrafficTimer: ReturnType<typeof setInterval> | null = null;
+let saveQueue: Promise<unknown> = Promise.resolve();
 
 type Translator = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
@@ -180,10 +205,16 @@ function handleValidatedEnvelope(
   envelope: ConfigEnvelope,
   get: () => AppStore,
   set: (partial: Partial<AppStore>) => void,
+  options?: { silent?: boolean },
 ): boolean {
+  const nextFp = runtimeFingerprint(envelope.config);
+  const appliedFp = get().appliedRuntimeFingerprint;
+  const running = Boolean(get().engine?.running);
   set({
     ...envelopePatch(envelope, get().language),
     busy: null,
+    saving: false,
+    needsApply: Boolean(running && appliedFp && nextFp && appliedFp !== nextFp),
   });
   const errors = envelope.validation.filter((issue) => issue.level === "error");
   if (errors.length > 0) {
@@ -194,7 +225,10 @@ function handleValidatedEnvelope(
     );
     return false;
   }
-  get().pushToast("success", get().t("toast.saved"));
+  set({ lastSavedAt: Date.now() });
+  if (!options?.silent) {
+    get().pushToast("success", get().t("toast.saved"));
+  }
   return true;
 }
 
@@ -260,7 +294,12 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   preview: null,
   update: null,
   updateChecking: false,
+  updateDownloading: false,
   updateDialogOpen: false,
+  saving: false,
+  lastSavedAt: null,
+  appliedRuntimeFingerprint: null,
+  needsApply: false,
 
   init: async () => {
     if (initialized || initInFlight) return;
@@ -319,6 +358,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         resolvedTheme,
         language,
         t: makeTranslator(language),
+        appliedRuntimeFingerprint: snapshot.engine.running
+          ? runtimeFingerprint(snapshot.config.config)
+          : null,
+        needsApply: false,
       });
 
       if (!isTauri && !mockTrafficTimer) {
@@ -428,6 +471,26 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
+  downloadUpdate: async () => {
+    const info = get().update;
+    if (!info) return false;
+    if (!info.downloadUrl || !info.assetName) {
+      await get().openPath(info.releaseUrl);
+      return true;
+    }
+    if (get().updateDownloading) return false;
+    set({ updateDownloading: true });
+    try {
+      await api.downloadUpdate(info.downloadUrl, info.assetName);
+      set({ updateDownloading: false, updateDialogOpen: false });
+      return true;
+    } catch (error) {
+      set({ updateDownloading: false });
+      get().pushToast("error", get().t("update.openFailed"), messageOf(error));
+      return false;
+    }
+  },
+
   skipUpdate: async (version) => {
     try {
       const envelope = await api.skipUpdateVersion(version);
@@ -441,17 +504,61 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   openUpdateDialog: () => set({ updateDialogOpen: true }),
   closeUpdateDialog: () => set({ updateDialogOpen: false }),
 
-  saveConfig: async (config, secrets = {}) => {
-    if (get().busy) return false;
-    set({ busy: "save" });
-    try {
-      const envelope = await api.saveConfig(config, secrets);
-      return handleValidatedEnvelope(envelope, get, set);
-    } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
-      return false;
-    }
+  saveConfig: async (config, secrets = {}, options = {}) => {
+    const run = async () => {
+      set({ saving: true });
+      try {
+        const envelope = await api.saveConfig(config, secrets);
+        return handleValidatedEnvelope(envelope, get, set, options);
+      } catch (error) {
+        set({ saving: false, busy: null });
+        get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+        return false;
+      }
+    };
+    const next = saveQueue.then(run, run);
+    saveQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  },
+
+  patchConfig: async (updater, options = {}) => {
+    const run = async () => {
+      const base = get().config;
+      if (!base) return false;
+      const nextConfig = updater(base);
+      const nextThemeMode = nextConfig.ui.theme;
+      const nextLanguage = nextConfig.ui.language;
+      const resolvedTheme = resolveTheme(nextThemeMode);
+      applyThemeClass(resolvedTheme);
+      const appliedFp = get().appliedRuntimeFingerprint;
+      const nextFp = runtimeFingerprint(nextConfig);
+      set({
+        config: nextConfig,
+        themeMode: nextThemeMode,
+        resolvedTheme,
+        language: nextLanguage,
+        ...(nextLanguage !== get().language ? { t: makeTranslator(nextLanguage) } : {}),
+        saving: true,
+        needsApply: Boolean(get().engine?.running && appliedFp && nextFp && appliedFp !== nextFp),
+      });
+      try {
+        const envelope = await api.saveConfig(nextConfig, options.secrets ?? {});
+        return handleValidatedEnvelope(envelope, get, set, { silent: options.silent ?? true });
+      } catch (error) {
+        set({ saving: false });
+        get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+        return false;
+      }
+    };
+    const next = saveQueue.then(run, run);
+    saveQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   },
 
   importConfig: async (json, secrets = {}) => {
@@ -477,6 +584,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         return false;
       }
       handleConnectOutcome(outcome, "toast.applied", get, set);
+      set({
+        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
+        needsApply: false,
+      });
       void get().refreshSystemInfo();
       void get().loadLogs();
       return true;
@@ -496,6 +607,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const outcome = await api.startEngine();
       handleConnectOutcome(outcome, "toast.connected", get, set);
+      set({
+        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
+        needsApply: false,
+      });
       void get().refreshSystemInfo();
       void get().loadProxyGroups();
       void get().loadLogs();
@@ -516,7 +631,13 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "disconnect" });
     try {
       const engine = await api.stopEngine();
-      set({ engine, proxyGroups: [], busy: null });
+      set({
+        engine,
+        proxyGroups: [],
+        busy: null,
+        appliedRuntimeFingerprint: null,
+        needsApply: false,
+      });
       get().pushToast("info", get().t("toast.disconnected"));
     } catch (error) {
       set({ busy: null });
@@ -540,6 +661,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const outcome = await api.restartEngine();
       handleConnectOutcome(outcome, "toast.connected", get, set);
+      set({
+        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
+        needsApply: false,
+      });
       void get().refreshSystemInfo();
       void get().loadProxyGroups();
       void get().loadLogs();
@@ -832,17 +957,22 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     const theme = resolveTheme(mode);
     applyThemeClass(theme);
     set({ themeMode: mode, resolvedTheme: theme });
-    const config = get().config;
-    if (config) {
-      const next = { ...config, ui: { ...config.ui, theme: mode } };
-      set({ config: next });
+    if (get().config) {
+      void get().patchConfig(
+        (current) => ({ ...current, ui: { ...current.ui, theme: mode } }),
+        { silent: true },
+      );
     }
   },
 
   setLanguage: (language) => {
     set({ language, t: makeTranslator(language) });
-    const config = get().config;
-    if (config) set({ config: { ...config, ui: { ...config.ui, language } } });
+    if (get().config) {
+      void get().patchConfig(
+        (current) => ({ ...current, ui: { ...current.ui, language } }),
+        { silent: true },
+      );
+    }
   },
 
   pushToast: (kind, title, message) => {

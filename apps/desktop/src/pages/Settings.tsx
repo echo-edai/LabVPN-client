@@ -1,5 +1,4 @@
 import {
-  Activity,
   ArrowDownToLine,
   FileDown,
   BadgeInfo,
@@ -11,11 +10,10 @@ import {
   Link2,
   RefreshCw,
   RotateCcw,
-  Save,
   ShieldCheck,
   Wrench,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -32,7 +30,7 @@ import {
   Switch,
   TextInput,
 } from "@/components/ui";
-import { ROUTES } from "@/lib/constants";
+import { APP_VERSION, ROUTES } from "@/lib/constants";
 import { formatDuration } from "@/lib/format";
 import type { AppConfig, Language, ThemeMode } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
@@ -45,8 +43,7 @@ export function Settings() {
   const engine = useAppStore((state) => state.engine);
   const envelope = useAppStore((state) => state.envelope);
   const busy = useAppStore((state) => state.busy);
-  const saveConfig = useAppStore((state) => state.saveConfig);
-  const applyConfig = useAppStore((state) => state.applyConfig);
+  const patchConfig = useAppStore((state) => state.patchConfig);
   const installHelper = useAppStore((state) => state.installHelper);
   const uninstallHelper = useAppStore((state) => state.uninstallHelper);
   const startHelperElevated = useAppStore((state) => state.startHelperElevated);
@@ -59,44 +56,57 @@ export function Settings() {
   const openPath = useAppStore((state) => state.openPath);
   const update = useAppStore((state) => state.update);
   const updateChecking = useAppStore((state) => state.updateChecking);
+  const updateDownloading = useAppStore((state) => state.updateDownloading);
   const checkUpdate = useAppStore((state) => state.checkUpdate);
+  const downloadUpdate = useAppStore((state) => state.downloadUpdate);
   const skipUpdate = useAppStore((state) => state.skipUpdate);
   const resetConfig = useAppStore((state) => state.resetConfig);
   const pushToast = useAppStore((state) => state.pushToast);
-  const configRef = useRef<AppConfig | null>(null);
 
-  const [draft, setDraft] = useState<AppConfig | null>(null);
+  const [mixedPortInput, setMixedPortInput] = useState("");
+  const [controllerPortInput, setControllerPortInput] = useState("");
+  const [mtuInput, setMtuInput] = useState("");
   const [resetOpen, setResetOpen] = useState(false);
 
   useEffect(() => {
     if (!config) return;
-    if (configRef.current === config) return;
-    configRef.current = config;
-    setDraft(structuredClone(config));
-  }, [config]);
+    setMixedPortInput(String(config.engine.mixedPort));
+    setControllerPortInput(String(config.engine.controllerPort));
+    setMtuInput(String(config.engine.tun.mtu));
+  }, [config?.engine.mixedPort, config?.engine.controllerPort, config?.engine.tun.mtu]);
 
-  if (!draft || !config) return null;
+  if (!config) return null;
 
-  const patch = (updater: (current: AppConfig) => AppConfig) => {
-    setDraft((current) => (current ? updater(structuredClone(current)) : current));
-  };
+  const currentVersion = system?.appVersion ?? APP_VERSION;
+  const rawHelperVersion = system?.helperVersion?.trim() ?? "";
+  const formattedHelperVersion = rawHelperVersion
+    ? rawHelperVersion.startsWith("v")
+      ? rawHelperVersion
+      : `v${rawHelperVersion}`
+    : "—";
+  const helperMismatch = Boolean(
+    system?.helperInstalled &&
+      rawHelperVersion &&
+      rawHelperVersion.replace(/^v/i, "") !== currentVersion.replace(/^v/i, ""),
+  );
 
-  const save = async (): Promise<boolean> => {
-    if (!draft) return false;
-    const ok = await saveConfig(draft);
-    if (ok) {
-      setThemeMode(draft.ui.theme);
-      setLanguage(draft.ui.language);
+  const commitNumberField = (
+    raw: string,
+    fallback: number,
+    min: number,
+    max: number,
+    setter: (value: string) => void,
+    apply: (current: AppConfig, num: number) => AppConfig,
+  ) => {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+      setter(String(fallback));
+      return;
     }
-    return ok;
-  };
-
-  const saveAndApply = async () => {
-    const runtimeChanged = JSON.stringify({ ...draft, ui: config.ui }) !== JSON.stringify(config);
-    const ok = await save();
-    if (!ok) return;
-    if (engine?.running && runtimeChanged) {
-      await applyConfig();
+    const normalized = Math.round(parsed);
+    setter(String(normalized));
+    if (normalized !== fallback) {
+      void patchConfig((current) => apply(current, normalized));
     }
   };
 
@@ -106,28 +116,7 @@ export function Settings() {
         eyebrow="PREFERENCES"
         title={t("settings.title")}
         subtitle={t("settings.subtitle")}
-        actions={
-          <>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<Save size={13} />}
-              loading={busy === "save"}
-              onClick={() => void save()}
-            >
-              {t("common.save")}
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              icon={<Activity size={13} />}
-              loading={busy === "apply"}
-              onClick={() => void saveAndApply()}
-            >
-              {t("common.saveAndApply")}
-            </Button>
-          </>
-        }
+        showSaveState
       />
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
@@ -137,11 +126,8 @@ export function Settings() {
             <div className="flex items-center justify-between">
               <span className="text-[12.5px] text-ink-soft">{t("settings.theme")}</span>
               <Segmented
-                value={draft.ui.theme}
-                onChange={(theme: ThemeMode) => {
-                  setThemeMode(theme);
-                  patch((current) => ({ ...current, ui: { ...current.ui, theme } }));
-                }}
+                value={config.ui.theme}
+                onChange={(theme: ThemeMode) => setThemeMode(theme)}
                 options={[
                   { value: "system", label: t("settings.themeSystem") },
                   { value: "light", label: t("settings.themeLight") },
@@ -152,11 +138,8 @@ export function Settings() {
             <div className="flex items-center justify-between">
               <span className="text-[12.5px] text-ink-soft">{t("settings.language")}</span>
               <Segmented
-                value={draft.ui.language}
-                onChange={(language: Language) => {
-                  setLanguage(language);
-                  patch((current) => ({ ...current, ui: { ...current.ui, language } }));
-                }}
+                value={config.ui.language}
+                onChange={(language: Language) => setLanguage(language)}
                 options={[
                   { value: "zh-CN", label: "简体中文" },
                   { value: "en-US", label: "English" },
@@ -170,8 +153,10 @@ export function Settings() {
           <CardHeader title={t("settings.behavior")} icon={<Gauge size={15} />} />
           <div className="space-y-4">
             <Switch
-              checked={draft.ui.tray}
-              onChange={(tray) => patch((current) => ({ ...current, ui: { ...current.ui, tray } }))}
+              checked={config.ui.tray}
+              onChange={(tray) =>
+                void patchConfig((current) => ({ ...current, ui: { ...current.ui, tray } }))
+              }
               label={t("settings.tray")}
             />
             <Switch
@@ -180,7 +165,7 @@ export function Settings() {
               onChange={(autoLaunch) => void setAutostart(autoLaunch)}
               label={t("settings.autoLaunch")}
             />
-            <p className="text-sm leading-6 text-ink-muted">{t("settings.cleanLaunchHint")}</p>
+            <p className="text-xs leading-5 text-ink-muted">{t("settings.cleanLaunchHint")}</p>
           </div>
         </Card>
 
@@ -190,32 +175,45 @@ export function Settings() {
             <Field label={t("settings.mixedPort")}>
               <TextInput
                 type="number"
-                value={draft.engine.mixedPort}
-                onChange={(event) =>
-                  patch((current) => ({
-                    ...current,
-                    engine: { ...current.engine, mixedPort: Number(event.target.value) },
-                  }))
+                value={mixedPortInput}
+                onChange={(event) => setMixedPortInput(event.target.value)}
+                onBlur={() =>
+                  commitNumberField(
+                    mixedPortInput,
+                    config.engine.mixedPort,
+                    1024,
+                    65535,
+                    setMixedPortInput,
+                    (current, mixedPort) => ({ ...current, engine: { ...current.engine, mixedPort } }),
+                  )
                 }
               />
             </Field>
             <Field label={t("settings.controllerPort")}>
               <TextInput
                 type="number"
-                value={draft.engine.controllerPort}
-                onChange={(event) =>
-                  patch((current) => ({
-                    ...current,
-                    engine: { ...current.engine, controllerPort: Number(event.target.value) },
-                  }))
+                value={controllerPortInput}
+                onChange={(event) => setControllerPortInput(event.target.value)}
+                onBlur={() =>
+                  commitNumberField(
+                    controllerPortInput,
+                    config.engine.controllerPort,
+                    1024,
+                    65535,
+                    setControllerPortInput,
+                    (current, controllerPort) => ({
+                      ...current,
+                      engine: { ...current.engine, controllerPort },
+                    }),
+                  )
                 }
               />
             </Field>
             <Field label={t("settings.logLevel")}>
               <Select
-                value={draft.engine.logLevel}
+                value={config.engine.logLevel}
                 onChange={(event) =>
-                  patch((current) => ({
+                  void patchConfig((current) => ({
                     ...current,
                     engine: { ...current.engine, logLevel: event.target.value },
                   }))
@@ -228,9 +226,9 @@ export function Settings() {
             </Field>
             <Field label={t("settings.tunStack")}>
               <Select
-                value={draft.engine.tun.stack}
+                value={config.engine.tun.stack}
                 onChange={(event) =>
-                  patch((current) => ({
+                  void patchConfig((current) => ({
                     ...current,
                     engine: {
                       ...current.engine,
@@ -248,24 +246,29 @@ export function Settings() {
             <Field label={t("settings.mtu")}>
               <TextInput
                 type="number"
-                value={draft.engine.tun.mtu}
-                onChange={(event) =>
-                  patch((current) => ({
-                    ...current,
-                    engine: {
-                      ...current.engine,
-                      tun: { ...current.engine.tun, mtu: Number(event.target.value) },
-                    },
-                  }))
+                value={mtuInput}
+                onChange={(event) => setMtuInput(event.target.value)}
+                onBlur={() =>
+                  commitNumberField(
+                    mtuInput,
+                    config.engine.tun.mtu,
+                    576,
+                    9000,
+                    setMtuInput,
+                    (current, mtu) => ({
+                      ...current,
+                      engine: { ...current.engine, tun: { ...current.engine.tun, mtu } },
+                    }),
+                  )
                 }
               />
             </Field>
             <div className="space-y-3 sm:col-span-2 lg:col-span-4">
               <div className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
                 <Switch
-                  checked={draft.engine.tun.enabled}
+                  checked={config.engine.tun.enabled}
                   onChange={(enabled) =>
-                    patch((current) => ({
+                    void patchConfig((current) => ({
                       ...current,
                       engine: { ...current.engine, tun: { ...current.engine.tun, enabled } },
                     }))
@@ -274,9 +277,9 @@ export function Settings() {
                   description={t("mode.tunHint")}
                 />
                 <Switch
-                  checked={draft.engine.tun.dnsHijack}
+                  checked={config.engine.tun.dnsHijack}
                   onChange={(dnsHijack) =>
-                    patch((current) => ({
+                    void patchConfig((current) => ({
                       ...current,
                       engine: { ...current.engine, tun: { ...current.engine.tun, dnsHijack } },
                     }))
@@ -284,23 +287,27 @@ export function Settings() {
                   label={t("settings.dnsHijack")}
                 />
                 <Switch
-                  checked={draft.engine.systemProxy}
+                  checked={config.engine.systemProxy}
                   onChange={(systemProxy) =>
-                    patch((current) => ({ ...current, engine: { ...current.engine, systemProxy } }))
+                    void patchConfig((current) => ({ ...current, engine: { ...current.engine, systemProxy } }))
                   }
                   label={t("settings.systemProxy")}
                 />
                 <Switch
-                  checked={draft.engine.allowLan}
-                  onChange={(allowLan) => patch((current) => ({ ...current, engine: { ...current.engine, allowLan } }))}
+                  checked={config.engine.allowLan}
+                  onChange={(allowLan) =>
+                    void patchConfig((current) => ({ ...current, engine: { ...current.engine, allowLan } }))
+                  }
                   label={t("settings.allowLan")}
                 />
                 <Switch
-                  checked={draft.engine.ipv6}
-                  onChange={(ipv6) => patch((current) => ({ ...current, engine: { ...current.engine, ipv6 } }))}
+                  checked={config.engine.ipv6}
+                  onChange={(ipv6) =>
+                    void patchConfig((current) => ({ ...current, engine: { ...current.engine, ipv6 } }))
+                  }
                   label={t("settings.ipv6")}
                 />
-                <p className="text-sm leading-6 text-ink-muted">{t("settings.conflictsHint")}</p>
+                <p className="text-xs leading-5 text-ink-muted">{t("settings.conflictsHint")}</p>
                 <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-card px-3 py-2">
                   <span className="text-[11.5px] text-ink-muted">
                     {system
@@ -349,13 +356,18 @@ export function Settings() {
           <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
             <div className="rounded-lg border border-line bg-card px-2.5 py-1.5">
               <div className="text-ink-muted">{t("settings.helperVersion")}</div>
-              <div className="font-mono text-ink-soft">{system?.helperVersion ?? "—"}</div>
+              <div className="font-mono text-ink-soft">{formattedHelperVersion}</div>
             </div>
             <div className="rounded-lg border border-line bg-card px-2.5 py-1.5">
               <div className="text-ink-muted">{t("settings.controllerPort")}</div>
               <div className="font-mono text-ink-soft">{engine?.controllerPort ?? "—"}</div>
             </div>
           </div>
+          {helperMismatch ? (
+            <div className="mt-2.5 rounded-lg border border-[var(--warn)]/30 bg-[var(--warn)]/10 px-2.5 py-1.5 text-[11px] text-[var(--warn)]">
+              {t("settings.helperMismatch", { helper: formattedHelperVersion, app: currentVersion })}
+            </div>
+          ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button
               size="sm"
@@ -406,15 +418,6 @@ export function Settings() {
               block
             >
               {t("settings.refreshSubscription")}
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<FolderOpen size={13} />}
-              onClick={() => void exportDiagnostics()}
-              block
-            >
-              {t("settings.diagnostics")}
             </Button>
             <Button
               size="sm"
@@ -491,8 +494,8 @@ export function Settings() {
 
         <Card>
           <CardHeader title={t("settings.about")} icon={<BadgeInfo size={15} />} />
-          <Row label={t("settings.version")} value={`v${system?.appVersion ?? "0.1.0"}`} />
-          <Row label={t("settings.coreVersion")} value={core?.version ?? t("common.unknown")} />
+          <Row label={t("settings.version")} value={`v${currentVersion}`} mono />
+          <Row label={t("settings.coreVersion")} value={core?.version ?? t("common.unknown")} mono />
           <Row
             label={t("settings.latestVersion")}
             value={
@@ -500,6 +503,7 @@ export function Settings() {
                 ? `v${update.latest}${update.hasUpdate ? "" : `（${t("update.upToDate")}）`}`
                 : t("update.notChecked")
             }
+            mono
           />
           <Row label={t("settings.uptime")} value={formatDuration(system?.appUptimeSecs ?? 0)} />
           <Row label={t("settings.license")} value="MIT（见 NOTICE）" />
@@ -517,28 +521,33 @@ export function Settings() {
               <Button
                 size="sm"
                 variant="primary"
+                loading={updateDownloading}
                 icon={<ArrowDownToLine size={12} />}
-                onClick={() => void openPath(update.releaseUrl)}
+                onClick={() => void downloadUpdate()}
               >
-                {t("update.download")}
+                {updateDownloading
+                  ? t("update.downloading")
+                  : update.downloadUrl && update.assetName
+                    ? t("update.downloadInstall")
+                    : t("update.download")}
               </Button>
             ) : null}
-            {config?.update.skippedVersion ? (
+            {config.update.skippedVersion ? (
               <Button size="sm" variant="ghost" onClick={() => void skipUpdate("")}>
                 {t("update.resume", { version: config.update.skippedVersion })}
               </Button>
             ) : null}
           </div>
-          {draft ? (
-            <div className="mt-3">
-              <Switch
-                checked={draft.update.autoCheck}
-                onChange={(autoCheck) => patch((current) => ({ ...current, update: { ...current.update, autoCheck } }))}
-                label={t("update.autoCheck")}
-                description={t("update.autoCheckHint")}
-              />
-            </div>
-          ) : null}
+          <div className="mt-3">
+            <Switch
+              checked={config.update.autoCheck}
+              onChange={(autoCheck) =>
+                void patchConfig((current) => ({ ...current, update: { ...current.update, autoCheck } }))
+              }
+              label={t("update.autoCheck")}
+              description={t("update.autoCheckHint")}
+            />
+          </div>
           <div className="mt-3 flex items-start gap-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[10.5px] text-ink-muted">
             <Info size={12} className="mt-0.5 shrink-0" />
             <span>

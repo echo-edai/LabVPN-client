@@ -32,18 +32,20 @@ export function ConnectHero() {
 
   const connecting = busy === "connect" || busy === "restart" || engine?.state === "starting";
   const operationBusy = Boolean(busy) || engine?.state === "starting";
-  const warnings = [...new Set([...(engine?.warnings ?? []), ...(system?.proxyWarnings ?? [])])];
+  const warningPattern = /失败|异常|未就绪|未启用|回退|冲突|占用|需要|warn|error|fail|conflict|fallback/i;
+  const engineWarnings = (engine?.warnings ?? []).filter((item) => warningPattern.test(item));
+  const engineNotices = (engine?.warnings ?? []).filter((item) => !warningPattern.test(item));
+  const warnings = [...new Set([...engineWarnings, ...(system?.proxyWarnings ?? [])])];
+  const notices = [...new Set(engineNotices)];
   const uptime = engine?.startedAt
     ? Math.max(0, Math.floor((nowMs - new Date(engine.startedAt).getTime()) / 1000))
     : 0;
 
   return (
     <Card className="relative overflow-hidden p-0">
-      <div className="pointer-events-none absolute -right-20 -top-28 h-72 w-72 rounded-full bg-[var(--brand)]/20 blur-3xl" />
-      <div className="pointer-events-none absolute -bottom-32 left-1/3 h-64 w-64 rounded-full bg-[var(--accent)]/10 blur-3xl" />
-      <div className="relative flex flex-col-reverse items-center gap-7 p-6 md:flex-row md:items-center md:p-7">
+      <div className="relative flex flex-col-reverse items-center gap-6 p-6 md:flex-row md:items-center md:p-7">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge tone={running ? "ok" : "muted"} icon={<StatusDot tone={running ? "ok" : "muted"} pulse={running} />}>
               {running ? t("status.connected") : t("status.disconnected")}
             </Badge>
@@ -58,17 +60,12 @@ export function ConnectHero() {
               </Badge>
             ) : null}
           </div>
-          <h2 className="mt-3 text-[20px] font-semibold tracking-tight text-ink">
+          <h2 className="mt-3 text-[21px] font-semibold tracking-tight text-ink">
             {running ? t("dashboard.heroRunning") : t("dashboard.heroIdle")}
           </h2>
-          <p className="mt-1.5 max-w-lg text-[12.5px] leading-5 text-ink-muted">{t("dashboard.heroDesc")}</p>
-          {running ? (
-            <p className="mt-2 max-w-lg text-sm leading-5 text-ink-soft" role="status">
-              {t("dashboard.healthHint")}
-            </p>
-          ) : null}
+          <p className="mt-1 max-w-lg text-[12.5px] leading-5 text-ink-muted">{t("dashboard.heroDesc")}</p>
 
-          <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-[11.5px] text-ink-muted">
+          <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12px] text-ink-muted">
             <span className="inline-flex items-center gap-1.5">
               <Globe2 size={13} />
               {running && engine?.helperMode
@@ -77,17 +74,17 @@ export function ConnectHero() {
                   ? t(system.systemProxyEnabled ? "status.systemProxyOn" : "status.systemProxyOff")
                   : t("settings.proxyStatusUnknown")}
             </span>
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 tabular-nums">
               <Clock3 size={13} />
               {running ? `${t("dashboard.uptime")} ${formatDuration(uptime)}` : "—"}
             </span>
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
               <ShieldCheck size={13} />
               {engine?.mixedPort ? `127.0.0.1:${engine.mixedPort}` : "—"}
             </span>
           </div>
 
-          <div className="mt-5 flex flex-wrap items-center gap-2">
+          <div className="mt-5 flex flex-wrap items-center gap-2.5">
             {running ? (
               <Button
                 variant="danger"
@@ -118,13 +115,23 @@ export function ConnectHero() {
               {t("common.restart")}
             </Button>
           </div>
-          {running ? <p className="mt-2 text-xs leading-5 text-ink-muted">{t("dashboard.reconnectHint")}</p> : null}
+          {running ? (
+            <p className="mt-2.5 text-[11.5px] leading-5 text-ink-muted">
+              {t("dashboard.healthHint")} · {t("dashboard.reconnectHint")}
+            </p>
+          ) : null}
+          {notices.length ? (
+            <div className="mt-3 rounded-xl border border-line bg-[var(--bg-elev)]/55 px-3.5 py-2.5 text-[12px] leading-5 text-ink-soft">
+              <span className="mr-2 font-medium text-ink">{t("common.notice")}：</span>
+              <span className="text-ink-muted">{notices.join("；")}</span>
+            </div>
+          ) : null}
           {warnings.length ? (
             <div
               role="status"
-              className="mt-3 rounded-lg border border-[var(--warn)]/30 bg-[var(--warn)]/10 p-3 text-sm leading-5 text-ink-soft"
+              className="mt-3 rounded-xl border border-[var(--warn)]/35 bg-[var(--warn)]/10 p-3 text-[12.5px] leading-5 text-ink-soft"
             >
-              <p className="font-medium">{t("dashboard.proxyWarnings")}</p>
+              <p className="font-medium text-ink">{t("dashboard.proxyWarnings")}</p>
               <ul className="mt-1 list-disc space-y-1 pl-4">
                 {warnings.map((warning) => (
                   <li key={warning}>{warning}</li>
@@ -161,33 +168,33 @@ export function ConnectHero() {
           onClick={() => void (running ? disconnect() : connect())}
           disabled={operationBusy}
           className={cn(
-            "group relative flex h-[168px] w-[168px] shrink-0 items-center justify-center rounded-full transition-transform active:scale-[0.97]",
+            "group relative flex h-[138px] w-[138px] shrink-0 items-center justify-center rounded-full transition-transform active:scale-[0.97]",
             running ? "animate-pulse-ring" : "",
           )}
           aria-label={running ? t("common.stop") : t("common.start")}
         >
           <span
             className={cn(
-              "absolute inset-0 rounded-full border-[1.5px]",
-              running ? "border-[var(--ok)]/30" : "border-line-strong",
+              "absolute inset-0 rounded-full border",
+              running ? "border-[var(--ok)]/35" : "border-line-strong",
             )}
           />
           <span
             className={cn(
-              "absolute inset-[10px] rounded-full border",
+              "absolute inset-[9px] rounded-full border",
               running ? "border-[var(--ok)]/20" : "border-line",
             )}
           />
           <span
             className={cn(
-              "flex h-[122px] w-[122px] items-center justify-center rounded-full shadow-2xl transition-all duration-300",
+              "flex h-[102px] w-[102px] items-center justify-center rounded-full shadow-md transition-all duration-200",
               running
-                ? "bg-gradient-to-br from-emerald-400/90 to-emerald-600/90 text-white shadow-emerald-500/25"
-                : "bg-gradient-to-br from-[var(--brand)] to-[var(--brand-strong)] text-white shadow-blue-500/25",
+                ? "bg-[var(--ok)] text-white hover:brightness-105"
+                : "bg-[var(--brand)] text-white hover:bg-[var(--brand-strong)]",
               connecting && "opacity-80",
             )}
           >
-            {connecting ? <RefreshCw size={34} className="animate-spin" /> : <Power size={36} strokeWidth={2} />}
+            {connecting ? <RefreshCw size={28} className="animate-spin" /> : <Power size={30} strokeWidth={2} />}
           </span>
         </button>
       </div>

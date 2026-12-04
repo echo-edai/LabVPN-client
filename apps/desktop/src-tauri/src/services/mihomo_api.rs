@@ -216,6 +216,7 @@ impl MihomoApi {
     }
 
     /// 控制服务比监听器先启动，短时间内允许 TUN 仍在安装路由。
+    #[cfg(test)]
     pub async fn wait_tun_ready(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, async {
             loop {

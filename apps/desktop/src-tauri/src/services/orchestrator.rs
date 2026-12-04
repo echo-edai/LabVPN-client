@@ -271,6 +271,15 @@ async fn connect_locked(
         assets: built.assets,
     };
     state.engine.start(request).await?;
+    if !config.ui.setup_completed {
+        let mut updated = config.clone();
+        updated.ui.setup_completed = true;
+        if let Err(err) = state.save_config(updated) {
+            state
+                .logs
+                .warn("orchestrator", format!("写入首次配置完成标记失败：{err}"));
+        }
+    }
 
     // 6) 校内分组热切换（不重启核心）
     if let Err(err) = state
@@ -701,8 +710,27 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
             }
             let alive = state.engine.core_alive().await;
             let engine = state.engine.status().await;
-            let tun_inactive =
-                alive && engine.tun_enabled && state.engine.tun_active().await == Some(false);
+            let helper_tun_unhealthy = if alive && engine.tun_enabled {
+                if let Ok(token) = super::helper::ensure_token(&state.paths.token_file) {
+                    super::helper::request(
+                        super::helper::default_port(),
+                        &token,
+                        labvpn_core::ipc::Command::Status,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|resp| resp.status)
+                    .and_then(|status| status.tun_healthy)
+                        == Some(false)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let tun_inactive = alive
+                && engine.tun_enabled
+                && (state.engine.tun_active().await == Some(false) || helper_tun_unhealthy);
             let tun_failed = resume.checked_tun(tun_inactive);
             let data_failed = if alive && !tun_inactive && resume.needs_check() {
                 resume.checked(super::environment::recovery_data_alive(engine.mixed_port).await)

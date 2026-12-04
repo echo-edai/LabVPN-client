@@ -29,6 +29,9 @@ pub fn save_config(
     secrets: SecretUpdates,
 ) -> CmdResult<ConfigEnvelope> {
     config.version = labvpn_core::config::CONFIG_VERSION;
+    if !config.ui.setup_completed && config.has_configured_service() {
+        config.ui.setup_completed = true;
+    }
     state.save_config_with_secrets(config, secrets)?;
     Ok(state.config_envelope())
 }

@@ -7,6 +7,7 @@ import { Logo } from "@/components/layout/Logo";
 import { Spinner } from "@/components/ui";
 import { EVENTS, ROUTES } from "@/lib/constants";
 import { onEvent } from "@/lib/ipc";
+import { isSetupComplete } from "@/lib/setup";
 import { Analytics } from "@/pages/Analytics";
 import { Dashboard } from "@/pages/Dashboard";
 import { Logs } from "@/pages/Logs";
@@ -46,7 +47,7 @@ export function App() {
   useEffect(() => {
     if (!ready || !config || initialRedirected.current) return;
     initialRedirected.current = true;
-    if (!config.ui.setupCompleted && location.pathname === ROUTES.dashboard) {
+    if (!isSetupComplete(config) && location.pathname === ROUTES.dashboard) {
       navigate(ROUTES.setupSubscription, { replace: true });
     }
   }, [ready, config, location.pathname, navigate]);

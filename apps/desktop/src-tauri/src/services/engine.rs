@@ -136,8 +136,23 @@ impl EngineManager {
         inner.status.clone()
     }
 
-    /// 启动引擎。
+    /// 启动引擎（TUN 模式遇到瞬时路由冲突 `tun_not_ready` 时自动清理并重试一次）。
     pub async fn start(&self, request: StartRequest) -> CmdResult<EngineStatus> {
+        match self.start_once(&request).await {
+            Ok(status) => Ok(status),
+            Err(err) if request.mode == EngineMode::Tun && err.code == "tun_not_ready" => {
+                self.logs.warn(
+                    "core",
+                    "检测到 TUN 初始化路由冲突或就绪超时，清理残留路由后自动重试一次...",
+                );
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.start_once(&request).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn start_once(&self, request: &StartRequest) -> CmdResult<EngineStatus> {
         let mut inner = self.inner.lock().await;
         if inner.status.running {
             return Ok(inner.status.clone());
@@ -172,6 +187,10 @@ impl EngineManager {
             .map(|(path, _)| path.clone())
             .collect();
         let mut helper_session = None;
+        let core_log_path = request.workdir.join("core.log");
+        let core_log_offset = std::fs::metadata(&core_log_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
         if request.mode == EngineMode::Tun {
             let assets: std::collections::BTreeMap<String, String> =
                 request.assets.iter().cloned().collect();
@@ -420,10 +439,19 @@ impl EngineManager {
 
         // helper 仅在收到当前会话的就绪确认后清理，禁止定时删除新会话文件。
         if request.mode == EngineMode::Tun {
-            if !api.wait_tun_ready(Duration::from_secs(8)).await {
+            if let Err(reason) = wait_tun_ready_or_fail_fast(
+                &api,
+                &core_log_path,
+                core_log_offset,
+                Duration::from_secs(8),
+            )
+            .await
+            {
                 let mut error = CommandError::new(
                     "tun_not_ready",
-                    "TUN 未就绪，请在运行日志中检查核心和路由冲突 / TUN not ready; check the core log for route conflicts",
+                    format!(
+                        "TUN 未就绪（{reason}），请在运行日志中检查核心和路由冲突 / TUN not ready ({reason})"
+                    ),
                 );
                 self.logs.error("core", error.message.clone());
                 if let Some(cleanup_error) = self.cleanup_locked(&mut inner).await {
@@ -506,7 +534,8 @@ impl EngineManager {
         inner.api = Some(api);
         inner.expected_import = request
             .imported_profile
-            .and_then(|profile| ExpectedImport::new(profile, &request.generated.plan))
+            .as_ref()
+            .and_then(|profile| ExpectedImport::new(Arc::clone(profile), &request.generated.plan))
             .map(Arc::new);
         inner.status.state = "running".to_string();
         inner.status.mode = Some(request.mode.as_str().to_string());
@@ -758,6 +787,45 @@ impl EngineManager {
     fn emit_status(&self, status: &EngineStatus) {
         events::emit(&self.app, events::ENGINE_STATUS, status.clone());
     }
+}
+
+/// 轮询 TUN 是否生效；若 core.log 已报 TUN 监听或路由冲突错误，立即快速失败而非干等超时。
+async fn wait_tun_ready_or_fail_fast(
+    api: &MihomoApi,
+    log_path: &Path,
+    log_offset: u64,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(api.tun_active().await, Ok(true)) {
+            return Ok(());
+        }
+        if let Some(reason) = detect_tun_init_error(log_path, log_offset) {
+            return Err(reason);
+        }
+        if Instant::now() >= deadline {
+            return Err("timeout waiting for tun.enable".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn detect_tun_init_error(log_path: &Path, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(log_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = if len < offset { 0 } else { offset };
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut chunk = String::new();
+    file.read_to_string(&mut chunk).ok()?;
+    chunk
+        .lines()
+        .find(|line| {
+            line.contains("Start TUN listening error") || line.contains("configure tun interface")
+        })
+        .map(|line| line.trim().to_string())
 }
 
 /// 把 mihomo 单行日志按「连接分类 / 普通核心日志」写入日志页。

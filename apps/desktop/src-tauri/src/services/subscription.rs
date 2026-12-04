@@ -369,6 +369,7 @@ pub async fn import(
         config.subscription.use_remote_provider = false;
     }
     if persist {
+        config.ui.setup_completed = true;
         state.save_config(config.clone())?;
     }
 

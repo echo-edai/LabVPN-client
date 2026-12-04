@@ -1,5 +1,7 @@
 /** 前后端同源常量（代理组名/路由/密钥键）。 */
 
+export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.2.1";
+
 export const GROUP = {
   proxy: "🚀 代理",
   auto: "♻️ 自动选择",

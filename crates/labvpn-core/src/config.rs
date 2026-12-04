@@ -999,6 +999,17 @@ impl AppConfig {
             .any(|issue| issue.level == IssueLevel::Error)
     }
 
+    /// 是否已完成至少一项核心服务配置（用于同步消除首次配置向导提示）。
+    pub fn has_configured_service(&self) -> bool {
+        (self.subscription.enabled && !self.subscription.url.trim().is_empty())
+            || self.subscription.last_updated.is_some()
+            || (self.campus_vpn.enabled
+                && (!self.campus_vpn.managed
+                    || (self.campus_vpn.protocol == CampusVpnProtocol::EasyConnect
+                        && !self.campus_vpn.username.trim().is_empty())))
+            || (self.ssh_proxy.enabled && !self.ssh_proxy.host.trim().is_empty())
+    }
+
     /// 仅错误列表。
     pub fn errors(&self) -> Vec<ValidationIssue> {
         self.validate()
@@ -1369,6 +1380,9 @@ impl AppConfig {
         let mut config: AppConfig = serde_json::from_value(value)?;
         config.version = CONFIG_VERSION;
         config.ensure_new_defaults();
+        if !config.ui.setup_completed && config.has_configured_service() {
+            config.ui.setup_completed = true;
+        }
         Ok(config)
     }
 

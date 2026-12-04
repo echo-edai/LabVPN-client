@@ -107,6 +107,9 @@ pub struct TunSection {
     pub mtu: u16,
     /// 严格路由
     pub strict_route: bool,
+    /// TUN 虚拟 IPv6 地址（接管双栈网络中的 IPv6 流量与 DNS，避免绕过 utun）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inet6_address: Vec<String>,
 }
 
 /// 代理条目（socks5 / ssh）。

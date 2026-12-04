@@ -3,9 +3,12 @@ import {
   ArrowDownToLine,
   BarChart3,
   LayoutDashboard,
+  Monitor,
+  Moon,
   Route,
   ScrollText,
   Settings,
+  Sun,
   TerminalSquare,
   CloudDownload,
   ShieldCheck,
@@ -14,8 +17,9 @@ import { NavLink, useLocation } from "react-router-dom";
 
 import { Logo } from "@/components/layout/Logo";
 import { StatusDot } from "@/components/ui";
-import { ROUTES } from "@/lib/constants";
+import { APP_VERSION, ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
+import { isSetupComplete } from "@/lib/setup";
 import { useAppStore } from "@/stores/app";
 
 const wizardItems = [
@@ -31,12 +35,22 @@ export function Sidebar() {
   const system = useAppStore((state) => state.system);
   const update = useAppStore((state) => state.update);
   const openUpdateDialog = useAppStore((state) => state.openUpdateDialog);
+  const themeMode = useAppStore((state) => state.themeMode);
+  const setThemeMode = useAppStore((state) => state.setThemeMode);
   const location = useLocation();
-  const ready = config?.ui.setupCompleted ?? false;
+  const ready = isSetupComplete(config);
   const skippedVersion = config?.update?.skippedVersion ?? null;
   const hasUpdate = Boolean(
     update?.hasUpdate && update.latest !== skippedVersion,
   );
+  const nextThemeMode = themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+  const ThemeIcon = themeMode === "system" ? Monitor : themeMode === "light" ? Sun : Moon;
+  const themeLabel =
+    themeMode === "system"
+      ? t("settings.themeSystem")
+      : themeMode === "light"
+        ? t("settings.themeLight")
+        : t("settings.themeDark");
 
   const NavItem = ({
     to,
@@ -60,7 +74,7 @@ export function Sidebar() {
   );
 
   return (
-    <aside className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-[var(--bg-elev)]/45 px-3 py-4 backdrop-blur-xl">
+    <aside className="flex h-full w-[232px] shrink-0 flex-col border-r border-line bg-[var(--sidebar-bg)] px-3 py-4">
       <div className="mb-5 flex items-center gap-2.5 px-2">
         <Logo size={34} />
         <div className="min-w-0">
@@ -91,7 +105,7 @@ export function Sidebar() {
         <NavItem to={ROUTES.settings} label={t("nav.settings")} icon={Settings} />
       </nav>
 
-      <div className="mt-3 rounded-xl border border-line bg-card p-3">
+      <div className="mt-3 space-y-2 rounded-xl border border-line bg-[var(--bg-elev)]/60 p-3">
         <div className="flex items-center gap-2">
           <StatusDot tone={engine?.running ? "ok" : "muted"} pulse={engine?.running ?? false} />
           <span className="text-[11.5px] font-medium text-ink-soft">
@@ -99,7 +113,7 @@ export function Sidebar() {
           </span>
           <ShieldCheck size={13} className={engine?.running ? "ml-auto text-[var(--ok)]" : "ml-auto text-ink-muted"} />
         </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-ink-muted">
+        <div className="flex items-center justify-between gap-2 text-[10.5px] text-ink-muted">
           <span className="truncate">
             {engine?.mode === "tun" ? t("mode.tun") : engine?.running ? t("mode.systemProxy") : t("status.idle")}
           </span>
@@ -109,15 +123,27 @@ export function Sidebar() {
                 type="button"
                 onClick={openUpdateDialog}
                 title={t("update.tip")}
-                className="flex items-center gap-0.5 rounded-full bg-[var(--warn)]/15 px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--warn)] transition hover:bg-[var(--warn)]/25"
+                className="flex items-center gap-0.5 rounded-full bg-[var(--brand-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-brand transition hover:brightness-110"
               >
                 <ArrowDownToLine size={9} />
                 {update.latest}
               </button>
             ) : null}
-            <span className="font-mono">v{system?.appVersion ?? "—"}</span>
+            <span className="font-mono tabular-nums">v{system?.appVersion ?? APP_VERSION}</span>
           </span>
         </div>
+        <button
+          type="button"
+          onClick={() => setThemeMode(nextThemeMode)}
+          title={`${t("sidebar.themeLabel")}：${themeLabel}`}
+          className="flex w-full items-center justify-between rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-ink-soft transition hover:border-line-strong hover:text-ink"
+        >
+          <span className="flex items-center gap-1.5">
+            <ThemeIcon size={12} className="text-brand" />
+            <span>{t("sidebar.themeLabel")}</span>
+          </span>
+          <span className="text-ink-muted">{themeLabel}</span>
+        </button>
       </div>
     </aside>
   );

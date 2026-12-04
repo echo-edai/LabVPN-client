@@ -11,6 +11,7 @@ import { TrafficChart } from "@/components/features/TrafficChart";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Button, Card } from "@/components/ui";
 import { ROUTES } from "@/lib/constants";
+import { isSetupComplete } from "@/lib/setup";
 import { useAppStore } from "@/stores/app";
 
 export function Dashboard() {
@@ -19,7 +20,7 @@ export function Dashboard() {
   const refresh = useAppStore((state) => state.refresh);
   const busy = useAppStore((state) => state.busy);
 
-  const firstRun = config ? !config.ui.setupCompleted : false;
+  const firstRun = config ? !isSetupComplete(config) : false;
 
   return (
     <>
@@ -65,8 +66,6 @@ export function Dashboard() {
           <CampusCard compact />
         </div>
 
-        <EnvironmentPanel />
-
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
           <div className="xl:col-span-2">
             <TrafficChart />
@@ -83,6 +82,8 @@ export function Dashboard() {
           </div>
           <SshCard />
         </div>
+
+        <EnvironmentPanel />
 
         <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
           <div className="xl:col-span-2">

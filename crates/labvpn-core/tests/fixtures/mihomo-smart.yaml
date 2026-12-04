@@ -71,6 +71,8 @@ tun:
   - 202.120.224.58/32
   mtu: 1500
   strict-route: false
+  inet6-address:
+  - fdfe:dcba:9876::1/126
 proxies:
 - name: 🏫 校内 VPN
   type: socks5

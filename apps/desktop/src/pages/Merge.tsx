@@ -10,7 +10,6 @@ import {
   Play,
   RefreshCw,
   Route,
-  Save,
   SlidersHorizontal,
   TerminalSquare,
 } from "lucide-react";
@@ -45,6 +44,7 @@ export function Merge() {
   const config = useAppStore((state) => state.config);
   const presetList = useAppStore((state) => state.presets);
   const preview = useAppStore((state) => state.preview);
+  const patchConfig = useAppStore((state) => state.patchConfig);
   const saveConfig = useAppStore((state) => state.saveConfig);
   const applyConfig = useAppStore((state) => state.applyConfig);
   const connect = useAppStore((state) => state.connect);
@@ -101,31 +101,56 @@ export function Merge() {
     void loadNodeCandidates();
   }, [loadNodeCandidates]);
 
-  const buildDraft = () => {
-    if (!config) return null;
-    const syncedCampusDomains = parseEntryList(extraDomains);
+  const buildDraftFrom = (
+    latest: AppConfig,
+    overrides?: Partial<{
+      preset: RoutingPreset;
+      adblock: boolean;
+      geoRules: boolean;
+      enhancedRules: boolean;
+      highPriority: boolean;
+      customRules: string;
+      importedRules: ImportedRuleProfile | null;
+      extraDomains: string;
+      nodeMode: "auto" | "manual";
+      nodeSelected: string;
+      nodeTestUrl: string;
+      nodeInterval: number;
+      nodeTolerance: number;
+    }>,
+  ): AppConfig => {
+    const nextExtra = overrides?.extraDomains ?? extraDomains;
+    const syncedCampusDomains = parseEntryList(nextExtra);
+    const nextNodeMode = overrides?.nodeMode ?? nodeMode;
+    const nextNodeSelected = overrides?.nodeSelected ?? nodeSelected;
+    const nextNodeTestUrl = overrides?.nodeTestUrl ?? nodeTestUrl;
+    const nextNodeInterval = overrides?.nodeInterval ?? nodeInterval;
+    const nextNodeTolerance = overrides?.nodeTolerance ?? nodeTolerance;
+    const nextCustomRules = overrides?.customRules ?? customRules;
+    const nextImported =
+      overrides && "importedRules" in overrides ? (overrides.importedRules ?? null) : importedRules;
     return {
-      ...config,
+      ...latest,
       campusVpn: {
-        ...config.campusVpn,
+        ...latest.campusVpn,
         customProxyDomains: syncedCampusDomains,
       },
       nodeSelection: {
-        mode: nodeMode,
-        selected: nodeSelected.trim() ? nodeSelected.trim() : null,
-        testUrl: nodeTestUrl.trim(),
-        intervalSeconds: nodeInterval,
-        toleranceMs: nodeTolerance,
+        mode: nextNodeMode,
+        selected: nextNodeSelected.trim() ? nextNodeSelected.trim() : null,
+        testUrl: nextNodeTestUrl.trim() || latest.nodeSelection.testUrl,
+        intervalSeconds: Number.isFinite(nextNodeInterval) ? nextNodeInterval : latest.nodeSelection.intervalSeconds,
+        toleranceMs: Number.isFinite(nextNodeTolerance) ? nextNodeTolerance : latest.nodeSelection.toleranceMs,
       },
       routing: {
-        ...config.routing,
-        preset,
-        adblock,
-        geoRules,
-        enhancedRules,
-        importedRules,
-        customRulesHighPriority: highPriority,
-        customRules: customRules
+        ...latest.routing,
+        preset: overrides?.preset ?? preset,
+        adblock: overrides?.adblock ?? adblock,
+        geoRules: overrides?.geoRules ?? geoRules,
+        enhancedRules: overrides?.enhancedRules ?? enhancedRules,
+        importedRules: nextImported,
+        customRulesHighPriority: overrides?.highPriority ?? highPriority,
+        customRules: nextCustomRules
           .split("\n")
           .map((line) => line.trim())
           .filter(Boolean),
@@ -134,11 +159,19 @@ export function Merge() {
     };
   };
 
-  const saveOnly = async (): Promise<boolean> => {
-    const draft = buildDraft();
-    if (!draft) return false;
-    const ok = await saveDraft(draft);
-    if (ok) await loadPreview();
+  const buildDraft = () => (config ? buildDraftFrom(config) : null);
+
+  const autoSave = async (
+    overrides?: Parameters<typeof buildDraftFrom>[1],
+  ): Promise<boolean> => {
+    const ok = await patchConfig((latest) => buildDraftFrom(latest, overrides));
+    if (ok) {
+      setImportDraft(undefined);
+      await loadPreview();
+      if (overrides?.nodeMode || overrides?.nodeSelected !== undefined) {
+        await loadNodeCandidates();
+      }
+    }
     return ok;
   };
 
@@ -148,24 +181,12 @@ export function Merge() {
     return ok;
   };
 
-  const applySaved = () => useAppStore.getState().engine?.running ? applyConfig() : connect();
+  const applySaved = () => (useAppStore.getState().engine?.running ? applyConfig() : connect());
 
   const saveAndApplyRules = async () => {
     const draft = buildDraft();
     if (!draft || !(await saveDraft(draft))) return false;
     return applySaved();
-  };
-
-  const saveNodePolicy = async () => {
-    if (!config) return;
-    const draft = buildDraft();
-    if (!draft) return;
-    const ok = await saveDraft(draft);
-    if (!ok) return;
-    if (engine?.running) {
-      await applyConfig();
-    }
-    await loadNodeCandidates();
   };
 
   const finish = async (andConnect: boolean) => {
@@ -197,21 +218,17 @@ export function Merge() {
         eyebrow={t("configTabs.parallel")}
         title={t("merge.title")}
         subtitle={t("merge.subtitle")}
+        showSaveState
         actions={
-          <>
-            <Button size="sm" variant="secondary" icon={<Save size={13} />} onClick={() => void saveOnly()}>
-              {t("merge.apply")}
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              icon={<Play size={13} />}
-              onClick={() => void finish(true)}
-              loading={busy === "save" || busy === "connect"}
-            >
-              {t("merge.finishSetup")}
-            </Button>
-          </>
+          <Button
+            size="sm"
+            variant="primary"
+            icon={<Play size={13} />}
+            onClick={() => void finish(true)}
+            loading={busy === "save" || busy === "connect" || busy === "apply"}
+          >
+            {engine?.running ? t("merge.apply") : t("merge.applyAndConnect")}
+          </Button>
         }
       />
 
@@ -277,14 +294,20 @@ export function Merge() {
               <Button
                 size="sm"
                 variant={nodeMode === "auto" ? "primary" : "secondary"}
-                onClick={() => setNodeMode("auto")}
+                onClick={() => {
+                  setNodeMode("auto");
+                  void autoSave({ nodeMode: "auto" });
+                }}
               >
                 {t("nodeSelection.auto")}
               </Button>
               <Button
                 size="sm"
                 variant={nodeMode === "manual" ? "primary" : "secondary"}
-                onClick={() => setNodeMode("manual")}
+                onClick={() => {
+                  setNodeMode("manual");
+                  void autoSave({ nodeMode: "manual" });
+                }}
               >
                 {t("nodeSelection.manual")}
               </Button>
@@ -295,6 +318,7 @@ export function Merge() {
                   <TextInput
                     value={nodeTestUrl}
                     onChange={(event) => setNodeTestUrl(event.target.value)}
+                    onBlur={() => void autoSave()}
                     className="font-mono text-[12px]"
                     placeholder="http://www.gstatic.com/generate_204"
                   />
@@ -304,6 +328,7 @@ export function Merge() {
                     type="number"
                     value={nodeInterval}
                     onChange={(event) => setNodeInterval(Number(event.target.value))}
+                    onBlur={() => void autoSave()}
                   />
                 </Field>
                 <Field label={t("nodeSelection.tolerance")}>
@@ -311,6 +336,7 @@ export function Merge() {
                     type="number"
                     value={nodeTolerance}
                     onChange={(event) => setNodeTolerance(Number(event.target.value))}
+                    onBlur={() => void autoSave()}
                   />
                 </Field>
               </div>
@@ -322,7 +348,15 @@ export function Merge() {
                 >
                   <Select
                     value={nodeSelected}
-                    onChange={(event) => setNodeSelected(event.target.value)}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setNodeSelected(next);
+                      void autoSave({ nodeSelected: next }).then(() => {
+                        if (engine?.running && next.trim()) {
+                          void chooseNode(next.trim());
+                        }
+                      });
+                    }}
                     options={[
                       { value: "", label: "—" },
                       ...nodeCandidates.map((name) => ({ value: name, label: name })),
@@ -340,12 +374,6 @@ export function Merge() {
                 </Button>
               </div>
             )}
-            <div className="mt-3 flex justify-end">
-              <Button size="sm" onClick={() => void saveNodePolicy()} disabled={busy !== null}>
-                <Save size={13} />
-                {t("nodeSelection.save")}
-              </Button>
-            </div>
           </Card>
 
           <Card>
@@ -359,7 +387,10 @@ export function Merge() {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setPreset(item.id)}
+                  onClick={() => {
+                    setPreset(item.id);
+                    void autoSave({ preset: item.id });
+                  }}
                   className={cn(
                     "rounded-xl border p-3 text-left transition",
                     preset === item.id
@@ -380,12 +411,36 @@ export function Merge() {
               ))}
             </div>
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Switch checked={adblock} onChange={setAdblock} label={t("merge.adblock")} />
-              <Switch checked={geoRules} onChange={setGeoRules} label={t("merge.geoRules")} />
-              <Switch checked={enhancedRules} onChange={setEnhancedRules} label={t("merge.enhancedRules")} />
+              <Switch
+                checked={adblock}
+                onChange={(next) => {
+                  setAdblock(next);
+                  void autoSave({ adblock: next });
+                }}
+                label={t("merge.adblock")}
+              />
+              <Switch
+                checked={geoRules}
+                onChange={(next) => {
+                  setGeoRules(next);
+                  void autoSave({ geoRules: next });
+                }}
+                label={t("merge.geoRules")}
+              />
+              <Switch
+                checked={enhancedRules}
+                onChange={(next) => {
+                  setEnhancedRules(next);
+                  void autoSave({ enhancedRules: next });
+                }}
+                label={t("merge.enhancedRules")}
+              />
               <Switch
                 checked={highPriority}
-                onChange={setHighPriority}
+                onChange={(next) => {
+                  setHighPriority(next);
+                  void autoSave({ highPriority: next });
+                }}
                 label={t("merge.rulesHighPriority")}
                 description={t("merge.rulesHighPriorityHint")}
               />
@@ -395,6 +450,7 @@ export function Merge() {
                 <TextInput
                   value={extraDomains}
                   onChange={(event) => setExtraDomains(event.target.value)}
+                  onBlur={() => void autoSave()}
                   className="font-mono text-[12px]"
                   placeholder="science.org, nature.com"
                 />
@@ -435,6 +491,7 @@ export function Merge() {
             <Textarea
               value={customRules}
               onChange={(event) => setCustomRules(event.target.value)}
+              onBlur={() => void autoSave()}
               rows={6}
               placeholder={"DOMAIN-SUFFIX,openai.com,🚀 代理\nIP-CIDR,10.8.0.0/24,🐧 SSH 转发,no-resolve"}
             />
@@ -541,19 +598,14 @@ export function Merge() {
         <Button variant="ghost" onClick={() => navigate(ROUTES.setupSsh)}>
           {t("common.prev")}
         </Button>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" icon={<Save size={14} />} loading={busy === "save"} onClick={() => void saveOnly()}>
-            {t("merge.apply")}
-          </Button>
-          <Button
-            variant="primary"
-            icon={<ArrowRight size={14} />}
-            loading={busy === "save" || busy === "connect"}
-            onClick={() => void finish(true)}
-          >
-            {t("merge.applyAndConnect")}
-          </Button>
-        </div>
+        <Button
+          variant="primary"
+          icon={<ArrowRight size={14} />}
+          loading={busy === "save" || busy === "connect" || busy === "apply"}
+          onClick={() => void finish(true)}
+        >
+          {engine?.running ? t("merge.apply") : t("merge.applyAndConnect")}
+        </Button>
       </div>
     </>
   );

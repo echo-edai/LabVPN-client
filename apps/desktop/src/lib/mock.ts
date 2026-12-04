@@ -6,7 +6,7 @@
  * 2. 让截图/自动化测试无需启动 Rust 侧；
  * 3. 前端所有命令都必须在这里有对应实现，保证接口契约清晰。
  */
-import { campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
+import { APP_VERSION, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
 import type {
   AiDomainSeries,
   AiExposureData,
@@ -339,10 +339,10 @@ const subscriptionInfo = (): SubscriptionInfo => ({
 const systemInfo = (): SystemInfo => ({
   os: "macos",
   arch: "aarch64",
-  appVersion: "0.1.0",
+  appVersion: APP_VERSION,
   helperInstalled: true,
   helperRunning: true,
-  helperVersion: "0.1.0",
+  helperVersion: APP_VERSION,
   defaultInterface: "en0",
   wifiSsid: "fduwireless.1x",
   systemProxyEnabled: false,
@@ -630,15 +630,21 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "check_update": {
       // 浏览器预览：固定返回一个可更新版本，便于走查更新弹窗与设置页。
       return {
-        current: "0.1.11",
-        latest: "0.1.12",
-        hasUpdate: true,
-        releaseUrl: "https://github.com/echo-edai/LabVPN-client/releases/tag/v0.1.12",
-        releaseName: "LabVPN v0.1.12（预览 Mock）",
-        notes: "## 浏览器预览 Mock\n\n- 应用内更新检查示例：发现新版本后由用户决定是否更新\n- 支持忽略此版本",
+        current: APP_VERSION,
+        latest: APP_VERSION,
+        hasUpdate: false,
+        releaseUrl: `https://github.com/echo-edai/LabVPN-client/releases/tag/v${APP_VERSION}`,
+        releaseName: `LabVPN v${APP_VERSION}（预览 Mock）`,
+        notes: "## 浏览器预览 Mock\n\n- 版本号与配置清单保持单源同步",
         publishedAt: now(),
-        prerelease: true,
+        prerelease: false,
+        downloadUrl: null,
+        assetName: null,
+        assetSize: null,
       } satisfies UpdateInfo;
+    }
+    case "download_update": {
+      return { ok: true, message: "预览模式：已模拟下载安装包", detail: null };
     }
     case "skip_update_version": {
       config.update.skippedVersion = String(args?.version ?? "");

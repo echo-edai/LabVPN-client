@@ -19,20 +19,22 @@ export function CampusAdvancedCard({
   draft,
   atrust,
   onPatch,
+  onCommit,
 }: {
   draft: CampusAdvancedDraft;
   atrust: boolean;
   onPatch: (patch: Partial<CampusAdvancedDraft>) => void;
+  onCommit?: (patch?: Partial<CampusAdvancedDraft>) => void;
 }) {
   const t = useAppStore((state) => state.t);
   const [advanced, setAdvanced] = useState(false);
 
-  const updateTarget = (index: number, patch: Partial<ProbeTarget>) => {
-    onPatch({
-      probeTargets: draft.probeTargets.map((target, targetIndex) =>
-        targetIndex === index ? { ...target, ...patch } : target,
-      ),
-    });
+  const updateTarget = (index: number, patch: Partial<ProbeTarget>, commit = false) => {
+    const nextTargets = draft.probeTargets.map((target, targetIndex) =>
+      targetIndex === index ? { ...target, ...patch } : target,
+    );
+    onPatch({ probeTargets: nextTargets });
+    if (commit) onCommit?.({ probeTargets: nextTargets });
   };
 
   return (
@@ -55,6 +57,7 @@ export function CampusAdvancedCard({
             <TextInput
               value={draft.extraDomains}
               onChange={(event) => onPatch({ extraDomains: event.target.value })}
+              onBlur={() => onCommit?.()}
               placeholder="science.org, nature.com"
               className="font-mono text-[12px]"
             />
@@ -63,17 +66,19 @@ export function CampusAdvancedCard({
           <div className="space-y-3 border-t border-line/60 pt-4">
             <Switch
               checked={draft.portForwarding !== null}
-              onChange={(enabled) =>
-                onPatch({
+              onChange={(enabled) => {
+                const patch = {
                   portForwarding: enabled
                     ? draft.portForwarding ?? {
-                        protocol: "tcp",
+                        protocol: "tcp" as PortForwardProtocol,
                         bindAddress: "127.0.0.1:9898",
                         remoteAddress: "10.10.98.98:80",
                       }
                     : null,
-                })
-              }
+                };
+                onPatch(patch);
+                onCommit?.(patch);
+              }}
               label={t("setupCampus.portForwarding")}
               description={t("setupCampus.portForwardingHint")}
             />
@@ -82,14 +87,16 @@ export function CampusAdvancedCard({
                 <Field label={t("setupCampus.portForwardProtocol")}>
                   <Select
                     value={draft.portForwarding.protocol}
-                    onChange={(event) =>
-                      onPatch({
+                    onChange={(event) => {
+                      const patch = {
                         portForwarding: {
                           ...draft.portForwarding!,
                           protocol: event.target.value as PortForwardProtocol,
                         },
-                      })
-                    }
+                      };
+                      onPatch(patch);
+                      onCommit?.(patch);
+                    }}
                     options={[
                       { value: "tcp", label: "TCP" },
                       { value: "udp", label: "UDP" },
@@ -107,6 +114,7 @@ export function CampusAdvancedCard({
                         },
                       })
                     }
+                    onBlur={() => onCommit?.()}
                     placeholder="127.0.0.1:9898"
                     className="font-mono text-[12px]"
                   />
@@ -122,6 +130,7 @@ export function CampusAdvancedCard({
                         },
                       })
                     }
+                    onBlur={() => onCommit?.()}
                     placeholder="10.10.98.98:80"
                     className="font-mono text-[12px]"
                   />
@@ -136,7 +145,7 @@ export function CampusAdvancedCard({
                 <Select
                   value={target.protocol}
                   onChange={(event) =>
-                    updateTarget(index, { protocol: event.target.value as ProbeTarget["protocol"] })
+                    updateTarget(index, { protocol: event.target.value as ProbeTarget["protocol"] }, true)
                   }
                   options={[
                     { value: "tcp", label: "TCP" },
@@ -147,6 +156,7 @@ export function CampusAdvancedCard({
                 <TextInput
                   value={target.host}
                   onChange={(event) => updateTarget(index, { host: event.target.value })}
+                  onBlur={() => onCommit?.()}
                   className="font-mono text-[11.5px]"
                   placeholder="10.176.52.2"
                 />
@@ -155,21 +165,23 @@ export function CampusAdvancedCard({
                   value={target.port}
                   disabled={target.protocol === "icmp"}
                   onChange={(event) => updateTarget(index, { port: Number(event.target.value) })}
+                  onBlur={() => onCommit?.()}
                   title={target.protocol === "icmp" ? "Ping" : "Port"}
                 />
                 <TextInput
                   type="number"
                   value={target.weight}
                   onChange={(event) => updateTarget(index, { weight: Number(event.target.value) })}
+                  onBlur={() => onCommit?.()}
                 />
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() =>
-                    onPatch({
-                      probeTargets: draft.probeTargets.filter((_, targetIndex) => targetIndex !== index),
-                    })
-                  }
+                  onClick={() => {
+                    const nextTargets = draft.probeTargets.filter((_, targetIndex) => targetIndex !== index);
+                    onPatch({ probeTargets: nextTargets });
+                    onCommit?.({ probeTargets: nextTargets });
+                  }}
                 >
                   {t("common.remove")}
                 </Button>
@@ -199,6 +211,7 @@ export function CampusAdvancedCard({
             <TextInput
               value={draft.campusCidrs}
               onChange={(event) => onPatch({ campusCidrs: event.target.value })}
+              onBlur={() => onCommit?.()}
               className="font-mono text-[12px]"
             />
           </Field>
@@ -206,18 +219,27 @@ export function CampusAdvancedCard({
           <div className="flex flex-wrap gap-4">
             <Switch
               checked={draft.autoDetectCampus}
-              onChange={(autoDetectCampus) => onPatch({ autoDetectCampus })}
+              onChange={(autoDetectCampus) => {
+                onPatch({ autoDetectCampus });
+                onCommit?.({ autoDetectCampus });
+              }}
               label={t("setupCampus.campusDetect")}
             />
             <Switch
               checked={draft.skipWhenOnCampus}
-              onChange={(skipWhenOnCampus) => onPatch({ skipWhenOnCampus })}
+              onChange={(skipWhenOnCampus) => {
+                onPatch({ skipWhenOnCampus });
+                onCommit?.({ skipWhenOnCampus });
+              }}
               label={t("setupCampus.skipWhenOnCampus")}
             />
             {draft.managed ? (
               <Switch
                 checked={draft.proxyAll}
-                onChange={(proxyAll) => onPatch({ proxyAll })}
+                onChange={(proxyAll) => {
+                  onPatch({ proxyAll });
+                  onCommit?.({ proxyAll });
+                }}
                 label={t("setupCampus.proxyAll")}
                 description={t("setupCampus.proxyAllHint")}
               />

@@ -299,6 +299,9 @@ export interface UpdateInfo {
   notes: string | null;
   publishedAt: string | null;
   prerelease: boolean;
+  downloadUrl: string | null;
+  assetName: string | null;
+  assetSize: number | null;
 }
 
 export interface AppConfig {

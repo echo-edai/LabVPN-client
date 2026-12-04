@@ -1,4 +1,4 @@
-import { ArrowLeft, CloudDownload, Link2, Radio, RefreshCw } from "lucide-react";
+import { ArrowLeft, CloudDownload, Link2, Radio } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -14,7 +14,7 @@ export function SetupSubscription() {
   const t = useAppStore((state) => state.t);
   const config = useAppStore((state) => state.config);
   const subscription = useAppStore((state) => state.subscription);
-  const saveConfig = useAppStore((state) => state.saveConfig);
+  const patchConfig = useAppStore((state) => state.patchConfig);
   const importSubscription = useAppStore((state) => state.importSubscription);
   const testSubscription = useAppStore((state) => state.testSubscription);
   const busy = useAppStore((state) => state.busy);
@@ -41,26 +41,40 @@ export function SetupSubscription() {
     setUsage(trafficUsage(config.subscription.traffic));
   }, [config]);
 
-  const persistSubscriptionPrefs = async (options?: { preserveRemoteDecision?: boolean }) => {
-    // 导入订阅时后端已经写入了最新的 url/节点数/更新时间；必须基于**最新**的 config，
-    // 否则用旧的闭包快照会把这些字段覆盖回旧值（会出现“显示 46 个节点但实际用旧节点”）。
-    const latest = useAppStore.getState().config ?? config;
-    if (!latest) return false;
-    return saveConfig({
+  const persistSubscriptionPrefs = async (
+    overrides?: Partial<{
+      enabled: boolean;
+      url: string;
+      name: string;
+      autoUpdate: number;
+      remoteProvider: boolean;
+      fetchMode: SubscriptionFetchMode;
+      fetchProxy: string;
+    }>,
+    options?: { preserveRemoteDecision?: boolean },
+  ) => {
+    const nextUrl = (overrides?.url ?? url).trim();
+    const nextName = (overrides?.name ?? name).trim();
+    const nextAutoUpdate = overrides?.autoUpdate ?? autoUpdate;
+    const nextRemote = overrides?.remoteProvider ?? remoteProvider;
+    const nextEnabled = overrides?.enabled ?? subEnabled;
+    const nextFetchMode = overrides?.fetchMode ?? fetchMode;
+    const nextFetchProxy = (overrides?.fetchProxy ?? fetchProxy).trim();
+    return patchConfig((latest) => ({
       ...latest,
       subscription: {
         ...latest.subscription,
-        enabled: subEnabled && url.trim().length > 0,
-        url: url.trim(),
-        name: name.trim() || latest.subscription.name,
-        updateIntervalHours: autoUpdate,
+        enabled: nextEnabled && nextUrl.length > 0,
+        url: nextUrl,
+        name: nextName || latest.subscription.name,
+        updateIntervalHours: Number.isFinite(nextAutoUpdate) ? nextAutoUpdate : latest.subscription.updateIntervalHours,
         useRemoteProvider: options?.preserveRemoteDecision
           ? latest.subscription.useRemoteProvider
-          : remoteProvider,
-        fetchMode,
-        fetchProxy: fetchProxy.trim() ? fetchProxy.trim() : null,
+          : nextRemote,
+        fetchMode: nextFetchMode,
+        fetchProxy: nextFetchProxy ? nextFetchProxy : null,
       },
-    });
+    }));
   };
 
   return (
@@ -70,6 +84,7 @@ export function SetupSubscription() {
         eyebrow={t("configTabs.parallel")}
         title={t("setupSubscription.title")}
         subtitle={t("setupSubscription.subtitle")}
+        showSaveState
         actions={<Badge tone="brand" icon={<CloudDownload size={11} />}>Clash / mihomo</Badge>}
       />
 
@@ -81,6 +96,7 @@ export function SetupSubscription() {
               <TextInput
                 value={url}
                 onChange={(event) => setUrl(event.target.value)}
+                onBlur={() => void persistSubscriptionPrefs()}
                 placeholder={t("setupSubscription.urlPlaceholder")}
                 className="font-mono text-[12px]"
                 spellCheck={false}
@@ -88,7 +104,12 @@ export function SetupSubscription() {
             </Field>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <Field label={t("setupSubscription.nameLabel")} className="sm:col-span-1">
-                <TextInput value={name} onChange={(event) => setName(event.target.value)} placeholder={t("setupSubscription.namePlaceholder")} />
+                <TextInput
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  onBlur={() => void persistSubscriptionPrefs()}
+                  placeholder={t("setupSubscription.namePlaceholder")}
+                />
               </Field>
               <Field label={t("setupSubscription.autoUpdate")}>
                 <TextInput
@@ -97,17 +118,28 @@ export function SetupSubscription() {
                   max={168}
                   value={autoUpdate}
                   onChange={(event) => setAutoUpdate(Number(event.target.value))}
+                  onBlur={() => void persistSubscriptionPrefs()}
                 />
               </Field>
               <div className="flex items-end pb-2">
-                <Switch checked={subEnabled} onChange={setSubEnabled} label={t("common.enabled")} />
+                <Switch
+                  checked={subEnabled}
+                  onChange={(enabled) => {
+                    setSubEnabled(enabled);
+                    void persistSubscriptionPrefs({ enabled });
+                  }}
+                  label={t("common.enabled")}
+                />
               </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="flex items-end pb-2 sm:col-span-1">
                 <Switch
                   checked={remoteProvider}
-                  onChange={setRemoteProvider}
+                  onChange={(next) => {
+                    setRemoteProvider(next);
+                    void persistSubscriptionPrefs({ remoteProvider: next });
+                  }}
                   label={t("setupSubscription.remoteProvider")}
                 />
               </div>
@@ -119,7 +151,11 @@ export function SetupSubscription() {
               <Field label={t("setupSubscription.fetchMode")} hint={t("setupSubscription.fetchModeHint")}>
                 <Select
                   value={fetchMode}
-                  onChange={(event) => setFetchMode(event.target.value as SubscriptionFetchMode)}
+                  onChange={(event) => {
+                    const next = event.target.value as SubscriptionFetchMode;
+                    setFetchMode(next);
+                    void persistSubscriptionPrefs({ fetchMode: next });
+                  }}
                   options={[
                     { value: "auto", label: t("setupSubscription.fetchModeAuto") },
                     { value: "direct", label: t("setupSubscription.fetchModeDirect") },
@@ -137,6 +173,7 @@ export function SetupSubscription() {
                   <TextInput
                     value={fetchProxy}
                     onChange={(event) => setFetchProxy(event.target.value)}
+                    onBlur={() => void persistSubscriptionPrefs()}
                     placeholder="http://127.0.0.1:7897 或 7897"
                     className="font-mono text-[12px]"
                   />
@@ -152,7 +189,7 @@ export function SetupSubscription() {
                 loading={busy === "subscription"}
                 onClick={async () => {
                   const ok = await importSubscription(url.trim(), name.trim() || undefined);
-                  if (ok) await persistSubscriptionPrefs({ preserveRemoteDecision: true });
+                  if (ok) await persistSubscriptionPrefs(undefined, { preserveRemoteDecision: true });
                 }}
                 disabled={!url.trim()}
               >
@@ -166,13 +203,6 @@ export function SetupSubscription() {
                 disabled={!url.trim()}
               >
                 {t("setupSubscription.test")}
-              </Button>
-              <Button
-                variant="ghost"
-                icon={<RefreshCw size={13} />}
-                onClick={() => void persistSubscriptionPrefs()}
-              >
-                {t("common.save")}
               </Button>
             </div>
           </div>
@@ -229,18 +259,7 @@ export function SetupSubscription() {
 
       <div className="mt-6 flex items-center justify-between">
         <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={() => navigate(ROUTES.dashboard)}>
-          返回总览
-        </Button>
-        <Button
-          variant="primary"
-          loading={busy === "save"}
-          disabled={Boolean(busy)}
-          onClick={async () => {
-            const ok = await persistSubscriptionPrefs();
-            if (ok) navigate(ROUTES.dashboard);
-          }}
-        >
-          {t("common.save")}
+          {t("nav.dashboard")}
         </Button>
       </div>
     </>

@@ -27,7 +27,7 @@ use crate::supervisor::Supervisor;
 
 /// 巡检间隔。
 #[cfg(target_os = "macos")]
-const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 一个 IPv4 CIDR（网络地址已按前缀长度对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -307,14 +307,229 @@ fn is_tunnel_interface(name: &str) -> bool {
     name.starts_with("utun") || name.starts_with("tun")
 }
 
-/// 只补不存在的前缀，不覆盖其他接口已有的同前缀路由。
+/// 只补不存在的前缀，不覆盖其他接口已有的同前缀路由；若 TUN 接口已将大网段拆分子路由（绕开排除 IP），也不强行覆盖。
 #[cfg(any(target_os = "macos", test))]
 fn missing_routes(plan: &TunRoutePlan, routes: &[InstalledRoute]) -> Vec<Ipv4Cidr> {
+    let tun_iface = tunnel_interface(plan, routes);
     plan.expected
         .iter()
         .copied()
-        .filter(|expected| !routes.iter().any(|route| route.destination == *expected))
+        .filter(|expected| {
+            let exact_exists = routes.iter().any(|route| route.destination == *expected);
+            if exact_exists {
+                return false;
+            }
+            if let Some(ref iface) = tun_iface {
+                let split_on_tun = routes.iter().any(|route| {
+                    route.interface == *iface && cidr_contains(*expected, route.destination)
+                });
+                if split_on_tun {
+                    return false;
+                }
+            }
+            true
+        })
         .collect()
+}
+
+/// 判断前缀 `outer` 是否完整包含 `inner`。
+#[cfg(any(target_os = "macos", test))]
+fn cidr_contains(outer: Ipv4Cidr, inner: Ipv4Cidr) -> bool {
+    if outer.prefix > inner.prefix {
+        return false;
+    }
+    if outer.prefix == 0 {
+        return true;
+    }
+    let shift = 32 - outer.prefix;
+    (outer.network >> shift) == (inner.network >> shift)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_tun_interface_name(name: &str) -> bool {
+    name.starts_with("utun") || name.starts_with("tun")
+}
+
+/// 待清理的残留 TUN 路由条目（支持 IPv4 与 IPv6）。
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleRouteTarget {
+    family_flag: &'static str,
+    destination: String,
+    gateway: String,
+    interface: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+const STANDARD_TUN_V4_CATCHALLS: &[&str] = &[
+    "0.0.0.0/1",
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+    "198.18.0.0/15",
+    "198.18.0.0/16",
+];
+
+/// 从 `netstat -rn -f inet` 与 `netstat -rn -f inet6` 输出中识别 LabVPN / mihomo 残留的 TUN 路由。
+#[cfg(any(target_os = "macos", test))]
+fn find_stale_tun_routes(
+    inet_text: &str,
+    inet6_text: &str,
+    plan: Option<&TunRoutePlan>,
+) -> Vec<StaleRouteTarget> {
+    let mut targets = Vec::new();
+
+    for line in inet_text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let Some(cidr) = parse_route_destination(fields[0]) else {
+            continue;
+        };
+        let gateway = fields[1];
+        let interface = fields[3];
+        if !is_tun_interface_name(interface) {
+            continue;
+        }
+        let cidr_str = cidr.to_string();
+        let in_plan = plan.is_some_and(|p| p.expected.contains(&cidr));
+        let is_mihomo_gw = gateway == "198.18.0.1";
+        let is_standard_catchall = STANDARD_TUN_V4_CATCHALLS.contains(&cidr_str.as_str());
+        if is_mihomo_gw || is_standard_catchall || in_plan {
+            targets.push(StaleRouteTarget {
+                family_flag: "-inet",
+                destination: cidr_str,
+                gateway: gateway.to_string(),
+                interface: interface.to_string(),
+            });
+        }
+    }
+
+    for line in inet6_text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let dest = fields[0];
+        let gateway = fields[1];
+        let interface = fields[3];
+        if !is_tun_interface_name(interface) {
+            continue;
+        }
+        let is_mihomo_v6 = gateway == "fdfe:dcba:9876::1"
+            || dest.starts_with("fdfe:dcba:9876::")
+            || dest == "::/1"
+            || dest == "8000::/1";
+        if is_mihomo_v6 {
+            targets.push(StaleRouteTarget {
+                family_flag: "-inet6",
+                destination: dest.to_string(),
+                gateway: gateway.to_string(),
+                interface: interface.to_string(),
+            });
+        }
+    }
+
+    targets
+}
+
+/// 在启动核心前或停止核心后清理残留的 mihomo TUN 路由，防止下次启动报 `add route: ...: file exists`。
+#[cfg(target_os = "macos")]
+pub fn cleanup_stale_tun_routes(plan: Option<&TunRoutePlan>) -> usize {
+    let inet_out = std::process::Command::new(NETSTAT_BIN)
+        .args(["-rn", "-f", "inet"])
+        .output();
+    let inet6_out = std::process::Command::new(NETSTAT_BIN)
+        .args(["-rn", "-f", "inet6"])
+        .output();
+    let inet_text = inet_out
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let inet6_text = inet6_out
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let targets = find_stale_tun_routes(&inet_text, &inet6_text, plan);
+    let mut removed = 0usize;
+    for target in targets {
+        let mut args = vec![
+            "-n",
+            "delete",
+            target.family_flag,
+            "-net",
+            &target.destination,
+        ];
+        if !target.gateway.is_empty() && !target.gateway.starts_with("link#") {
+            args.push(&target.gateway);
+        }
+        let ok = std::process::Command::new(ROUTE_BIN)
+            .args(&args)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            removed += 1;
+            continue;
+        }
+        let fallback_ok = std::process::Command::new(ROUTE_BIN)
+            .args([
+                "-n",
+                "delete",
+                target.family_flag,
+                "-net",
+                &target.destination,
+            ])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if fallback_ok {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        logging::info(format!(
+            "[tun-guard] cleaned up {removed} stale TUN route(s)"
+        ));
+    }
+    removed
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn cleanup_stale_tun_routes(_plan: Option<&TunRoutePlan>) -> usize {
+    0
+}
+
+/// 实时探测当前 OS 路由表中 TUN 接口与核心路由是否完整可用。
+#[cfg(target_os = "macos")]
+pub fn check_tun_healthy(plan: &TunRoutePlan) -> bool {
+    if plan.expected.is_empty() {
+        return true;
+    }
+    let Ok(output) = std::process::Command::new(NETSTAT_BIN)
+        .args(["-rn", "-f", "inet"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let routes = parse_route_table(&text);
+    tunnel_interface(plan, &routes).is_some() && missing_routes(plan, &routes).is_empty()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn check_tun_healthy(_plan: &TunRoutePlan) -> bool {
+    true
 }
 
 #[cfg(target_os = "macos")]
@@ -661,5 +876,53 @@ default            192.168.3.1        UGScg                 en0
         };
         let routes = parse_route_table("1 198.51.100.1 UGSc utun4\n");
         assert!(missing_routes(&plan, &routes).is_empty());
+    }
+
+    #[test]
+    fn split_subroutes_on_tun_preserve_exclusions() {
+        let expected = vec![
+            Ipv4Cidr::parse("1.0.0.0/8").unwrap(),
+            Ipv4Cidr::parse("128.0.0.0/1").unwrap(),
+        ];
+        let plan = TunRoutePlan {
+            expected,
+            excluded: vec![Ipv4Cidr::parse("175.186.248.37/32").unwrap()],
+        };
+        // 128.0.0.0/1 被 mihomo 拆成了 128.0.0.0/2 与 192.0.0.0/2 以绕过排除 IP
+        let routes = parse_route_table(
+            "1 198.18.0.1 UGSc utun9\n\
+             128.0/2 198.18.0.1 UGSc utun9\n\
+             192/2 198.18.0.1 UGSc utun9\n",
+        );
+        assert!(missing_routes(&plan, &routes).is_empty());
+    }
+
+    #[test]
+    fn finds_stale_mihomo_v4_and_v6_routes_without_touching_campus_vpn() {
+        let plan = plan_from_config(
+            "tun:\n  enable: true\n  auto-route: true\n  route-exclude-address:\n  - 202.120.224.58/32\n",
+        )
+        .expect("plan");
+        let inet = "\
+default 192.168.3.1 UGScg en0
+1 198.18.0.1 UGSc utun9
+202.120/16 10.10.0.1 UGSc utun4
+";
+        let inet6 = "\
+default fe80::1%en0 UGcg en0
+::/1 fdfe:dcba:9876::1 UGSc utun9
+fdfe:dcba:9876::/126 link#18 UCSI utun9
+";
+        let targets = find_stale_tun_routes(inet, inet6, Some(&plan));
+        assert!(targets
+            .iter()
+            .any(|t| t.family_flag == "-inet" && t.destination == "1.0.0.0/8"));
+        assert!(!targets.iter().any(|t| t.interface == "utun4"));
+        assert!(targets
+            .iter()
+            .any(|t| t.family_flag == "-inet6" && t.destination == "::/1"));
+        assert!(targets
+            .iter()
+            .any(|t| t.family_flag == "-inet6" && t.destination == "fdfe:dcba:9876::/126"));
     }
 }

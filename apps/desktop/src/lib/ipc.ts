@@ -161,6 +161,8 @@ export const api = {
 
   // 更新
   checkUpdate: () => call<UpdateInfo>("check_update"),
+  downloadUpdate: (url: string, assetName: string) =>
+    call<OperationResult>("download_update", { url, assetName }),
   skipUpdateVersion: (version: string) => call<ConfigEnvelope>("skip_update_version", { version }),
 };
 

@@ -134,8 +134,8 @@ export function Switch({
         className={cn(
           "relative h-6 w-10 shrink-0 rounded-full border transition-colors duration-200",
           checked
-            ? "border-transparent bg-gradient-to-r from-[var(--brand)] to-[var(--accent)]"
-            : "border-line bg-card-strong",
+            ? "border-transparent bg-[var(--brand)]"
+            : "border-line bg-[var(--bg-elev)]",
           disabled && "cursor-not-allowed opacity-50",
         )}
       >
@@ -169,7 +169,7 @@ export function Segmented<T extends string>({
   size?: "sm" | "md";
 }) {
   return (
-    <div className={cn("inline-flex rounded-xl border border-line bg-card p-0.5", className)}>
+    <div className={cn("inline-flex rounded-xl border border-line bg-[var(--bg-elev)]/60 p-0.5", className)}>
       {options.map((option) => (
         <button
           key={option.value}
@@ -178,7 +178,9 @@ export function Segmented<T extends string>({
           className={cn(
             "rounded-[10px] font-medium transition-all",
             size === "sm" ? "px-2.5 py-1 text-[11.5px]" : "px-3 py-1.5 text-xs",
-            value === option.value ? "bg-card-strong text-ink shadow-sm" : "text-ink-muted hover:text-ink",
+            value === option.value
+              ? "border border-line bg-[var(--bg-elev)] text-ink shadow-sm"
+              : "border border-transparent text-ink-muted hover:text-ink",
           )}
         >
           {option.label}
