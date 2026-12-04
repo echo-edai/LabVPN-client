@@ -1,12 +1,14 @@
 //! 订阅拉取、解析、缓存与配置写回。
 
-use crate::dto::SubscriptionInfo;
+use crate::dto::{ConfigEnvelope, SubscriptionInfo};
 use crate::error::{CmdResult, CommandError};
 use crate::paths::AppPaths;
 use crate::state::AppState;
 use crate::util::redact_url;
 use chrono::Utc;
-use labvpn_core::config::{SubscriptionConfig, TrafficInfo};
+use labvpn_core::config::{
+    subscription_profile_id, SavedSubscription, SubscriptionConfig, TrafficInfo,
+};
 use labvpn_core::subscription as core_sub;
 
 /// 拉取结果。
@@ -278,6 +280,86 @@ pub fn save_profile(paths: &AppPaths, content: &str) -> CmdResult<()> {
     Ok(())
 }
 
+fn profile_cache_path(paths: &AppPaths, id: &str) -> CmdResult<std::path::PathBuf> {
+    let safe = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !id.is_empty();
+    if !safe {
+        return Err(CommandError::new("subscription", "订阅档案标识不合法"));
+    }
+    Ok(paths.profiles_dir.join(format!("{id}.yaml")))
+}
+
+fn save_named_profile(paths: &AppPaths, id: &str, content: &str) -> CmdResult<()> {
+    std::fs::create_dir_all(&paths.profiles_dir)?;
+    let target = profile_cache_path(paths, id)?;
+    let tmp = target.with_extension("yaml.tmp");
+    crate::services::engine::write_private_file(&tmp, content.as_bytes(), true)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
+
+fn fallback_name_for_url(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            return host.to_string();
+        }
+    }
+    "我的订阅".to_string()
+}
+
+fn upsert_saved_profile(
+    sub: &mut SubscriptionConfig,
+    url: &str,
+    name: Option<&str>,
+    proxy_count: Option<usize>,
+    last_updated: Option<chrono::DateTime<Utc>>,
+    traffic: Option<TrafficInfo>,
+    activate: bool,
+) -> String {
+    let trimmed_url = url.trim();
+    let existing_id = sub
+        .profiles
+        .iter()
+        .find(|item| item.url.trim() == trimmed_url)
+        .map(|item| item.id.clone());
+    let id = existing_id.unwrap_or_else(|| subscription_profile_id(trimmed_url));
+    let resolved_name = name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    if let Some(entry) = sub.profiles.iter_mut().find(|item| item.id == id) {
+        if let Some(next_name) = resolved_name {
+            entry.name = next_name;
+        }
+        entry.url = trimmed_url.to_string();
+        if proxy_count.is_some() {
+            entry.proxy_count = proxy_count;
+        }
+        if last_updated.is_some() {
+            entry.last_updated = last_updated;
+        }
+        if traffic.is_some() {
+            entry.traffic = traffic;
+        }
+    } else {
+        sub.profiles.push(SavedSubscription {
+            id: id.clone(),
+            name: resolved_name.unwrap_or_else(|| fallback_name_for_url(trimmed_url)),
+            url: trimmed_url.to_string(),
+            proxy_count,
+            last_updated,
+            traffic,
+        });
+    }
+    if activate {
+        sub.active_id = Some(id.clone());
+    }
+    id
+}
+
 /// 从配置生成展示信息。
 pub fn info_from_config(paths: &AppPaths, config: &SubscriptionConfig) -> SubscriptionInfo {
     let cache_exists = paths.profile_file.exists();
@@ -355,13 +437,40 @@ pub async fn import(
     }
     let previous_content = std::fs::read_to_string(&state.paths.profile_file).ok();
     let content_changed = previous_content.as_deref() != Some(result.content.as_str());
+    let saved_name = name
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .subscription
+                .profiles
+                .iter()
+                .find(|p| p.url.trim() == url.trim())
+                .map(|p| p.name.clone())
+        })
+        .unwrap_or_else(|| fallback_name_for_url(url));
+    let updated_at = Utc::now();
+    let traffic_info = result.traffic.or(summary.traffic);
+    let count = Some(summary.proxy_count);
+    config.subscription.name = saved_name.clone();
+    config.subscription.last_updated = Some(updated_at);
+    config.subscription.traffic = traffic_info.clone();
+    config.subscription.proxy_count = count;
+    let profile_id = upsert_saved_profile(
+        &mut config.subscription,
+        url,
+        Some(&saved_name),
+        count,
+        Some(updated_at),
+        traffic_info,
+        true,
+    );
     if persist {
         save_profile(&state.paths, &result.content)?;
+        save_named_profile(&state.paths, &profile_id, &result.content)?;
     }
 
-    config.subscription.last_updated = Some(Utc::now());
-    config.subscription.traffic = result.traffic.or(summary.traffic);
-    config.subscription.proxy_count = Some(summary.proxy_count);
     // 本地文件 / 通过代理拉取的订阅：让 mihomo 使用本地缓存，避免内核直连拉取再次失败
     if config.subscription.use_remote_provider
         && (url.trim().starts_with("file://") || result.via_proxy)
@@ -407,7 +516,149 @@ pub async fn refresh(state: &AppState) -> CmdResult<SubscriptionInfo> {
     if !config.subscription.enabled || config.subscription.url.trim().is_empty() {
         return Ok(info_from_config(&state.paths, &config.subscription));
     }
-    import(state, &config.subscription.url.clone(), None, true).await
+    import(
+        state,
+        &config.subscription.url.clone(),
+        Some(&config.subscription.name.clone()),
+        true,
+    )
+    .await
+}
+
+/// 仅添加或更新已保存订阅条目（不立即拉取网络）。
+pub fn add_saved(state: &AppState, url: &str, name: Option<&str>) -> CmdResult<ConfigEnvelope> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://"))
+    {
+        return Err(CommandError::new(
+            "subscription",
+            "订阅地址必须以 http(s):// 或 file:// 开头",
+        ));
+    }
+    let mut config = state.config_snapshot();
+    let had_active = !config.subscription.url.trim().is_empty();
+    let id = upsert_saved_profile(
+        &mut config.subscription,
+        trimmed,
+        name,
+        None,
+        None,
+        None,
+        !had_active,
+    );
+    if !had_active {
+        if let Some(profile) = config
+            .subscription
+            .profiles
+            .iter()
+            .find(|item| item.id == id)
+            .cloned()
+        {
+            config.subscription.enabled = true;
+            config.subscription.url = profile.url;
+            config.subscription.name = profile.name;
+        }
+    }
+    config.ui.setup_completed = true;
+    state.save_config(config)?;
+    Ok(state.config_envelope())
+}
+
+/// 切换至已保存的订阅档案（优先使用本地已缓存 YAML，必要时在线拉取；运行中热重载核心）。
+pub async fn select_saved(state: &AppState, id: &str) -> CmdResult<SubscriptionInfo> {
+    let mut config = state.config_snapshot();
+    let profile = config
+        .subscription
+        .profiles
+        .iter()
+        .find(|item| item.id == id)
+        .cloned()
+        .ok_or_else(|| CommandError::new("subscription", "未找到对应的已保存订阅"))?;
+
+    let cache_path = profile_cache_path(&state.paths, &profile.id)?;
+    if let Ok(cached_yaml) = std::fs::read_to_string(&cache_path) {
+        let previous_content = std::fs::read_to_string(&state.paths.profile_file).ok();
+        let content_changed = previous_content.as_deref() != Some(cached_yaml.as_str());
+        save_profile(&state.paths, &cached_yaml)?;
+
+        config.subscription.enabled = true;
+        config.subscription.active_id = Some(profile.id.clone());
+        config.subscription.url = profile.url.clone();
+        config.subscription.name = profile.name.clone();
+        config.subscription.proxy_count = profile.proxy_count;
+        config.subscription.last_updated = profile.last_updated;
+        config.subscription.traffic = profile.traffic.clone();
+        config.ui.setup_completed = true;
+        state.save_config(config.clone())?;
+
+        let info = info_from_config(&state.paths, &config.subscription);
+        state.logs.info(
+            "subscription",
+            format!(
+                "已切换至订阅「{}」（{} 个节点）",
+                info.name, info.proxy_count
+            ),
+        );
+        if content_changed && state.engine.is_running().await {
+            if let Err(err) = Box::pin(crate::services::orchestrator::apply_config(state)).await {
+                state
+                    .logs
+                    .warn("subscription", format!("切换订阅后重载核心失败：{err}"));
+            }
+        }
+        return Ok(info);
+    }
+
+    import(state, &profile.url, Some(&profile.name), true).await
+}
+
+/// 删除已保存订阅档案；若删除的是当前激活项则回退下一条或清空激活订阅。
+pub async fn delete_saved(state: &AppState, id: &str) -> CmdResult<ConfigEnvelope> {
+    let mut config = state.config_snapshot();
+    let before = config.subscription.profiles.len();
+    config.subscription.profiles.retain(|item| item.id != id);
+    if config.subscription.profiles.len() == before {
+        return Err(CommandError::new("subscription", "未找到要删除的订阅档案"));
+    }
+    if let Ok(cache_path) = profile_cache_path(&state.paths, id) {
+        crate::services::engine::secure_remove(&cache_path);
+    }
+    let was_active = config.subscription.active_id.as_deref() == Some(id);
+    if was_active {
+        if let Some(next) = config.subscription.profiles.first().cloned() {
+            config.subscription.active_id = Some(next.id.clone());
+            config.subscription.url = next.url.clone();
+            config.subscription.name = next.name.clone();
+            config.subscription.proxy_count = next.proxy_count;
+            config.subscription.last_updated = next.last_updated;
+            config.subscription.traffic = next.traffic.clone();
+            if let Ok(cache_path) = profile_cache_path(&state.paths, &next.id) {
+                if let Ok(yaml) = std::fs::read_to_string(&cache_path) {
+                    let _ = save_profile(&state.paths, &yaml);
+                } else {
+                    crate::services::engine::secure_remove(&state.paths.profile_file);
+                }
+            }
+        } else {
+            config.subscription.active_id = None;
+            config.subscription.enabled = false;
+            config.subscription.url.clear();
+            config.subscription.name = "我的订阅".to_string();
+            config.subscription.proxy_count = None;
+            config.subscription.last_updated = None;
+            config.subscription.traffic = None;
+            crate::services::engine::secure_remove(&state.paths.profile_file);
+        }
+        state.save_config(config)?;
+        if state.engine.is_running().await {
+            let _ = Box::pin(crate::services::orchestrator::apply_config(state)).await;
+        }
+    } else {
+        state.save_config(config)?;
+    }
+    Ok(state.config_envelope())
 }
 
 /// 仅探测订阅可用性（不写配置）。

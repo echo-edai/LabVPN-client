@@ -238,7 +238,7 @@ export function SetupCampusVpn() {
   const setPingHost = (host: string) => {
     const existing = draft.probeTargets.find((target) => target.protocol === "icmp");
     const target: ProbeTarget = existing ?? {
-      name: "校内网关(Ping)",
+      name: t("setupCampus.customProbeName"),
       host,
       port: 0,
       protocol: "icmp",
@@ -598,7 +598,7 @@ export function SetupCampusVpn() {
                   </div>
                   {detected.binaryPath?.includes("Resources/bin") ? (
                     <Badge tone="ok" className="mt-2">
-                      内置版本（随 App 安装）
+                      {t("setupCampus.builtinVersionBadge")}
                     </Badge>
                   ) : null}
                 </>

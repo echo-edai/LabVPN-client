@@ -147,7 +147,7 @@ export function Logs() {
       <Card className="p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <Segmented size="sm" value={tab} onChange={setTab} options={tabs} />
-          <span className="text-[10.5px] text-ink-muted">{filtered.length} 条</span>
+          <span className="text-[10.5px] text-ink-muted">{t("logs.countUnit", { count: filtered.length })}</span>
         </div>
 
         {tab === "conn" && (
@@ -174,7 +174,7 @@ export function Logs() {
             <TextInput
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索日志…"
+              placeholder={t("logs.searchPlaceholder")}
               className="pl-8"
             />
           </div>
@@ -253,8 +253,13 @@ export function Logs() {
                     <ul className="space-y-0.5 font-mono text-[10px]">
                       {analysis.failureWindows.slice(0, 5).map((win) => (
                         <li key={`${win.start}-${win.end}`}>
-                          {win.start} → {win.end} · {win.durationSecs}s · KeepAlive 失败{" "}
-                          {win.keepaliveFail} 次 · 拨号失败 {win.dialErrors} 次
+                          {t("logs.windowDetail", {
+                            start: win.start,
+                            end: win.end,
+                            secs: win.durationSecs,
+                            keepalive: win.keepaliveFail,
+                            dial: win.dialErrors,
+                          })}
                         </li>
                       ))}
                     </ul>

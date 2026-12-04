@@ -238,7 +238,9 @@ export function Merge() {
             title: t("dashboard.subscriptionCard"),
             icon: CloudDownload,
             ok: subscriptionConfigured,
-            detail: subscriptionConfigured ? `${config.subscription.proxyCount ?? 0} 个节点` : t("common.notConfigured"),
+            detail: subscriptionConfigured
+              ? t("common.nodesUnit", { count: config.subscription.proxyCount ?? 0 })
+              : t("common.notConfigured"),
             to: ROUTES.setupSubscription,
           },
           {
@@ -261,22 +263,26 @@ export function Merge() {
           },
         ].map((item) => (
           <Link key={item.title} to={item.to}>
-            <Card interactive className="flex items-center gap-3 p-4">
-              <div
-                className={cn(
-                  "flex h-9 w-9 items-center justify-center rounded-xl border",
-                  item.ok
-                    ? "border-[var(--ok)]/25 bg-[var(--ok)]/10 text-[var(--ok)]"
-                    : "border-line bg-card text-ink-muted",
-                )}
-              >
-                <item.icon size={16} />
+            <Card interactive className="flex flex-col gap-2.5 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div
+                    className={cn(
+                      "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border",
+                      item.ok
+                        ? "border-[var(--ok)]/25 bg-[var(--ok)]/10 text-[var(--ok)]"
+                        : "border-line bg-card text-ink-muted",
+                    )}
+                  >
+                    <item.icon size={15} />
+                  </div>
+                  <span className="truncate text-[13px] font-medium text-ink">{item.title}</span>
+                </div>
+                <Badge tone={item.ok ? "ok" : "muted"} className="shrink-0 whitespace-nowrap">
+                  {item.ok ? t("common.configured") : t("common.notConfigured")}
+                </Badge>
               </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-[12px] font-medium text-ink">{item.title}</div>
-                <div className="truncate text-[10.5px] text-ink-muted">{item.detail}</div>
-              </div>
-              <Badge tone={item.ok ? "ok" : "muted"}>{item.ok ? t("common.configured") : t("common.notConfigured")}</Badge>
+              <div className="truncate text-[11px] text-ink-muted">{item.detail}</div>
             </Card>
           </Link>
         ))}
@@ -379,36 +385,46 @@ export function Merge() {
           <Card>
             <CardHeader
               title={t("merge.preset")}
-              subtitle="一套特调规则的骨架，可再叠加自定义规则"
+              subtitle={t("merge.presetSubtitle")}
               icon={<SlidersHorizontal size={15} />}
             />
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {presetList.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setPreset(item.id);
-                    void autoSave({ preset: item.id });
-                  }}
-                  className={cn(
-                    "rounded-xl border p-3 text-left transition",
-                    preset === item.id
-                      ? "border-[var(--brand)]/50 bg-[var(--brand-soft)]"
-                      : "border-line bg-card hover:border-line-strong",
-                  )}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="text-[12.5px] font-semibold text-ink">{item.label}</span>
-                    {item.recommended ? (
-                      <Badge tone="brand" className="!px-1.5 !py-0 !text-[9px]">
-                        推荐
-                      </Badge>
-                    ) : null}
-                  </div>
-                  <div className="mt-1 line-clamp-2 text-[10.5px] leading-4 text-ink-muted">{item.description}</div>
-                </button>
-              ))}
+              {presetList.map((item) => {
+                const isKnownPreset =
+                  item.id === "smart" ||
+                  item.id === "minimal" ||
+                  item.id === "strict" ||
+                  item.id === "global" ||
+                  item.id === "direct";
+                const label = isKnownPreset ? t(`merge.preset.${item.id}.label` as never) : item.label;
+                const desc = isKnownPreset ? t(`merge.preset.${item.id}.desc` as never) : item.description;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setPreset(item.id);
+                      void autoSave({ preset: item.id });
+                    }}
+                    className={cn(
+                      "rounded-xl border p-3 text-left transition",
+                      preset === item.id
+                        ? "border-[var(--brand)]/50 bg-[var(--brand-soft)]"
+                        : "border-line bg-card hover:border-line-strong",
+                    )}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12.5px] font-semibold text-ink">{label}</span>
+                      {item.recommended ? (
+                        <Badge tone="brand" className="!px-1.5 !py-0 !text-[9px]">
+                          {t("merge.recommended")}
+                        </Badge>
+                      ) : null}
+                    </div>
+                    <div className="mt-1 line-clamp-2 text-[10.5px] leading-4 text-ink-muted">{desc}</div>
+                  </button>
+                );
+              })}
             </div>
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
               <Switch
@@ -560,12 +576,12 @@ export function Merge() {
                     value={previewTab}
                     onChange={setPreviewTab}
                     options={[
-                      { value: "rules", label: "规则" },
-                      { value: "yaml", label: "YAML" },
+                      { value: "rules", label: t("merge.previewTabRules") },
+                      { value: "yaml", label: t("merge.previewTabYaml") },
                     ]}
                   />
                   <Button size="sm" variant="ghost" onClick={() => setShowPreview((value) => !value)}>
-                    {showPreview ? "收起" : "展开"}
+                    {showPreview ? t("common.hide") : t("common.show")}
                   </Button>
                 </>
               }

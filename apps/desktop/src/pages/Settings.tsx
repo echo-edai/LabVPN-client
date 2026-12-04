@@ -32,11 +32,21 @@ import {
 } from "@/components/ui";
 import { APP_VERSION, ROUTES } from "@/lib/constants";
 import { formatDuration } from "@/lib/format";
-import type { AppConfig, Language, ThemeMode } from "@/lib/types";
+import type { AppConfig, Language, ThemeMode, ThemePreset } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
+
+const THEME_PRESET_SWATCHES: Array<{ id: ThemePreset; accent: string; bg: string }> = [
+  { id: "claude", accent: "#d97757", bg: "#21201e" },
+  { id: "cobalt", accent: "#4f8cff", bg: "#151b27" },
+  { id: "emerald", accent: "#22b886", bg: "#121f1c" },
+  { id: "violet", accent: "#9b7bff", bg: "#181526" },
+  { id: "mono", accent: "#e4e4e7", bg: "#18181b" },
+];
 
 export function Settings() {
   const t = useAppStore((state) => state.t);
+  const language = useAppStore((state) => state.language);
+  const themePreset = useAppStore((state) => state.themePreset);
   const config = useAppStore((state) => state.config);
   const system = useAppStore((state) => state.system);
   const core = useAppStore((state) => state.core);
@@ -50,6 +60,7 @@ export function Settings() {
   const setSystemProxy = useAppStore((state) => state.setSystemProxy);
   const setAutostart = useAppStore((state) => state.setAutostart);
   const setThemeMode = useAppStore((state) => state.setThemeMode);
+  const setThemePreset = useAppStore((state) => state.setThemePreset);
   const setLanguage = useAppStore((state) => state.setLanguage);
   const refreshSubscription = useAppStore((state) => state.refreshSubscription);
   const exportDiagnostics = useAppStore((state) => state.exportDiagnostics);
@@ -123,7 +134,38 @@ export function Settings() {
         <Card>
           <CardHeader title={t("settings.appearance")} icon={<Laptop size={15} />} />
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="space-y-2">
+              <div className="text-[12.5px] text-ink-soft">{t("settings.themePreset")}</div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                {THEME_PRESET_SWATCHES.map((preset) => {
+                  const selected = themePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setThemePreset(preset.id)}
+                      className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition ${
+                        selected
+                          ? "border-brand bg-[var(--brand-soft)] font-medium text-ink"
+                          : "border-line bg-card text-ink-soft hover:border-line-strong hover:text-ink"
+                      }`}
+                    >
+                      <span
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-white/15"
+                        style={{ backgroundColor: preset.bg }}
+                      >
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: preset.accent }}
+                        />
+                      </span>
+                      <span className="truncate">{t(`themePreset.${preset.id}`)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3">
               <span className="text-[12.5px] text-ink-soft">{t("settings.theme")}</span>
               <Segmented
                 value={config.ui.theme}
@@ -135,11 +177,11 @@ export function Settings() {
                 ]}
               />
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-3">
               <span className="text-[12.5px] text-ink-soft">{t("settings.language")}</span>
               <Segmented
-                value={config.ui.language}
-                onChange={(language: Language) => setLanguage(language)}
+                value={language}
+                onChange={(nextLang: Language) => setLanguage(nextLang)}
                 options={[
                   { value: "zh-CN", label: "简体中文" },
                   { value: "en-US", label: "English" },
@@ -436,7 +478,7 @@ export function Settings() {
               }}
               block
             >
-              复制配置 JSON
+              {t("common.copyConfigJson")}
             </Button>
             <Link to={ROUTES.merge} className="block text-[11.5px] text-brand hover:underline">
               {t("nav.merge")} →
@@ -500,13 +542,22 @@ export function Settings() {
             label={t("settings.latestVersion")}
             value={
               update
-                ? `v${update.latest}${update.hasUpdate ? "" : `（${t("update.upToDate")}）`}`
+                ? `v${update.latest}${
+                    update.hasUpdate
+                      ? ""
+                      : language === "zh-CN"
+                        ? `（${t("update.upToDate")}）`
+                        : ` (${t("update.upToDate")})`
+                  }`
                 : t("update.notChecked")
             }
             mono
           />
-          <Row label={t("settings.uptime")} value={formatDuration(system?.appUptimeSecs ?? 0)} />
-          <Row label={t("settings.license")} value="MIT（见 NOTICE）" />
+          <Row
+            label={t("settings.uptime")}
+            value={formatDuration(system?.appUptimeSecs ?? 0, language)}
+          />
+          <Row label={t("settings.license")} value={t("common.openSourceLicense")} />
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <Button
               size="sm"
@@ -550,19 +601,16 @@ export function Settings() {
           </div>
           <div className="mt-3 flex items-start gap-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[10.5px] text-ink-muted">
             <Info size={12} className="mt-0.5 shrink-0" />
-            <span>
-              LabVPN 为非官方开源项目。mihomo（GPL-3.0）与 fdu-connect（AGPL-3.0）已随 App
-              打包并以独立进程运行，许可证与源码归档见 Release。
-            </span>
+            <span>{t("settings.aboutLicenseNote")}</span>
           </div>
           <div className="mt-2 flex items-start gap-2 rounded-lg border border-[var(--ok)]/20 bg-[var(--ok)]/5 px-2.5 py-2 text-[10.5px] text-ink-muted">
             <ShieldCheck size={12} className="mt-0.5 shrink-0 text-[var(--ok)]" />
-            <span>所有账号密码/TOTP/私钥口令仅加密保存在本机，绝不上传云端；敏感临时配置文件在核心启动后即销毁。</span>
+            <span>{t("settings.aboutSecurityNote")}</span>
           </div>
           <div className="mt-2 flex items-center justify-between">
             <span className="font-mono text-[10px] text-ink-muted">github.com/echo-edai/LabVPN-client</span>
             <Link to={ROUTES.dashboard} className="text-[11px] text-brand hover:underline">
-              返回总览
+              {t("common.backOverview")}
             </Link>
           </div>
         </Card>
@@ -591,7 +639,7 @@ export function Settings() {
           </>
         }
       >
-        {t("settings.resetHint")} 此操作不可撤销。密钥库中的密码会保留，但需要重新填写配置向导。
+        {t("settings.resetHint")} {t("settings.resetConfirmExtra")}
       </Modal>
     </>
   );

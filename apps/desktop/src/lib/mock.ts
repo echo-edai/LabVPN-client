@@ -51,6 +51,30 @@ function defaultConfig(): AppConfig {
       enabled: true,
       url: "https://sub.example.com/api?token=DEMO-TOKEN",
       name: "我的机场",
+      activeId: "sub-demo-1",
+      profiles: [
+        {
+          id: "sub-demo-1",
+          name: "主节点池",
+          url: "https://sub.example.com/api?token=DEMO-TOKEN",
+          proxyCount: 68,
+          lastUpdated: now(),
+          traffic: {
+            upload: 8_912_345_678,
+            download: 47_231_678_901,
+            total: 429_496_729_600,
+            expire: Math.floor(Date.now() / 1000) + 86_400 * 62,
+          },
+        },
+        {
+          id: "sub-demo-2",
+          name: "备用高速线路",
+          url: "https://backup.example.org/clash?token=DEMO-2",
+          proxyCount: 32,
+          lastUpdated: now(),
+          traffic: null,
+        },
+      ],
       updateIntervalHours: 12,
       userAgent: "clash-verge/v2.4.2",
       useRemoteProvider: true,
@@ -833,13 +857,82 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return operation("已刷新校园网状态");
     case "import_subscription": {
       const request = (args?.request ?? {}) as { url?: string; name?: string };
-      config.subscription.url = request.url ?? config.subscription.url;
-      config.subscription.name = request.name || config.subscription.name;
-      config.subscription.enabled = true;
-      config.subscription.lastUpdated = now();
-      config.subscription.proxyCount = 68;
+      const url = (request.url ?? config.subscription.url).trim();
+      const name = request.name?.trim() || config.subscription.name || "我的订阅";
+      const existing = (config.subscription.profiles ?? []).find((p) => p.url.trim() === url);
+      const id = existing?.id ?? `sub-${Math.abs([...url].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7))}`;
+      const nextProfile = {
+        id,
+        name,
+        url,
+        proxyCount: 68,
+        lastUpdated: now(),
+        traffic: config.subscription.traffic,
+      };
+      const profiles = existing
+        ? (config.subscription.profiles ?? []).map((p) => (p.id === id ? nextProfile : p))
+        : [...(config.subscription.profiles ?? []), nextProfile];
+      config.subscription = {
+        ...config.subscription,
+        url,
+        name,
+        activeId: id,
+        profiles,
+        enabled: true,
+        lastUpdated: now(),
+        proxyCount: 68,
+      };
       pushLog("info", "subscription", "订阅已导入：68 个节点");
       return subscriptionInfo();
+    }
+    case "add_subscription": {
+      const url = String(args?.url ?? "").trim();
+      const name = String(args?.name ?? "").trim() || "新订阅";
+      const id = `sub-${Math.abs([...url].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7))}`;
+      const profiles = [...(config.subscription.profiles ?? [])];
+      if (!profiles.some((p) => p.url.trim() === url)) {
+        profiles.push({ id, name, url, proxyCount: null, lastUpdated: null, traffic: null });
+      }
+      config.subscription = {
+        ...config.subscription,
+        profiles,
+        ...(config.subscription.url ? {} : { activeId: id, url, name, enabled: true }),
+      };
+      return envelope();
+    }
+    case "select_subscription": {
+      const id = String(args?.id ?? "");
+      const target = (config.subscription.profiles ?? []).find((p) => p.id === id);
+      if (target) {
+        config.subscription = {
+          ...config.subscription,
+          activeId: target.id,
+          url: target.url,
+          name: target.name,
+          enabled: true,
+          proxyCount: target.proxyCount,
+          lastUpdated: target.lastUpdated,
+          traffic: target.traffic,
+        };
+      }
+      return subscriptionInfo();
+    }
+    case "delete_subscription": {
+      const id = String(args?.id ?? "");
+      const remaining = (config.subscription.profiles ?? []).filter((p) => p.id !== id);
+      const next = config.subscription.activeId === id ? remaining[0] : (config.subscription.profiles ?? []).find((p) => p.id === config.subscription.activeId);
+      config.subscription = {
+        ...config.subscription,
+        profiles: remaining,
+        activeId: next?.id ?? null,
+        url: next?.url ?? "",
+        name: next?.name ?? "我的订阅",
+        enabled: Boolean(next),
+        proxyCount: next?.proxyCount ?? null,
+        lastUpdated: next?.lastUpdated ?? null,
+        traffic: next?.traffic ?? null,
+      };
+      return envelope();
     }
     case "test_subscription":
       return subscriptionInfo();

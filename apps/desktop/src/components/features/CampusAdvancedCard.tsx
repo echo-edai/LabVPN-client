@@ -194,7 +194,7 @@ export function CampusAdvancedCard({
                 onPatch({
                   probeTargets: [
                     ...draft.probeTargets,
-                    { name: "自定义探测", host: "", port: 443, protocol: "tcp", weight: 60, timeoutMs: 1500 },
+                    { name: t("setupCampus.customProbeName"), host: "", port: 443, protocol: "tcp", weight: 60, timeoutMs: 1500 },
                   ],
                 })
               }
@@ -202,12 +202,11 @@ export function CampusAdvancedCard({
               {t("common.add")}
             </Button>
             <div className="rounded-lg border border-[var(--ok)]/20 bg-[var(--ok)]/5 px-2.5 py-1.5 text-[10.5px] leading-4 text-ink-muted">
-              Ping 探测：ping 通校内网关（默认 <span className="font-mono">10.134.140.1</span>）即
-              <span className="font-semibold text-[var(--ok)]"> 100% 判定在校内</span>，自动跳过 fdu-connect 并全部直连校内流量。
+              {t("setupCampus.pingRuleHint")}
             </div>
           </div>
 
-          <Field label="校内 IP 段（每行或逗号分隔）">
+          <Field label={t("setupCampus.campusCidrsLabel")}>
             <TextInput
               value={draft.campusCidrs}
               onChange={(event) => onPatch({ campusCidrs: event.target.value })}

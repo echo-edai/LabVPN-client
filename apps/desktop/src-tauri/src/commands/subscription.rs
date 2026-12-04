@@ -2,7 +2,7 @@
 
 use tauri::State;
 
-use crate::dto::{ImportSubscriptionRequest, SubscriptionInfo};
+use crate::dto::{ConfigEnvelope, ImportSubscriptionRequest, SubscriptionInfo};
 use crate::error::CmdResult;
 use crate::services::subscription;
 use crate::state::AppState;
@@ -20,6 +20,34 @@ pub async fn import_subscription(
         request.persist,
     )
     .await
+}
+
+/// 仅添加一条订阅地址到已保存列表（不立即拉取）。
+#[tauri::command]
+pub fn add_subscription(
+    state: State<'_, AppState>,
+    url: String,
+    name: Option<String>,
+) -> CmdResult<ConfigEnvelope> {
+    subscription::add_saved(state.inner(), &url, name.as_deref())
+}
+
+/// 切换至已保存的订阅档案。
+#[tauri::command]
+pub async fn select_subscription(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<SubscriptionInfo> {
+    subscription::select_saved(state.inner(), &id).await
+}
+
+/// 删除已保存的订阅档案。
+#[tauri::command]
+pub async fn delete_subscription(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<ConfigEnvelope> {
+    subscription::delete_saved(state.inner(), &id).await
 }
 
 /// 测试订阅地址（不写入配置）。

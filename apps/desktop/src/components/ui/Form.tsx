@@ -9,6 +9,7 @@ import {
 } from "react";
 
 import { cn } from "@/lib/cn";
+import { useAppStore } from "@/stores/app";
 
 export interface FieldProps {
   label?: ReactNode;
@@ -22,13 +23,14 @@ export interface FieldProps {
 }
 
 export function Field({ label, hint, error, required, optional, optionalLabel, children, className }: FieldProps) {
+  const t = useAppStore((state) => state.t);
   return (
     <label className={cn("block", className)}>
       {label ? (
         <span className="label flex items-center gap-1.5">
           {label}
           {required ? <span className="text-err">*</span> : null}
-          {optional ? <span className="font-normal text-ink-muted">（{optionalLabel ?? "可选"}）</span> : null}
+          {optional ? <span className="font-normal text-ink-muted">({optionalLabel ?? t("common.optional")})</span> : null}
         </span>
       ) : null}
       {children}
@@ -48,6 +50,7 @@ export function TextInput({ className, invalid, ...rest }: TextInputProps) {
 
 export function PasswordInput({ className, ...rest }: TextInputProps) {
   const [visible, setVisible] = useState(false);
+  const t = useAppStore((state) => state.t);
   return (
     <div className="relative">
       <input
@@ -58,7 +61,7 @@ export function PasswordInput({ className, ...rest }: TextInputProps) {
       />
       <button
         type="button"
-        aria-label={visible ? "隐藏密码" : "显示密码"}
+        aria-label={visible ? t("common.hidePassword") : t("common.showPassword")}
         onClick={() => setVisible((value) => !value)}
         className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1.5 text-ink-muted transition hover:bg-card hover:text-ink"
       >

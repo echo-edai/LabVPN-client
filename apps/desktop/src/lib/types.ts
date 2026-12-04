@@ -4,7 +4,17 @@
  */
 
 export type ThemeMode = "system" | "light" | "dark";
-export type Language = "zh-CN" | "en-US";
+export type ThemePreset = "claude" | "cobalt" | "emerald" | "violet" | "mono";
+export type Language = "zh-CN" | "en-US" | "zh-cn" | "en-us";
+
+export interface SavedSubscription {
+  id: string;
+  name: string;
+  url: string;
+  proxyCount: number | null;
+  lastUpdated: string | null;
+  traffic: TrafficInfo | null;
+}
 
 export interface TrafficInfo {
   upload: number;
@@ -19,6 +29,8 @@ export interface SubscriptionConfig {
   enabled: boolean;
   url: string;
   name: string;
+  activeId?: string | null;
+  profiles?: SavedSubscription[];
   updateIntervalHours: number;
   userAgent: string;
   useRemoteProvider: boolean;
@@ -274,6 +286,7 @@ export interface EngineConfig {
 
 export interface UiConfig {
   theme: ThemeMode;
+  themePreset?: ThemePreset;
   language: Language;
   tray: boolean;
   autoLaunch: boolean;

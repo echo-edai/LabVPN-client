@@ -103,6 +103,7 @@ const toastIcon = {
 export function ToastHost() {
   const toasts = useAppStore((state) => state.toasts);
   const dismiss = useAppStore((state) => state.dismissToast);
+  const t = useAppStore((state) => state.t);
   return (
     <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-[340px] flex-col gap-2">
       {toasts.map((toast) => (
@@ -119,7 +120,7 @@ export function ToastHost() {
           </div>
           <button
             type="button"
-            aria-label="关闭"
+            aria-label={t("common.close")}
             onClick={() => dismiss(toast.id)}
             className="rounded p-0.5 text-ink-muted transition hover:text-ink"
           >

@@ -32,13 +32,13 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
   const pingSignal = campus?.signals.find((signal) => signal.kind === "pingProbe");
   const matchedSignals = (campus?.signals ?? []).filter((signal) => signal.ok);
   const basis = pingSignal?.ok
-    ? `Ping ${pingHost} 可达`
+    ? t("campusCard.pingReachable", { host: pingHost })
     : matchedSignals.length > 0
       ? matchedSignals
           .slice(0, 2)
           .map((signal) => `${signal.name}`)
           .join(" · ")
-      : `Ping ${pingHost} 不可达，其他校内依据也未命中`;
+      : t("campusCard.pingUnreachable", { host: pingHost });
 
   return (
     <Card>
@@ -78,11 +78,11 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
         </div>
       </div>
       <div className="mt-2.5 flex items-center gap-1">
-        <span className="mr-0.5 text-[10px] text-ink-muted">手动</span>
+        <span className="mr-0.5 text-[10px] text-ink-muted">{t("status.manual")}</span>
         {([
-          { value: null, label: "自动检测" },
-          { value: true, label: "强制校内" },
-          { value: false, label: "强制校外" },
+          { value: null, label: t("setupCampus.overrideAuto") },
+          { value: true, label: t("setupCampus.overrideOn") },
+          { value: false, label: t("setupCampus.overrideOff") },
         ] as const).map((item) => (
           <button
             key={String(item.value)}
@@ -123,7 +123,7 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
                 </div>
               ))}
             {compact && campus.signals.every((signal) => !signal.ok) ? (
-              <div className="text-[10.5px] text-ink-muted">未命中任何校内依据</div>
+              <div className="text-[10.5px] text-ink-muted">{t("campusCard.noMatchedSignals")}</div>
             ) : null}
           </div>
         </>
@@ -182,9 +182,9 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
           </Badge>
         }
       />
-      <Row label="模式" value={vpn?.managed ? "托管" : "复用已有实例"} />
+      <Row label={t("vpnCard.mode")} value={vpn?.managed ? t("vpnCard.modeManaged") : t("vpnCard.modeReuse")} />
       <Row label="SOCKS" value={vpn ? `127.0.0.1:${vpn.socksPort}` : "—"} mono />
-      {!compact ? <Row label="可执行文件" value={vpn?.binaryPath ?? "未检测到"} mono /> : null}
+      {!compact ? <Row label={t("vpnCard.binary")} value={vpn?.binaryPath ?? t("vpnCard.binaryMissing")} mono /> : null}
       {vpn?.message && vpn.message !== vpn.lastError ? (
         <div className="mt-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-ink-soft">
           {vpn.message}
@@ -221,10 +221,11 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
 
 export function SubscriptionCard(_props: { compact?: boolean }) {
   const t = useAppStore((state) => state.t);
+  const language = useAppStore((state) => state.language);
   const subscription = useAppStore((state) => state.subscription);
   const refreshSubscription = useAppStore((state) => state.refreshSubscription);
   const busy = useAppStore((state) => state.busy);
-  const usage = trafficUsage(subscription?.traffic ?? null);
+  const usage = trafficUsage(subscription?.traffic ?? null, language);
 
   return (
     <Card>
@@ -272,7 +273,7 @@ export function SubscriptionCard(_props: { compact?: boolean }) {
           {t("nav.setupSubscription")} →
         </Link>
         <span className="text-[10.5px] text-ink-muted">
-          {relativeTime(subscription?.lastUpdated ?? null)}
+          {relativeTime(subscription?.lastUpdated ?? null, language)}
         </span>
       </div>
     </Card>
@@ -298,10 +299,10 @@ export function SshCard() {
       />
       {ssh?.enabled ? (
         <>
-          <Row label="服务器" value={`${ssh.host}:${ssh.port}`} mono />
-          <Row label="用户名" value={ssh.username || "—"} mono />
+          <Row label={t("sshCard.server")} value={`${ssh.host}:${ssh.port}`} mono />
+          <Row label={t("sshCard.username")} value={ssh.username || "—"} mono />
           <Row
-            label="认证"
+            label={t("sshCard.auth")}
             value={ssh.auth === "password" ? t("setupSsh.password") : t("setupSsh.privateKey")}
           />
           <div className="mt-2 flex flex-wrap gap-1">

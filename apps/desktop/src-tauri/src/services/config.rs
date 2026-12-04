@@ -137,6 +137,9 @@ pub fn ensure_controller_secret(secrets: &SecretStore, config: &AppConfig) -> Cm
 pub fn export_json(config: &AppConfig) -> CmdResult<String> {
     let mut sanitized = config.clone();
     sanitized.subscription.url = crate::util::redact_url(&sanitized.subscription.url);
+    for profile in &mut sanitized.subscription.profiles {
+        profile.url = crate::util::redact_url(&profile.url);
+    }
     Ok(serde_json::to_string_pretty(&sanitized)?)
 }
 

@@ -112,6 +112,47 @@ pub enum SubscriptionFetchMode {
     Custom,
 }
 
+/// 已保存的单条订阅档案。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedSubscription {
+    /// 稳定标识（由 URL 哈希生成）
+    pub id: String,
+    /// 显示名称
+    pub name: String,
+    /// 订阅地址
+    pub url: String,
+    /// 最近一次解析出的节点数
+    pub proxy_count: Option<usize>,
+    /// 最近一次成功更新时间
+    pub last_updated: Option<DateTime<Utc>>,
+    /// 最近一次解析出的流量信息
+    pub traffic: Option<TrafficInfo>,
+}
+
+impl Default for SavedSubscription {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "我的订阅".to_string(),
+            url: String::new(),
+            proxy_count: None,
+            last_updated: None,
+            traffic: None,
+        }
+    }
+}
+
+/// 根据订阅 URL 生成稳定安全的短 ID（只含 `[0-9a-f]`，避免路径穿越）。
+pub fn subscription_profile_id(url: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in url.trim().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("sub-{hash:016x}")
+}
+
 /// 订阅配置（配置页 1）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -122,6 +163,10 @@ pub struct SubscriptionConfig {
     pub url: String,
     /// 显示名称
     pub name: String,
+    /// 当前激活的订阅档案 ID
+    pub active_id: Option<String>,
+    /// 用户保存的多条订阅档案列表
+    pub profiles: Vec<SavedSubscription>,
     /// 自动更新周期（小时），0 表示不自动更新
     pub update_interval_hours: u32,
     /// 请求 UA
@@ -146,6 +191,8 @@ impl Default for SubscriptionConfig {
             enabled: false,
             url: String::new(),
             name: "我的订阅".to_string(),
+            active_id: None,
+            profiles: Vec::new(),
             update_interval_hours: defaults::UPDATE_INTERVAL_HOURS,
             user_agent: defaults::SUBSCRIPTION_UA.to_string(),
             use_remote_provider: true,
@@ -821,14 +868,33 @@ pub enum Theme {
     Dark,
 }
 
+/// 主题色板预设（每个预设同时支持浅色与深色模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreset {
+    /// 暖陶砂（Claude 风格默认）
+    #[default]
+    Claude,
+    /// 极简钴蓝（Linear / Vercel）
+    Cobalt,
+    /// 森境翡翠（Emerald）
+    Emerald,
+    /// 星云紫暮（Raycast / Arc）
+    Violet,
+    /// 纯净黑白（Monochrome）
+    Mono,
+}
+
 /// 语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Language {
     /// 简体中文
     #[default]
+    #[serde(alias = "zh-CN", alias = "zh_CN", alias = "zh")]
     ZhCn,
     /// English
+    #[serde(alias = "en-US", alias = "en_US", alias = "en")]
     EnUs,
 }
 
@@ -836,8 +902,10 @@ pub enum Language {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiConfig {
-    /// 主题
+    /// 主题明暗模式
     pub theme: Theme,
+    /// 主题配色风格
+    pub theme_preset: ThemePreset,
     /// 语言
     pub language: Language,
     /// 是否显示托盘图标
@@ -856,6 +924,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            theme_preset: ThemePreset::Claude,
             language: Language::ZhCn,
             tray: true,
             auto_launch: false,
@@ -1002,6 +1071,7 @@ impl AppConfig {
     /// 是否已完成至少一项核心服务配置（用于同步消除首次配置向导提示）。
     pub fn has_configured_service(&self) -> bool {
         (self.subscription.enabled && !self.subscription.url.trim().is_empty())
+            || !self.subscription.profiles.is_empty()
             || self.subscription.last_updated.is_some()
             || (self.campus_vpn.enabled
                 && (!self.campus_vpn.managed
@@ -1386,7 +1456,7 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// 旧配置迁移时补齐新增的默认信号（不覆盖用户自定义探测目标）。
+    /// 旧配置迁移时补齐新增的默认信号与多订阅档案（不覆盖用户自定义探测目标）。
     pub fn ensure_new_defaults(&mut self) {
         let has_ping = self.campus_vpn.probe_targets.iter().any(|target| {
             target.protocol == ProbeProtocol::Icmp
@@ -1396,6 +1466,23 @@ impl AppConfig {
             self.campus_vpn
                 .probe_targets
                 .insert(0, campus_ping_target());
+        }
+        let active_url = self.subscription.url.trim();
+        if !active_url.is_empty() && self.subscription.profiles.is_empty() {
+            let id = subscription_profile_id(active_url);
+            self.subscription.profiles.push(SavedSubscription {
+                id: id.clone(),
+                name: if self.subscription.name.trim().is_empty() {
+                    "我的订阅".to_string()
+                } else {
+                    self.subscription.name.clone()
+                },
+                url: active_url.to_string(),
+                proxy_count: self.subscription.proxy_count,
+                last_updated: self.subscription.last_updated,
+                traffic: self.subscription.traffic.clone(),
+            });
+            self.subscription.active_id = Some(id);
         }
     }
 
@@ -1725,5 +1812,40 @@ mod tests {
     fn rejects_future_version() {
         let json = serde_json::json!({"version": CONFIG_VERSION + 1});
         assert!(AppConfig::migrate_json(json).is_err());
+    }
+
+    #[test]
+    fn language_accepts_both_kebab_and_bcp47_casing() {
+        let en_bcp: UiConfig =
+            serde_json::from_value(serde_json::json!({ "language": "en-US" })).expect("en-US");
+        let en_kebab: UiConfig =
+            serde_json::from_value(serde_json::json!({ "language": "en-us" })).expect("en-us");
+        let zh_bcp: UiConfig =
+            serde_json::from_value(serde_json::json!({ "language": "zh-CN" })).expect("zh-CN");
+        assert_eq!(en_bcp.language, Language::EnUs);
+        assert_eq!(en_kebab.language, Language::EnUs);
+        assert_eq!(zh_bcp.language, Language::ZhCn);
+        assert_eq!(en_bcp.theme_preset, ThemePreset::Claude);
+    }
+
+    #[test]
+    fn migrates_single_subscription_into_profiles_list() {
+        let json = serde_json::json!({
+            "version": CONFIG_VERSION,
+            "subscription": {
+                "enabled": true,
+                "name": "主机场",
+                "url": "https://example.com/sub?token=abc",
+                "proxyCount": 42
+            }
+        });
+        let migrated = AppConfig::migrate_json(json).expect("migrate");
+        assert_eq!(migrated.subscription.profiles.len(), 1);
+        assert_eq!(
+            migrated.subscription.active_id.as_deref(),
+            Some(migrated.subscription.profiles[0].id.as_str())
+        );
+        assert_eq!(migrated.subscription.profiles[0].name, "主机场");
+        assert!(migrated.ui.setup_completed);
     }
 }

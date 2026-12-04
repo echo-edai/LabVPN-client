@@ -10,6 +10,7 @@ import { useAppStore } from "@/stores/app";
 
 export function ConnectHero() {
   const t = useAppStore((state) => state.t);
+  const language = useAppStore((state) => state.language);
   const engine = useAppStore((state) => state.engine);
   const vpn = useAppStore((state) => state.vpn);
   const campus = useAppStore((state) => state.campus);
@@ -76,7 +77,7 @@ export function ConnectHero() {
             </span>
             <span className="inline-flex items-center gap-1.5 tabular-nums">
               <Clock3 size={13} />
-              {running ? `${t("dashboard.uptime")} ${formatDuration(uptime)}` : "—"}
+              {running ? `${t("dashboard.uptime")} ${formatDuration(uptime, language)}` : "—"}
             </span>
             <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
               <ShieldCheck size={13} />
@@ -190,7 +191,7 @@ export function ConnectHero() {
               "flex h-[102px] w-[102px] items-center justify-center rounded-full shadow-md transition-all duration-200",
               running
                 ? "bg-[var(--ok)] text-white hover:brightness-105"
-                : "bg-[var(--brand)] text-white hover:bg-[var(--brand-strong)]",
+                : "bg-[var(--brand)] text-[var(--brand-ink)] hover:bg-[var(--brand-strong)]",
               connecting && "opacity-80",
             )}
           >

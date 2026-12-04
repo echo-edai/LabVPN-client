@@ -5,7 +5,7 @@ import { EVENTS, MAX_TRAFFIC_POINTS } from "@/lib/constants";
 import { newId } from "@/lib/format";
 import { api, IpcError, isTauri, onEvent } from "@/lib/ipc";
 import { mockTrafficPoint } from "@/lib/mock";
-import { translate, type MessageKey } from "@/locales";
+import { normalizeLanguage, translate, wireLanguage, type CanonicalLanguage, type MessageKey } from "@/locales";
 import type {
   AiExposureData,
   AnalyticsData,
@@ -29,6 +29,7 @@ import type {
   SubscriptionInfo,
   SystemInfo,
   ThemeMode,
+  ThemePreset,
   TrafficPoint,
   UpdateInfo,
   VpnStatus,
@@ -54,15 +55,26 @@ function resolveTheme(mode: ThemeMode): ResolvedTheme {
   return mode;
 }
 
-function applyThemeClass(theme: ResolvedTheme) {
+function applyThemeClass(theme: ResolvedTheme, preset: ThemePreset = "claude") {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.classList.toggle("light", theme === "light");
+  root.dataset.themePreset = preset;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
     meta.setAttribute("content", theme === "dark" ? "#171716" : "#f6f4ef");
   }
+}
+
+function withWireConfig(config: AppConfig): AppConfig {
+  return {
+    ...config,
+    ui: {
+      ...config.ui,
+      language: wireLanguage(config.ui.language),
+    },
+  };
 }
 
 function runtimeFingerprint(config: AppConfig | null | undefined): string | null {
@@ -94,8 +106,9 @@ export interface AppStore {
   analyticsRange: "24h" | "7d" | "30d";
   traffic: TrafficPoint[];
   themeMode: ThemeMode;
+  themePreset: ThemePreset;
   resolvedTheme: ResolvedTheme;
-  language: Language;
+  language: CanonicalLanguage;
   toasts: ToastItem[];
   preview: PreviewResult | null;
   update: UpdateInfo | null;
@@ -133,6 +146,9 @@ export interface AppStore {
   refreshCampus: () => Promise<void>;
   setCampusOverride: (value: boolean | null) => Promise<void>;
   importSubscription: (url: string, name?: string) => Promise<boolean>;
+  addSubscription: (url: string, name?: string) => Promise<boolean>;
+  selectSubscription: (id: string) => Promise<boolean>;
+  deleteSubscription: (id: string) => Promise<boolean>;
   testSubscription: (url: string) => Promise<SubscriptionInfo | null>;
   refreshSubscription: () => Promise<void>;
   testVpn: () => Promise<VpnTestResult | null>;
@@ -152,6 +168,7 @@ export interface AppStore {
   setSystemProxy: (enabled: boolean) => Promise<void>;
   setAutostart: (enabled: boolean) => Promise<void>;
   setThemeMode: (mode: ThemeMode) => void;
+  setThemePreset: (preset: ThemePreset) => void;
   setLanguage: (language: Language) => void;
   pushToast: (kind: ToastItem["kind"], title: string, message?: string) => void;
   dismissToast: (id: string) => void;
@@ -186,15 +203,21 @@ function messageOf(error: unknown): string {
   return String(error);
 }
 
-function envelopePatch(envelope: ConfigEnvelope, prevLanguage: Language) {
+function envelopePatch(envelope: ConfigEnvelope, prevLanguage: CanonicalLanguage) {
   const themeMode = envelope.config.ui.theme;
-  const language = envelope.config.ui.language;
+  const themePreset = envelope.config.ui.themePreset ?? "claude";
+  const language = normalizeLanguage(envelope.config.ui.language);
   const resolvedTheme = resolveTheme(themeMode);
-  applyThemeClass(resolvedTheme);
+  applyThemeClass(resolvedTheme, themePreset);
+  const normalizedConfig: AppConfig = {
+    ...envelope.config,
+    ui: { ...envelope.config.ui, language, themePreset },
+  };
   return {
-    envelope,
-    config: envelope.config,
+    envelope: { ...envelope, config: normalizedConfig },
+    config: normalizedConfig,
     themeMode,
+    themePreset,
     resolvedTheme,
     language,
     ...(language !== prevLanguage ? { t: makeTranslator(language) } : {}),
@@ -288,6 +311,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   analyticsRange: "24h",
   traffic: [],
   themeMode: "dark",
+  themePreset: "claude",
   resolvedTheme: "dark",
   language: "zh-CN",
   toasts: [],
@@ -326,7 +350,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
           if (get().themeMode === "system") {
             const theme = resolveTheme("system");
-            applyThemeClass(theme);
+            applyThemeClass(theme, get().themePreset);
             set({ resolvedTheme: theme });
           }
         });
@@ -336,16 +360,21 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const snapshot = await api.getSnapshot();
       const themeMode = snapshot.config.config.ui.theme;
-      const language = snapshot.config.config.ui.language;
+      const themePreset = snapshot.config.config.ui.themePreset ?? "claude";
+      const language = normalizeLanguage(snapshot.config.config.ui.language);
       const resolvedTheme = resolveTheme(themeMode);
-      applyThemeClass(resolvedTheme);
+      applyThemeClass(resolvedTheme, themePreset);
+      const normalizedConfig: AppConfig = {
+        ...snapshot.config.config,
+        ui: { ...snapshot.config.config.ui, language, themePreset },
+      };
       initialized = true;
       set({
         snapshot,
         ready: true,
         loading: false,
-        config: snapshot.config.config,
-        envelope: snapshot.config,
+        config: normalizedConfig,
+        envelope: { ...snapshot.config, config: normalizedConfig },
         engine: snapshot.engine,
         vpn: snapshot.vpn,
         campus: snapshot.campus,
@@ -355,6 +384,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         presets: snapshot.presets,
         logs: snapshot.logs,
         themeMode,
+        themePreset,
         resolvedTheme,
         language,
         t: makeTranslator(language),
@@ -407,14 +437,19 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (ownsBusy) set({ busy: "refresh" });
     try {
       const snapshot = await api.getSnapshot();
-      const language = snapshot.config.config.ui.language;
+      const language = normalizeLanguage(snapshot.config.config.ui.language);
       const themeMode = snapshot.config.config.ui.theme;
+      const themePreset = snapshot.config.config.ui.themePreset ?? "claude";
       const resolvedTheme = resolveTheme(themeMode);
-      applyThemeClass(resolvedTheme);
+      applyThemeClass(resolvedTheme, themePreset);
+      const normalizedConfig: AppConfig = {
+        ...snapshot.config.config,
+        ui: { ...snapshot.config.config.ui, language, themePreset },
+      };
       set({
         snapshot,
-        config: snapshot.config.config,
-        envelope: snapshot.config,
+        config: normalizedConfig,
+        envelope: { ...snapshot.config, config: normalizedConfig },
         engine: snapshot.engine,
         vpn: snapshot.vpn,
         campus: snapshot.campus ?? get().campus,
@@ -424,6 +459,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         presets: snapshot.presets,
         logs: snapshot.logs,
         themeMode,
+        themePreset,
         resolvedTheme,
         language,
         ...(language !== get().language ? { t: makeTranslator(language) } : {}),
@@ -508,7 +544,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     const run = async () => {
       set({ saving: true });
       try {
-        const envelope = await api.saveConfig(config, secrets);
+        const envelope = await api.saveConfig(withWireConfig(config), secrets);
         return handleValidatedEnvelope(envelope, get, set, options);
       } catch (error) {
         set({ saving: false, busy: null });
@@ -530,14 +566,20 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       if (!base) return false;
       const nextConfig = updater(base);
       const nextThemeMode = nextConfig.ui.theme;
-      const nextLanguage = nextConfig.ui.language;
+      const nextThemePreset = nextConfig.ui.themePreset ?? get().themePreset;
+      const nextLanguage = normalizeLanguage(nextConfig.ui.language);
       const resolvedTheme = resolveTheme(nextThemeMode);
-      applyThemeClass(resolvedTheme);
+      applyThemeClass(resolvedTheme, nextThemePreset);
+      const normalizedConfig: AppConfig = {
+        ...nextConfig,
+        ui: { ...nextConfig.ui, language: nextLanguage, themePreset: nextThemePreset },
+      };
       const appliedFp = get().appliedRuntimeFingerprint;
-      const nextFp = runtimeFingerprint(nextConfig);
+      const nextFp = runtimeFingerprint(normalizedConfig);
       set({
-        config: nextConfig,
+        config: normalizedConfig,
         themeMode: nextThemeMode,
+        themePreset: nextThemePreset,
         resolvedTheme,
         language: nextLanguage,
         ...(nextLanguage !== get().language ? { t: makeTranslator(nextLanguage) } : {}),
@@ -545,7 +587,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         needsApply: Boolean(get().engine?.running && appliedFp && nextFp && appliedFp !== nextFp),
       });
       try {
-        const envelope = await api.saveConfig(nextConfig, options.secrets ?? {});
+        const envelope = await api.saveConfig(withWireConfig(normalizedConfig), options.secrets ?? {});
         return handleValidatedEnvelope(envelope, get, set, { silent: options.silent ?? true });
       } catch (error) {
         set({ saving: false });
@@ -713,13 +755,63 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
+  addSubscription: async (url, name) => {
+    if (get().busy) return false;
+    set({ busy: "subscription-add" });
+    try {
+      const envelope = await api.addSubscription(url, name);
+      set({ ...envelopePatch(envelope, get().language), busy: null, lastSavedAt: Date.now() });
+      get().pushToast("success", get().t("toast.saved"));
+      return true;
+    } catch (error) {
+      set({ busy: null });
+      get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+      return false;
+    }
+  },
+
+  selectSubscription: async (id) => {
+    if (get().busy) return false;
+    set({ busy: "subscription-select" });
+    try {
+      const subscription = await api.selectSubscription(id);
+      set({ subscription, busy: null });
+      get().pushToast("success", get().t("setupSubscription.switchedToast"));
+      await get().refresh();
+      return true;
+    } catch (error) {
+      set({ busy: null });
+      get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      return false;
+    }
+  },
+
+  deleteSubscription: async (id) => {
+    if (get().busy) return false;
+    set({ busy: "subscription-delete" });
+    try {
+      const envelope = await api.deleteSubscription(id);
+      set({ ...envelopePatch(envelope, get().language), busy: null });
+      await get().refresh();
+      return true;
+    } catch (error) {
+      set({ busy: null });
+      get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      return false;
+    }
+  },
+
   testSubscription: async (url) => {
     if (get().busy) return null;
     set({ busy: "subscription-test" });
     try {
       const info = await api.testSubscription(url);
       set({ busy: null });
-      get().pushToast("success", get().t("toast.testOk"), `${info.proxyCount} 个节点`);
+      get().pushToast(
+        "success",
+        get().t("toast.testOk"),
+        get().t("common.nodesUnit", { count: info.proxyCount }),
+      );
       return info;
     } catch (error) {
       set({ busy: null });
@@ -955,7 +1047,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
 
   setThemeMode: (mode) => {
     const theme = resolveTheme(mode);
-    applyThemeClass(theme);
+    applyThemeClass(theme, get().themePreset);
     set({ themeMode: mode, resolvedTheme: theme });
     if (get().config) {
       void get().patchConfig(
@@ -965,11 +1057,23 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
-  setLanguage: (language) => {
-    set({ language, t: makeTranslator(language) });
+  setThemePreset: (preset) => {
+    applyThemeClass(get().resolvedTheme, preset);
+    set({ themePreset: preset });
     if (get().config) {
       void get().patchConfig(
-        (current) => ({ ...current, ui: { ...current.ui, language } }),
+        (current) => ({ ...current, ui: { ...current.ui, themePreset: preset } }),
+        { silent: true },
+      );
+    }
+  },
+
+  setLanguage: (language) => {
+    const normalized = normalizeLanguage(language);
+    set({ language: normalized, t: makeTranslator(normalized) });
+    if (get().config) {
+      void get().patchConfig(
+        (current) => ({ ...current, ui: { ...current.ui, language: normalized } }),
         { silent: true },
       );
     }

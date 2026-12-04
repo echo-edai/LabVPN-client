@@ -1,4 +1,6 @@
 /** 格式化工具。 */
+import { normalizeLanguage } from "@/locales";
+import type { Language } from "@/lib/types";
 
 export function formatBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -12,11 +14,17 @@ export function formatSpeed(bytesPerSecond: number): string {
   return `${formatBytes(bytesPerSecond)}/s`;
 }
 
-export function formatDuration(totalSeconds: number): string {
+export function formatDuration(totalSeconds: number, language?: Language): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return "—";
+  const isEn = normalizeLanguage(language) === "en-US";
   const seconds = Math.floor(totalSeconds % 60);
   const minutes = Math.floor((totalSeconds / 60) % 60);
   const hours = Math.floor(totalSeconds / 3600);
+  if (isEn) {
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m ${seconds}s`;
+    return `${seconds}s`;
+  }
   if (hours > 0) return `${hours} 小时 ${minutes} 分`;
   if (minutes > 0) return `${minutes} 分 ${seconds} 秒`;
   return `${seconds} 秒`;
@@ -40,35 +48,61 @@ export interface TrafficUsage {
 
 export function trafficUsage(
   traffic: { upload: number; download: number; total: number; expire: number | null } | null,
+  language?: Language,
 ): TrafficUsage | null {
   if (!traffic) return null;
+  const isEn = normalizeLanguage(language) === "en-US";
   const used = traffic.upload + traffic.download;
   const ratio = traffic.total > 0 ? used / traffic.total : 0;
-  let expireText = "长期有效";
+  let expireText = isEn ? "No expiration" : "长期有效";
   if (traffic.expire) {
     const expireDate = new Date(traffic.expire * 1000);
     const days = Math.ceil((expireDate.getTime() - Date.now()) / 86_400_000);
-    expireText =
-      days > 0
+    expireText = isEn
+      ? days > 0
+        ? `${expireDate.toLocaleDateString()} · ${days}d left`
+        : `${expireDate.toLocaleDateString()} · Expired`
+      : days > 0
         ? `${expireDate.toLocaleDateString()} · 剩余 ${days} 天`
         : `${expireDate.toLocaleDateString()} · 已过期`;
   }
   return { used, total: traffic.total, ratio, expireText };
 }
 
-export function relativeTime(input: string | null | undefined): string {
-  if (!input) return "从未";
+export function relativeTime(input: string | null | undefined, language?: Language): string {
+  const isEn = normalizeLanguage(language) === "en-US";
+  if (!input) return isEn ? "Never" : "从未";
   const time = new Date(input).getTime();
   if (Number.isNaN(time)) return input;
   const diff = Date.now() - time;
   const minutes = Math.round(diff / 60_000);
-  if (minutes < 1) return "刚刚";
-  if (minutes < 60) return `${minutes} 分钟前`;
+  if (minutes < 1) return isEn ? "Just now" : "刚刚";
+  if (minutes < 60) return isEn ? `${minutes}m ago` : `${minutes} 分钟前`;
   const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours} 小时前`;
+  if (hours < 24) return isEn ? `${hours}h ago` : `${hours} 小时前`;
   const days = Math.round(hours / 24);
-  if (days < 30) return `${days} 天前`;
+  if (days < 30) return isEn ? `${days}d ago` : `${days} 天前`;
   return new Date(time).toLocaleDateString();
+}
+
+const SUBSCRIPTION_FORMAT_EN: Record<string, string> = {
+  "Clash / mihomo 配置": "Clash / mihomo YAML",
+  "Base64 分享链接": "Base64 share links",
+  "分享链接": "Share links",
+  "未知格式": "Unknown format",
+};
+
+/** Localize backend subscription format label based on active UI language. */
+export function subscriptionFormatLabel(
+  raw: string | null | undefined,
+  language?: Language,
+): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "—";
+  if (normalizeLanguage(language) === "en-US") {
+    return SUBSCRIPTION_FORMAT_EN[trimmed] ?? trimmed;
+  }
+  return trimmed;
 }
 
 export function formatClock(ts: string): string {

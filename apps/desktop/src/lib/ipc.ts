@@ -126,6 +126,10 @@ export const api = {
     call<SubscriptionInfo>("import_subscription", {
       request: { url, name: name ?? null, persist: true },
     }),
+  addSubscription: (url: string, name?: string) =>
+    call<ConfigEnvelope>("add_subscription", { url, name: name ?? null }),
+  selectSubscription: (id: string) => call<SubscriptionInfo>("select_subscription", { id }),
+  deleteSubscription: (id: string) => call<ConfigEnvelope>("delete_subscription", { id }),
   testSubscription: (url: string) => call<SubscriptionInfo>("test_subscription", { url }),
   refreshSubscription: () => call<SubscriptionInfo>("refresh_subscription"),
   getSubscription: () => call<SubscriptionInfo>("get_subscription"),

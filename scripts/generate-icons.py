@@ -45,148 +45,170 @@ def squircle_mask(size: int, radius_ratio: float = 0.225) -> Image.Image:
     return mask.resize((size, size), Image.LANCZOS)
 
 
+def _draw_thick_round_polyline(
+    draw: ImageDraw.ImageDraw,
+    pts: list[tuple[float, float]],
+    width: float,
+    color: tuple[int, int, int, int],
+) -> None:
+    """Draw a smooth round-capped, round-joined polyline on a supersampled canvas."""
+    w = max(2, int(round(width)))
+    r = width / 2.0
+    for i in range(len(pts) - 1):
+        draw.line([pts[i], pts[i + 1]], fill=color, width=w)
+    for x, y in pts:
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+
+
+def _rounded_L_points(
+    x_left: float,
+    y_top: float,
+    y_bottom: float,
+    x_right: float,
+    corner_r: float,
+    steps: int = 24,
+) -> list[tuple[float, float]]:
+    """Sample a 90-degree bottom-left architectural L path with a smooth arc corner."""
+    pts: list[tuple[float, float]] = [(x_left, y_top), (x_left, y_bottom - corner_r)]
+    cx = x_left + corner_r
+    cy = y_bottom - corner_r
+    for i in range(steps + 1):
+        # Angle sweeps from pi (left) counter-clockwise down to pi/2 (bottom)
+        ang = math.pi - (math.pi / 2.0) * (i / steps)
+        pts.append((cx + corner_r * math.cos(ang), cy + corner_r * math.sin(ang)))
+    pts.append((x_right, y_bottom))
+    return pts
+
+
+def _rounded_top_right_points(
+    x_left: float,
+    y_top: float,
+    x_right: float,
+    y_bottom: float,
+    corner_r: float,
+    steps: int = 24,
+) -> list[tuple[float, float]]:
+    """Sample a 90-degree top-right architectural bracket with a smooth arc corner."""
+    pts: list[tuple[float, float]] = [(x_left, y_top), (x_right - corner_r, y_top)]
+    cx = x_right - corner_r
+    cy = y_top + corner_r
+    for i in range(steps + 1):
+        # Angle sweeps from -pi/2 (top) clockwise to 0 (right)
+        ang = -math.pi / 2.0 + (math.pi / 2.0) * (i / steps)
+        pts.append((cx + corner_r * math.cos(ang), cy + corner_r * math.sin(ang)))
+    pts.append((x_right, y_bottom))
+    return pts
+
+
 def draw_icon(size: int = SIZE) -> Image.Image:
-    """绘制应用图标：深蓝渐变底 + 白色盾牌 + 分流双箭头。"""
+    """绘制应用图标：极简碳岩方圆底 + 互锁双通道孔径 + 暖赤陶矢量桥。"""
     big = size * SCALE
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
 
-    # ---- 背景：三停靠点对角线渐变 ----
+    # ---- 背景：深暖碳灰对角渐变 ----
     gradient = Image.new("RGB", (big, big))
     try:
-        import numpy as np  # 可选：有 numpy 时逐像素渐变，效率高、无色带
+        import numpy as np
 
         yy, xx = np.mgrid[0:big, 0:big]
-        t = np.clip((xx / big) * 0.55 + (yy / big) * 0.45, 0.0, 1.0)
-        stops = [(6, 18, 40), (18, 62, 138), (37, 99, 235)]
-        pos = [0.0, 0.62, 1.0]
+        t = np.clip((xx / big) * 0.50 + (yy / big) * 0.50, 0.0, 1.0)
+        stops = [(38, 36, 34), (25, 24, 22), (16, 15, 15)]
+        pos = [0.0, 0.55, 1.0]
         arr = np.zeros((big, big, 3), dtype=np.float32)
         for channel in range(3):
-            arr[:, :, channel] = np.interp(
-                t, pos, [stop[channel] for stop in stops]
-            )
+            arr[:, :, channel] = np.interp(t, pos, [stop[channel] for stop in stops])
         gradient = Image.fromarray(arr.astype("uint8"), mode="RGB")
-    except Exception:  # pragma: no cover - 无 numpy 时的降级路径
+    except Exception:  # pragma: no cover
         gdraw = ImageDraw.Draw(gradient)
-        top_left = (6, 18, 40)
-        bottom_right = (37, 99, 235)
+        top_left = (38, 36, 34)
+        bottom_right = (16, 15, 15)
         for y in range(0, big, 2):
             for x in range(0, big, 16):
-                blend = min(1.0, (x / big) * 0.55 + (y / big) * 0.45)
+                blend = min(1.0, (x / big) * 0.50 + (y / big) * 0.50)
                 gdraw.rectangle([x, y, x + 16, y + 2], fill=lerp(top_left, bottom_right, blend))
     img.paste(gradient, (0, 0))
 
-    # ---- 右上角冷光 ----
+    # ---- 右上角微弱暖琥珀氛围光 ----
     glow = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
     gdraw.ellipse(
-        [int(big * 0.35), -int(big * 0.35), int(big * 1.30), int(big * 0.72)],
-        fill=(96, 165, 250, 90),
+        [int(big * 0.30), -int(big * 0.28), int(big * 1.25), int(big * 0.68)],
+        fill=(217, 119, 87, 56),
     )
-    glow = glow.filter(ImageFilter.GaussianBlur(big // 14))
+    glow = glow.filter(ImageFilter.GaussianBlur(big // 10))
     img.alpha_composite(glow)
 
-    # ---- 背景网格点 ----
-    dots = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    ddraw = ImageDraw.Draw(dots)
-    step = big // 18
-    for gy in range(step, big, step):
-        for gx in range(step, big, step):
-            ddraw.ellipse([gx - 2, gy - 2, gx + 2, gy + 2], fill=(255, 255, 255, 30))
-    img.alpha_composite(dots)
-
-    # ---- 主体层 ----
-    layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    cx = big / 2
-
-    top = big * 0.175
-    bottom = big * 0.835
-    half_w = big * 0.235
-    shoulder_y = big * 0.545
-    shield = [
-        (cx - half_w, top),
-        (cx + half_w, top),
-        (cx + half_w, shoulder_y),
-        (cx, bottom),
-        (cx - half_w, shoulder_y),
-    ]
-    outline_w = max(2, int(big * 0.018))
-
-    # 盾牌内侧微光填充
-    inner = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    idraw = ImageDraw.Draw(inner)
-    idraw.polygon(shield, fill=(255, 255, 255, 26))
-    inner = inner.filter(ImageFilter.GaussianBlur(big / 90))
-    layer.alpha_composite(inner)
-
-    draw.line(
-        shield + [shield[0]],
-        fill=(255, 255, 255, 240),
-        width=outline_w,
-        joint="curve",
+    # ---- 左下角极微弱冷调平衡光 ----
+    cool = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    cdraw = ImageDraw.Draw(cool)
+    cdraw.ellipse(
+        [-int(big * 0.25), int(big * 0.40), int(big * 0.58), int(big * 1.20)],
+        fill=(148, 163, 184, 22),
     )
+    cool = cool.filter(ImageFilter.GaussianBlur(big // 11))
+    img.alpha_composite(cool)
 
-    # 分流线路
-    line_w = max(2, int(big * 0.021))
-    line_color = (191, 219, 254, 255)
-    source = (cx, big * 0.335)
-    center = (cx, big * 0.455)
-    left_end = (cx - big * 0.135, big * 0.615)
-    right_end = (cx + big * 0.135, big * 0.615)
-    draw.line([source, center, left_end], fill=line_color, width=line_w, joint="curve")
-    draw.line([source, center, right_end], fill=line_color, width=line_w, joint="curve")
-
-    def arrowhead(tip, origin, color, length_ratio=0.055):
-        angle = math.atan2(tip[1] - origin[1], tip[0] - origin[0])
-        length = big * length_ratio
-        for delta in (math.radians(150), math.radians(-150)):
-            end = (
-                tip[0] + length * math.cos(angle + delta),
-                tip[1] + length * math.sin(angle + delta),
-            )
-            draw.line([tip, end], fill=color, width=max(2, int(big * 0.019)), joint="curve")
-
-    arrowhead(left_end, center, line_color)
-    arrowhead(right_end, center, line_color)
-
-    node_r = big * 0.030
-    for point in (source, left_end, right_end):
-        draw.ellipse(
-            [point[0] - node_r, point[1] - node_r, point[0] + node_r, point[1] + node_r],
-            fill=(255, 255, 255, 255),
-        )
-    center_r = big * 0.036
-    draw.ellipse(
-        [center[0] - center_r, center[1] - center_r, center[0] + center_r, center[1] + center_r],
-        fill=(96, 165, 250, 255),
-    )
-    layer.alpha_composite(
-        Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    )
-
-    # 中心节点外圈
-    draw.ellipse(
-        [
-            center[0] - center_r * 1.55,
-            center[1] - center_r * 1.55,
-            center[0] + center_r * 1.55,
-            center[1] + center_r * 1.55,
-        ],
-        outline=(147, 197, 253, 150),
-        width=max(2, int(big * 0.006)),
-    )
-    layer = layer.filter(ImageFilter.GaussianBlur(big / 2200))
-    img.alpha_composite(layer)
-
-    # 顶部高光
+    # ---- 顶部微弱玻璃高光 ----
     sheen = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(sheen)
     sdraw.ellipse(
-        [-big * 0.30, -big * 0.62, big * 1.30, big * 0.28],
-        fill=(255, 255, 255, 22),
+        [-big * 0.25, -big * 0.66, big * 1.25, big * 0.22],
+        fill=(255, 255, 255, 18),
     )
     sheen = sheen.filter(ImageFilter.GaussianBlur(big // 26))
     img.alpha_composite(sheen)
+
+    # ---- 精致内边框 ----
+    rim = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    rdraw = ImageDraw.Draw(rim)
+    rim_pad = int(big * 0.012)
+    rdraw.rounded_rectangle(
+        [rim_pad, rim_pad, big - rim_pad - 1, big - rim_pad - 1],
+        radius=int(big * 0.215),
+        outline=(255, 255, 255, 28),
+        width=max(2, int(big * 0.008)),
+    )
+    img.alpha_composite(rim)
+
+    # ---- 主体几何标：64x64 同构映射（互锁双通道孔径）----
+    u = big / 64.0
+    layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+
+    # 1. 左下本地通道 L-bracket（象牙白 #F6F3EC）
+    l_pts = _rounded_L_points(
+        x_left=17.5 * u,
+        y_top=23.5 * u,
+        y_bottom=46.5 * u,
+        x_right=40.5 * u,
+        corner_r=7.0 * u,
+    )
+    _draw_thick_round_polyline(draw, l_pts, width=5.6 * u, color=(246, 243, 236, 255))
+
+    # 2. 右上隧道通道倒 L 框（暖赤陶 #E27E5D + 微光）
+    tr_pts = _rounded_top_right_points(
+        x_left=23.5 * u,
+        y_top=17.5 * u,
+        x_right=46.5 * u,
+        y_bottom=40.5 * u,
+        corner_r=7.0 * u,
+    )
+    vec_glow = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    vgdraw = ImageDraw.Draw(vec_glow)
+    _draw_thick_round_polyline(vgdraw, tr_pts, width=7.2 * u, color=(217, 119, 87, 84))
+    vec_glow = vec_glow.filter(ImageFilter.GaussianBlur(big // 48))
+    img.alpha_composite(vec_glow)
+    _draw_thick_round_polyline(draw, tr_pts, width=5.6 * u, color=(226, 126, 93, 255))
+
+    # 3. 中心斜向分流核桥（象牙白）
+    _draw_thick_round_polyline(
+        draw,
+        [(27.5 * u, 36.5 * u), (36.5 * u, 27.5 * u)],
+        width=5.2 * u,
+        color=(246, 243, 236, 255),
+    )
+
+    img.alpha_composite(layer)
 
     # 圆角遮罩
     mask = squircle_mask(big, radius_ratio=0.225)
@@ -199,25 +221,29 @@ def draw_tray(size: int = 32) -> Image.Image:
     big = size * 8
     img = Image.new("RGBA", (big, big), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-    cx = big / 2
-    half_w = big * 0.30
-    top = big * 0.12
-    bottom = big * 0.90
-    shield = [
-        (cx - half_w, top),
-        (cx + half_w, top),
-        (cx + half_w, big * 0.55),
-        (cx, bottom),
-        (cx - half_w, big * 0.55),
-    ]
-    draw.line(shield + [shield[0]], fill=(0, 0, 0, 255), width=int(big * 0.075), joint="curve")
-    start = (cx, big * 0.37)
-    split_y = big * 0.50
-    left_end = (cx - big * 0.14, big * 0.66)
-    right_end = (cx + big * 0.14, big * 0.66)
-    width = int(big * 0.06)
-    draw.line([start, (cx, split_y), left_end], fill=(0, 0, 0, 255), width=width, joint="curve")
-    draw.line([start, (cx, split_y), right_end], fill=(0, 0, 0, 255), width=width, joint="curve")
+    u = big / 64.0
+    l_pts = _rounded_L_points(
+        x_left=13.5 * u,
+        y_top=22.0 * u,
+        y_bottom=50.5 * u,
+        x_right=42.0 * u,
+        corner_r=8.0 * u,
+    )
+    tr_pts = _rounded_top_right_points(
+        x_left=22.0 * u,
+        y_top=13.5 * u,
+        x_right=50.5 * u,
+        y_bottom=42.0 * u,
+        corner_r=8.0 * u,
+    )
+    _draw_thick_round_polyline(draw, l_pts, width=6.4 * u, color=(0, 0, 0, 255))
+    _draw_thick_round_polyline(draw, tr_pts, width=6.4 * u, color=(0, 0, 0, 255))
+    _draw_thick_round_polyline(
+        draw,
+        [(26.5 * u, 37.5 * u), (37.5 * u, 26.5 * u)],
+        width=6.0 * u,
+        color=(0, 0, 0, 255),
+    )
     return img.resize((size, size), Image.LANCZOS)
 
 

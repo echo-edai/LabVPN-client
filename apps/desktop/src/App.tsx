@@ -19,12 +19,13 @@ import { SetupSubscription } from "@/pages/SetupSubscription";
 import { useAppStore } from "@/stores/app";
 
 function SplashScreen() {
+  const t = useAppStore((state) => state.t);
   return (
     <div className="flex h-full w-full flex-col items-center justify-center gap-4">
       <Logo size={76} />
       <div className="text-[15px] font-semibold tracking-tight text-ink">LabVPN</div>
       <Spinner size={18} />
-      <div className="text-[11.5px] text-ink-muted">正在加载配置…</div>
+      <div className="text-[11.5px] text-ink-muted">{t("common.splashLoading")}</div>
     </div>
   );
 }

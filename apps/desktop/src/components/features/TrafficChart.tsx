@@ -53,7 +53,7 @@ export function TrafficChart() {
       <div className="relative">
         {traffic.length < 2 ? (
           <div className="flex h-[120px] items-center justify-center text-[11.5px] text-ink-muted">
-            {running ? "等待流量数据…" : t("status.disconnected")}
+            {running ? t("dashboard.trafficWaiting") : t("status.disconnected")}
           </div>
         ) : (
           <svg viewBox="0 0 640 120" className="h-[120px] w-full" preserveAspectRatio="none">
