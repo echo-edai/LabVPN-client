@@ -528,6 +528,7 @@ pub fn check_tun_healthy(plan: &TunRoutePlan) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub fn check_tun_healthy(_plan: &TunRoutePlan) -> bool {
     true
 }

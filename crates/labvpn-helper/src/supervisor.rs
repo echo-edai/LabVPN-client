@@ -224,8 +224,13 @@ impl Supervisor {
         inner.started_at = None;
         inner.config_generation = None;
         // 等待极短窗口让内核摘除 utun，并显式清理残留路由避免重连时出现 file exists
-        std::thread::sleep(Duration::from_millis(80));
-        tun_guard::cleanup_stale_tun_routes(prev_plan.as_ref());
+        #[cfg(target_os = "macos")]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            tun_guard::cleanup_stale_tun_routes(prev_plan.as_ref());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = prev_plan;
         Ok(status_locked(&self.log_path, &mut inner))
     }
 
