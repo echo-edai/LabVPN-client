@@ -2158,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "labvpn-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "labvpn-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "labvpn-helper"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "chrono",
  "labvpn-core",
