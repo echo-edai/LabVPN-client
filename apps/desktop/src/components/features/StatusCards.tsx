@@ -11,7 +11,7 @@ import {
 import { Link } from "react-router-dom";
 
 import { Badge, Button, Card, CardHeader, Progress, Row, StatusDot } from "@/components/ui";
-import { pingTargetOf, schoolOf } from "@/lib/campus";
+import { pingTargetOf, PROTOCOL_LABELS, schoolOf } from "@/lib/campus";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
 import { formatBytes, relativeTime, trafficUsage } from "@/lib/format";
@@ -170,9 +170,7 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
       ? "fdu-connect"
       : vpn && !vpn.managed
         ? t("setupCampus.reuse")
-        : config?.campusVpn.protocol === "atrust"
-          ? "aTrust · fdu-connect"
-          : "EasyConnect · fdu-connect";
+        : `${PROTOCOL_LABELS[config?.campusVpn.protocol ?? "easyconnect"]} · fdu-connect`;
 
   return (
     <Card>

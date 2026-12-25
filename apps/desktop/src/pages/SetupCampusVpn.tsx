@@ -29,8 +29,8 @@ import {
   Switch,
   TextInput,
 } from "@/components/ui";
-import { gatewayOf, pingTargetOf, protocolOf, schoolOf, type School } from "@/lib/campus";
-import { campusSessionKey, ROUTES, SECRET_KEYS } from "@/lib/constants";
+import { gatewayOf, pingTargetOf, protocolOf, protocolsOf, schoolOf, type School } from "@/lib/campus";
+import { campusPasswordKey, campusSessionKey, ROUTES, SECRET_KEYS } from "@/lib/constants";
 import { mergeUniqueEntries, parseEntryList } from "@/lib/format";
 import type {
   AppConfig,
@@ -40,6 +40,7 @@ import type {
   ProbeTarget,
   VpnTestResult,
 } from "@/lib/types";
+import type { MessageKey } from "@/locales";
 import { useAppStore } from "@/stores/app";
 
 interface DraftState {
@@ -100,6 +101,27 @@ function draftFromConfig(config: AppConfig): DraftState {
   };
 }
 
+/** 账号密码登录时的称呼：旧版用上网账号，MotionPro 用统一身份认证。 */
+function accountText(protocol: CampusVpnProtocol) {
+  return protocol === "motionpro"
+    ? ({
+        title: "setupCampus.identityTitle",
+        username: "setupCampus.identityAccount",
+        placeholder: "setupCampus.identityAccountPlaceholder",
+        password: "setupCampus.identityPassword",
+        usernameRequired: "setupCampus.identityAccountRequired",
+        passwordRequired: "setupCampus.identityPasswordRequired",
+      } as const)
+    : ({
+        title: "setupCampus.account",
+        username: "setupCampus.account",
+        placeholder: "setupCampus.accountPlaceholder",
+        password: "setupCampus.password",
+        usernameRequired: "setupCampus.usernameRequired",
+        passwordRequired: "setupCampus.passwordRequired",
+      } as const);
+}
+
 export function SetupCampusVpn() {
   const t = useAppStore((state) => state.t);
   const config = useAppStore((state) => state.config);
@@ -132,7 +154,7 @@ export function SetupCampusVpn() {
   };
 
   const secretsPresent = envelope?.secretsPresent;
-  const passwordSaved = Boolean(secretsPresent?.[SECRET_KEYS.campusPassword]);
+  const passwordSavedFor = (current: DraftState) => Boolean(secretsPresent?.[campusPasswordKey(current)]);
   const totpSaved = Boolean(secretsPresent?.[SECRET_KEYS.campusTotp]);
   const sessionCached = draft ? Boolean(secretsPresent?.[campusSessionKey(draft)]) : false;
 
@@ -142,12 +164,13 @@ export function SetupCampusVpn() {
       if (!current.server.trim()) {
         errors.push(t("setupCampus.serverRequired"));
       }
-      if (current.protocol === "easyconnect") {
+      if (current.protocol !== "atrust") {
+        const text = accountText(current.protocol);
         if (!current.username.trim()) {
-          errors.push(t("setupCampus.usernameRequired"));
+          errors.push(t(text.usernameRequired));
         }
-        if (!passwordSaved && !current.password.trim()) {
-          errors.push(t("setupCampus.passwordRequired"));
+        if (!passwordSavedFor(current) && !current.password.trim()) {
+          errors.push(t(text.passwordRequired));
         }
       }
     }
@@ -170,8 +193,8 @@ export function SetupCampusVpn() {
     }
 
     const secrets: Record<string, string> = {};
-    if (next.managed && next.protocol === "easyconnect" && next.password.trim()) {
-      secrets[SECRET_KEYS.campusPassword] = next.password;
+    if (next.managed && next.protocol !== "atrust" && next.password.trim()) {
+      secrets[campusPasswordKey(next)] = next.password;
     }
     if (next.managed && next.protocol === "easyconnect" && next.totp.trim()) {
       secrets[SECRET_KEYS.campusTotp] = next.totp;
@@ -197,7 +220,7 @@ export function SetupCampusVpn() {
           serverIpOverride: next.serverIpOverride.trim() || null,
           socksPort: next.socksPort,
           managed: next.managed,
-          binaryPath: next.protocol === "atrust" ? null : next.binaryPath.trim() || null,
+          binaryPath: next.protocol === "easyconnect" ? next.binaryPath.trim() || null : null,
           autoDetectCampus: next.autoDetectCampus,
           skipWhenOnCampus: next.skipWhenOnCampus,
           proxyAll: next.proxyAll,
@@ -233,6 +256,10 @@ export function SetupCampusVpn() {
 
   if (!draft) return null;
   const atrust = draft.protocol === "atrust";
+  const motionpro = draft.protocol === "motionpro";
+  const easyconnect = draft.protocol === "easyconnect";
+  const passwordSaved = passwordSavedFor(draft);
+  const account = accountText(draft.protocol);
   const school = schoolOf(draft.server);
   const pingTarget = pingTargetOf(school, draft.probeTargets);
 
@@ -245,25 +272,32 @@ export function SetupCampusVpn() {
     void persist(nextPatch, { quietValidation: true });
   };
 
-  // 登录域、固定 IP 与端口都属于原来的网关，换学校时一并还原。
-  const changeSchool = (next: School) =>
+  // 账号、登录域、固定 IP 与端口都属于原来的学校，换学校时一并还原。
+  const changeSchool = (next: School) => {
+    const [protocol] = protocolsOf(next);
     applyGateway({
-      protocol: "atrust",
-      server: gatewayOf(next, "atrust"),
+      protocol,
+      server: gatewayOf(next, protocol),
       port: 443,
       loginDomain: "",
+      username: "",
       serverIpOverride: "",
       binaryPath: "",
     });
+  };
 
   const changeProtocol = (protocol: CampusVpnProtocol) => {
+    const byName = protocol !== "easyconnect";
     let gateway = protocolOf(draft.server) ? gatewayOf(school, protocol) : "";
-    // aTrust 不接受固定 IP，改用默认网关。
-    if (protocol === "atrust" && looksLikeIpLiteral(draft.server)) gateway = gatewayOf("fudan", protocol);
+    // 这两种协议按域名校验证书，不接受固定 IP，改用已知网关。
+    if (byName && looksLikeIpLiteral(draft.server)) {
+      gateway = gatewayOf(protocol === "motionpro" ? "tongji" : "fudan", protocol);
+    }
     applyGateway({
       protocol,
       server: gateway || draft.server,
-      binaryPath: protocol === "atrust" ? "" : draft.binaryPath,
+      serverIpOverride: byName ? "" : draft.serverIpOverride,
+      binaryPath: byName ? "" : draft.binaryPath,
     });
   };
 
@@ -287,20 +321,31 @@ export function SetupCampusVpn() {
     patchDraft({ probeTargets: [{ ...target, host }, ...others] });
   };
 
-  const protocolOptions = [
-    { value: "atrust", label: t("setupCampus.atrustProtocol") },
-    { value: "easyconnect", label: t("setupCampus.easyconnectProtocol") },
-  ].filter((option) => school !== "tongji" || option.value === "atrust" || !atrust);
+  const tongji = school === "tongji";
+  const protocolText: Record<CampusVpnProtocol, { label: MessageKey; hint: MessageKey }> = {
+    motionpro: { label: "setupCampus.motionproProtocol", hint: "setupCampus.motionproHint" },
+    atrust: tongji
+      ? { label: "setupCampus.atrustBackupProtocol", hint: "setupCampus.atrustBackupHint" }
+      : { label: "setupCampus.atrustProtocol", hint: "setupCampus.atrustHint" },
+    easyconnect: { label: "setupCampus.easyconnectProtocol", hint: "setupCampus.easyconnectHint" },
+  };
+  // 保留当前协议，避免旧设置在列表里消失。
+  const protocolOptions = [...new Set([...protocolsOf(school), draft.protocol])].map((value) => ({
+    value,
+    label: t(protocolText[value].label),
+  }));
+  const gatewayHint =
+    tongji && motionpro ? "setupCampus.gatewayHintTongji" : easyconnect ? undefined : "setupCampus.gatewayHint";
 
   const serverError =
     showValidation && draft.managed && !draft.server.trim() ? t("setupCampus.serverRequired") : undefined;
   const usernameError =
     showValidation && draft.managed && !atrust && !draft.username.trim()
-      ? t("setupCampus.usernameRequired")
+      ? t(account.usernameRequired)
       : undefined;
   const passwordError =
     showValidation && draft.managed && !atrust && !passwordSaved && !draft.password.trim()
-      ? t("setupCampus.passwordRequired")
+      ? t(account.passwordRequired)
       : undefined;
 
   return (
@@ -359,7 +404,7 @@ export function SetupCampusVpn() {
                 <>
                   <Field
                     label={t("setupCampus.protocol")}
-                    hint={t(atrust ? "setupCampus.atrustHint" : "setupCampus.easyconnectHint")}
+                    hint={t(protocolText[draft.protocol].hint)}
                   >
                     <Select
                       value={draft.protocol}
@@ -371,7 +416,7 @@ export function SetupCampusVpn() {
                     label={t("setupCampus.server")}
                     required
                     error={serverError}
-                    hint={atrust ? t("setupCampus.gatewayHint") : undefined}
+                    hint={gatewayHint ? t(gatewayHint) : undefined}
                     className="sm:col-span-2"
                   >
                     <TextInput
@@ -421,20 +466,20 @@ export function SetupCampusVpn() {
 
           {draft.managed && !atrust ? (
             <Card>
-              <CardHeader title={t("setupCampus.account")} icon={<KeyRound size={15} />} />
+              <CardHeader title={t(account.title)} icon={<KeyRound size={15} />} />
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label={t("setupCampus.account")} required error={usernameError}>
+                <Field label={t(account.username)} required error={usernameError}>
                   <TextInput
                     value={draft.username}
                     onChange={(event) => patchDraft({ username: event.target.value })}
                     onBlur={() => void persist(undefined, { quietValidation: true })}
-                    placeholder={t("setupCampus.accountPlaceholder")}
+                    placeholder={t(account.placeholder)}
                     autoComplete="username"
                     invalid={Boolean(usernameError)}
                   />
                 </Field>
                 <Field
-                  label={t("setupCampus.password")}
+                  label={t(account.password)}
                   required
                   error={passwordError}
                   hint={passwordSaved ? t("setupCampus.passwordSaved") : t("setupCampus.passwordPlaceholder")}
@@ -448,20 +493,25 @@ export function SetupCampusVpn() {
                     invalid={Boolean(passwordError)}
                   />
                 </Field>
-                <Field
-                  label={t("setupCampus.totp")}
-                  hint={totpSaved ? t("setupCampus.totpSaved") : t("setupCampus.totpHint")}
-                  className="sm:col-span-2"
-                >
-                  <PasswordInput
-                    value={draft.totp}
-                    onChange={(event) => patchDraft({ totp: event.target.value })}
-                    onBlur={() => void persist(undefined, { quietValidation: true })}
-                    placeholder={totpSaved ? "••••••••" : "JBSWY3DPEHPK3PXP"}
-                    className="font-mono text-[12px]"
-                  />
-                </Field>
+                {easyconnect ? (
+                  <Field
+                    label={t("setupCampus.totp")}
+                    hint={totpSaved ? t("setupCampus.totpSaved") : t("setupCampus.totpHint")}
+                    className="sm:col-span-2"
+                  >
+                    <PasswordInput
+                      value={draft.totp}
+                      onChange={(event) => patchDraft({ totp: event.target.value })}
+                      onBlur={() => void persist(undefined, { quietValidation: true })}
+                      placeholder={totpSaved ? "••••••••" : "JBSWY3DPEHPK3PXP"}
+                      className="font-mono text-[12px]"
+                    />
+                  </Field>
+                ) : null}
               </div>
+              {motionpro ? (
+                <p className="mt-4 text-[12px] leading-5 text-ink-soft">{t("setupCampus.motionproNotes")}</p>
+              ) : null}
             </Card>
           ) : null}
 
@@ -517,7 +567,8 @@ export function SetupCampusVpn() {
                       spellCheck={false}
                     />
                   </Field>
-                ) : (
+                ) : null}
+                {easyconnect ? (
                   <>
                     <Field
                       label={t("setupCampus.serverIpOptional")}
@@ -550,18 +601,18 @@ export function SetupCampusVpn() {
                       />
                     </Field>
                   </>
-                )}
+                ) : null}
               </div>
 
-              {atrust ? (
+              {!easyconnect ? (
                 <div className="mt-4 rounded-xl border border-line bg-card px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge tone="brand" icon={<ShieldCheck size={11} />}>
-                      {t("setupCampus.atrustBuiltinSidecar")}
+                      {t("setupCampus.builtinSidecar")}
                     </Badge>
                   </div>
                   <p className="mt-1.5 text-[11.5px] leading-5 text-ink-muted">
-                    {t("setupCampus.atrustBuiltinSidecarHint")}
+                    {t("setupCampus.builtinSidecarHint")}
                   </p>
                 </div>
               ) : (
@@ -595,7 +646,7 @@ export function SetupCampusVpn() {
 
           <CampusAdvancedCard
             draft={draft}
-            atrust={atrust}
+            protocol={draft.protocol}
             school={school}
             onPatch={patchDraft}
             onCommit={(patch) => void persist(patch, { quietValidation: true })}
@@ -620,7 +671,7 @@ export function SetupCampusVpn() {
 
         <div className="space-y-5">
           <CampusCard />
-          {draft.managed && !atrust ? (
+          {draft.managed && easyconnect ? (
             <Card>
               <CardHeader title={t("setupCampus.binaryStatus")} icon={<RadioTower size={15} />} />
               {detected ? (

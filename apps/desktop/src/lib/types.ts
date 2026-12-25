@@ -60,7 +60,7 @@ export interface CampusPortForward {
   remoteAddress: string;
 }
 
-export type CampusVpnProtocol = "easyconnect" | "atrust";
+export type CampusVpnProtocol = "easyconnect" | "atrust" | "motionpro";
 
 export type VpnAuthKind = "sms" | "totp" | "radius" | "device";
 

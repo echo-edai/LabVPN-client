@@ -6,8 +6,8 @@
  * 2. 让截图/自动化测试无需启动 Rust 侧；
  * 3. 前端所有命令都必须在这里有对应实现，保证接口契约清晰。
  */
-import { schoolOf } from "@/lib/campus";
-import { APP_VERSION, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
+import { gatewayOf, schoolOf } from "@/lib/campus";
+import { APP_VERSION, campusPasswordKey, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
 import type {
   AiDomainSeries,
   AiExposureData,
@@ -202,6 +202,8 @@ function defaultConfig(): AppConfig {
 let config = defaultConfig();
 let runningRouting = config.routing;
 let mockAtrustSessionCached = true;
+const mockSavedSecrets = new Set<string>([SECRET_KEYS.campusPassword, SECRET_KEYS.controllerSecret]);
+const mockTongjiPasswordKey = campusPasswordKey({ protocol: "motionpro", server: gatewayOf("tongji", "motionpro") });
 
 const fudanSignals: CampusStatus["signals"] = [
   { kind: "ipRange", name: "本地 IP 段", ok: true, weight: 80, detail: "10.188.1.10（en0）命中 10.188.0.0/16" },
@@ -374,7 +376,7 @@ const systemInfo = (): SystemInfo => ({
   helperRunning: true,
   helperVersion: APP_VERSION,
   defaultInterface: "en0",
-  wifiSsid: "fduwireless.1x",
+  wifiSsid: schoolOf(config.campusVpn.server) === "tongji" ? "home-wifi" : "fduwireless.1x",
   systemProxyEnabled: false,
   existingVpn: {
     binaryPath: "/Users/lab/LocalDocuments/fdu-connect/fdu-connect",
@@ -402,7 +404,12 @@ const validation = (): ValidationIssue[] => {
         issues.push({ field: "campusVpn.server", level: "error", message: "请填写 VPN 服务器地址" });
       }
     } else if (!config.campusVpn.username.trim()) {
-      issues.push({ field: "campusVpn.username", level: "error", message: "请填写上网账号" });
+      const motionpro = config.campusVpn.protocol === "motionpro";
+      issues.push({
+        field: "campusVpn.username",
+        level: "error",
+        message: motionpro ? "请填写统一身份认证账号" : "请填写上网账号",
+      });
     }
   }
   if (config.subscription.enabled && !config.subscription.url.trim()) {
@@ -420,10 +427,12 @@ const validation = (): ValidationIssue[] => {
 const envelope = (): ConfigEnvelope => ({
   config,
   secretsPresent: {
-    [SECRET_KEYS.campusPassword]: true,
-    [SECRET_KEYS.campusTotp]: false,
-    [SECRET_KEYS.sshPassword]: false,
-    [SECRET_KEYS.controllerSecret]: true,
+    ...Object.fromEntries(
+      [...Object.values(SECRET_KEYS), mockTongjiPasswordKey, campusPasswordKey(config.campusVpn)].map((key) => [
+        key,
+        mockSavedSecrets.has(key),
+      ]),
+    ),
     [campusSessionKey(config.campusVpn)]: mockAtrustSessionCached,
   },
   validation: validation(),
@@ -688,8 +697,10 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       const incoming = (args?.config ?? config) as AppConfig;
       config = { ...incoming };
       const secrets = (args?.secrets ?? {}) as Record<string, string>;
-      if (secrets[SECRET_KEYS.campusPassword]) {
-        pushLog("info", "config", "密钥已更新：campus_vpn.password");
+      for (const [key, value] of Object.entries(secrets)) {
+        if (!value) continue;
+        mockSavedSecrets.add(key);
+        pushLog("info", "config", `密钥已更新：${key}`);
       }
       pushLog("info", "config", "配置已保存");
       return envelope();
@@ -995,6 +1006,18 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       }
       if (config.campusVpn.protocol === "atrust") {
         mockAtrustSessionCached = true;
+      }
+      if (config.campusVpn.protocol === "motionpro") {
+        return {
+          ok: true,
+          message: "登录成功，SOCKS5 就绪 / Signed in and SOCKS5 is ready",
+          logLines: [
+            "SOCKS5 server listening on 127.0.0.1:11181",
+            "VPN client started",
+            "MotionPro tunnel ready: address 198.51.100.26",
+            "VPN protocol: motionpro",
+          ],
+        } satisfies VpnTestResult;
       }
       return {
         ok: true,

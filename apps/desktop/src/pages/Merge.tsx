@@ -33,6 +33,7 @@ import {
   Textarea,
   TextInput,
 } from "@/components/ui";
+import { PROTOCOL_LABELS } from "@/lib/campus";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
 import { mergeUniqueEntries, parseEntryList } from "@/lib/format";
@@ -249,7 +250,7 @@ export function Merge() {
             ok: vpnConfigured,
             detail: vpnConfigured
               ? config.campusVpn.managed
-                ? `${config.campusVpn.protocol === "atrust" ? "aTrust" : "EasyConnect"} · SOCKS :${config.campusVpn.socksPort}`
+                ? `${PROTOCOL_LABELS[config.campusVpn.protocol]} · SOCKS :${config.campusVpn.socksPort}`
                 : `SOCKS :${config.campusVpn.socksPort}`
               : t("common.notConfigured"),
             to: ROUTES.setupCampus,

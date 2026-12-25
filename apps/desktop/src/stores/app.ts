@@ -228,15 +228,18 @@ function handleValidatedEnvelope(
   envelope: ConfigEnvelope,
   get: () => AppStore,
   set: (partial: Partial<AppStore>) => void,
-  options?: { silent?: boolean },
+  options?: { silent?: boolean; secrets?: SecretUpdates },
 ): boolean {
   const nextFp = runtimeFingerprint(envelope.config);
-  const appliedFp = get().appliedRuntimeFingerprint;
   const running = Boolean(get().engine?.running);
+  // 密码不在配置里，运行中改了密码要单独标记为待应用。
+  const secretsChanged = running && Object.keys(options?.secrets ?? {}).length > 0;
+  const appliedFp = secretsChanged ? "secrets-changed" : get().appliedRuntimeFingerprint;
   set({
     ...envelopePatch(envelope, get().language),
     busy: null,
     saving: false,
+    appliedRuntimeFingerprint: appliedFp,
     needsApply: Boolean(running && appliedFp && nextFp && appliedFp !== nextFp),
   });
   const errors = envelope.validation.filter((issue) => issue.level === "error");
@@ -545,7 +548,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       set({ saving: true });
       try {
         const envelope = await api.saveConfig(withWireConfig(config), secrets);
-        return handleValidatedEnvelope(envelope, get, set, options);
+        return handleValidatedEnvelope(envelope, get, set, { ...options, secrets });
       } catch (error) {
         set({ saving: false, busy: null });
         get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
@@ -588,7 +591,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       });
       try {
         const envelope = await api.saveConfig(withWireConfig(normalizedConfig), options.secrets ?? {});
-        return handleValidatedEnvelope(envelope, get, set, { silent: options.silent ?? true });
+        return handleValidatedEnvelope(envelope, get, set, {
+          silent: options.silent ?? true,
+          secrets: options.secrets,
+        });
       } catch (error) {
         set({ saving: false });
         get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
@@ -608,7 +614,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "save" });
     try {
       const envelope = await api.importConfig(json, secrets);
-      return handleValidatedEnvelope(envelope, get, set);
+      return handleValidatedEnvelope(envelope, get, set, { secrets });
     } catch (error) {
       set({ busy: null });
       get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));

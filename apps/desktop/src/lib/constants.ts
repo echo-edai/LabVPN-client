@@ -1,5 +1,7 @@
 /** 前后端同源常量（代理组名/路由/密钥键）。 */
 
+import type { CampusVpnProtocol } from "@/lib/types";
+
 export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.3.0";
 
 export const GROUP = {
@@ -44,6 +46,13 @@ export const EVENTS = {
   traffic: "traffic://update",
   navigateSettings: "navigate://settings",
 } as const;
+
+/** 登录密码的键。MotionPro 按网关分开保存，不会把密码发给另一所学校。 */
+export function campusPasswordKey(campus: { protocol: CampusVpnProtocol; server: string }): string {
+  return campus.protocol === "motionpro"
+    ? `campus_vpn.motionpro:${campus.server.trim().toLowerCase()}`
+    : SECRET_KEYS.campusPassword;
+}
 
 export function campusSessionKey(campus: {
   server: string;

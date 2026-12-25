@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Button, Card, Field, Select, Switch, TextInput } from "@/components/ui";
 import { appliesTo, type School } from "@/lib/campus";
 import { cn } from "@/lib/cn";
-import type { CampusPortForward, PortForwardProtocol, ProbeTarget } from "@/lib/types";
+import type { CampusPortForward, CampusVpnProtocol, PortForwardProtocol, ProbeTarget } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
 export interface CampusAdvancedDraft {
@@ -19,19 +19,26 @@ export interface CampusAdvancedDraft {
 
 export function CampusAdvancedCard({
   draft,
-  atrust,
+  protocol,
   school,
   onPatch,
   onCommit,
 }: {
   draft: CampusAdvancedDraft;
-  atrust: boolean;
+  protocol: CampusVpnProtocol;
   school: School;
   onPatch: (patch: Partial<CampusAdvancedDraft>) => void;
   onCommit?: (patch?: Partial<CampusAdvancedDraft>) => void;
 }) {
   const t = useAppStore((state) => state.t);
   const [advanced, setAdvanced] = useState(false);
+  const extraDomainsHint = (
+    {
+      easyconnect: "setupCampus.extraDomainsHint",
+      atrust: "setupCampus.atrustDomainsHint",
+      motionpro: "setupCampus.motionproDomainsHint",
+    } as const
+  )[draft.managed ? protocol : "easyconnect"];
 
   const updateTarget = (index: number, patch: Partial<ProbeTarget>, commit = false) => {
     const nextTargets = draft.probeTargets.map((target, targetIndex) =>
@@ -56,7 +63,7 @@ export function CampusAdvancedCard({
         <div className="mt-4 space-y-4">
           <Field
             label={t("setupCampus.extraDomains")}
-            hint={t(atrust && draft.managed ? "setupCampus.atrustDomainsHint" : "setupCampus.extraDomainsHint")}
+            hint={t(extraDomainsHint)}
           >
             <TextInput
               value={draft.extraDomains}
@@ -243,7 +250,7 @@ export function CampusAdvancedCard({
               }}
               label={t("setupCampus.skipWhenOnCampus")}
             />
-            {draft.managed && !atrust ? (
+            {draft.managed && protocol === "easyconnect" ? (
               <Switch
                 checked={draft.proxyAll}
                 onChange={(proxyAll) => {

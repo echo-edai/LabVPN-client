@@ -48,14 +48,14 @@ export function TextInput({ className, invalid, ...rest }: TextInputProps) {
   return <input className={cn("input", invalid && "border-err focus:border-err", className)} {...rest} />;
 }
 
-export function PasswordInput({ className, ...rest }: TextInputProps) {
+export function PasswordInput({ className, invalid, ...rest }: TextInputProps) {
   const [visible, setVisible] = useState(false);
   const t = useAppStore((state) => state.t);
   return (
     <div className="relative">
       <input
         type={visible ? "text" : "password"}
-        className={cn("input pr-10", className)}
+        className={cn("input pr-10", invalid && "border-err focus:border-err", className)}
         autoComplete="off"
         {...rest}
       />
