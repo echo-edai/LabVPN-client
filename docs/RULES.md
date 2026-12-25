@@ -69,7 +69,7 @@
 
 - 校内服务器也会用 `192.168.0.0/16`、`172.16.0.0/12`，所以它排在 `LAN` 之前；本机所在子网仍然最先直连。
 - 公共后缀（如 `edu.cn`）、回环、组播和 Fake-IP 网段不采用。网关要求代理全部流量时只保留私网，公网照常分流。
-- 最多采用 4096 条。复用模式和 EasyConnect 拿不到这份资源，只用内置规则；缺少的地址可在「高级」补充。
+- 最多采用 4096 条。复用模式和 EasyConnect 拿不到这份资源，只用内置规则。缺少的域名在「高级 → 额外走校内的域名」补充；缺少的网段用自定义规则，如 `IP-CIDR,192.168.30.0/24,🎓 校内,no-resolve`，私有网段需勾选「自定义规则最高优先级」才能排到 `LAN` 之前。
 
 用随包的 mihomo v1.19.32 加载同济快照配置（`tests/fixtures/mihomo-tongji.yaml`）核对的命中结果，网关资源为示例数据：
 
@@ -171,8 +171,8 @@ fdu-connect 默认还会按 RVPN 自己的域名/网段规则决定“隧道 or 
 因此生成的 `fdu-connect` 配置默认 `proxy_all = true`（「校内 VPN → 高级 → 校园 VPN 默认路由」可关闭）：
 交给校内 VPN 的流量全部由 RVPN 隧道承载。该开关只影响 fdu-connect 内部的二次分流，不改变 mihomo 规则顺序。
 
-> **慢握手宽限**：捆绑的 fdu-connect 带 `robust-socks` 补丁（见
-> [`vendor/fdu-connect/PATCH.md`](../vendor/fdu-connect/PATCH.md)）。mihomo 对 SOCKS5
+> **慢握手宽限**：捆绑的 fdu-connect 带慢握手补丁（见
+> [`scripts/fdu-connect.patch`](../scripts/fdu-connect.patch)）。mihomo 对 SOCKS5
 > 拨号只等 5s，而 RVPN 用户态栈的 TCP 握手在丢包时可能超过 10s；补丁版在 2s 后先回
 > SOCKS5 成功，然后分段握手（每次 4s，失败即换新连接重试，总预算 20s），并把 gVisor 的
 > SYN 重传下限从 1s 降到 500ms。因此日志里不会再出现成片的
@@ -224,7 +224,7 @@ dns:
 ```yaml
 tun:
   enable: true
-  stack: mixed            # macOS/Linux 推荐 mixed；Windows 用 gvisor
+  stack: mixed            # 三个平台的默认值；异常时可改 gvisor
   auto-route: true
   auto-detect-interface: true
   dns-hijack: [any:53, tcp://any:53]

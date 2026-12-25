@@ -135,7 +135,7 @@ RVPN 的 TCP 握手在 fdu-connect 的用户态 gVisor 栈中完成，路径短�
 会退避重传且**没有超时、不可取消**；而 mihomo 对 SOCKS5 拨号只等 5s，于是「慢但能成功」的
 连接被记为 `context deadline exceeded`，并在 fdu-connect 侧留下半开连接与泄漏 goroutine。
 
-捆绑的 fdu-connect（源码见 [`vendor/fdu-connect/`](../vendor/fdu-connect/PATCH.md)）修复：
+捆绑的 fdu-connect（见 [`scripts/fdu-connect.patch`](../scripts/fdu-connect.patch)）修复：
 
 1. `stack.Stack.DialTCPContext` + `gonet.DialContextTCP`：握手可被上下文取消；
 2. SOCKS5 宽限应答 + 分段重试：2s（`socks_early_reply_ms`）内完成的连接保持严格 SOCKS5；
@@ -143,6 +143,17 @@ RVPN 的 TCP 握手在 fdu-connect 的用户态 gVisor 栈中完成，路径短�
    20s（`socks_connect_timeout`），期间 `Read/Write` 阻塞等待；gVisor 的 `TCPMinRTO`
    同时从 1s 降到 500ms；
 3. 这两个值由 `services/vpn.rs` 写入生成的 `config.toml`。
+
+### 4.7 aTrust 浏览器登录
+
+`services/vpn_auth.rs` + `services/login_window.rs` + `platform/webview2.rs`。主程序与托管的 fdu-connect 通过标准输入输出逐行通信：
+
+1. fdu-connect 输出 `LABVPN_AUTH {kind, loginUrl}`，主程序打开隐身登录窗口。窗口只能访问网关、登录页、两者所属学校的其他站点，以及微信 / 企业微信 / QQ 登录页。
+2. 认证完成后网关跳转到带一次性授权码的回调地址。授权码**只能兑换一次**，窗口不能访问它：主程序截留地址，写入 fdu-connect 的标准输入，由它兑换。
+3. WebView2 处理服务器重定向时，取消导航之前请求可能已经发出，授权码随之作废。Windows 因此先打开空白页，装好页面请求拦截再加载登录页；命中回调的请求在本机应答 204。
+4. 登录成功后 fdu-connect 输出 `LABVPN_SESSION`（会话，加密存本机，有效期内重连不弹窗）和 `LABVPN_ROUTES`（当前账号可用的域名与网段，生成 `CampusGateway` 规则，见 [RULES §3.1](RULES.md#31-按学校调整的校内规则)）。
+
+这三类输出的内容都不写入日志。第 3 步由 `tests/login_window.rs` 在 Windows CI 上用真实 WebView2 验证。
 
 ## 5. 配置模型（`labvpn-core/src/config.rs`）
 
@@ -306,7 +317,7 @@ AppConfig {
   负责聚合返回给「网络看板」。
 - 不含任何远端上报；AI 平台 IP 记录代表「该平台连接发生时实际暴露的出口 IP」。
 
-## macOS Network Extension（规划 v0.3.0）
+## macOS Network Extension（规划中）
 
 目标：在「系统设置 → VPN」中显示并控制 LabVPN（对齐 Shadowrocket 体验）。
 
@@ -318,7 +329,7 @@ AppConfig {
   实际分流仍由 helper 的 mihomo TUN 完成（PoC 快，需处理双 utun 路由与 entitlement 审核风险）。
 - **方案 B（完整）**：扩展内 `NEPacketTunnelProvider` 接管 packetFlow，转发给 mihomo / 内置代理核心
   （合规性最好，需重构 App ↔ NE ↔ 核心 IPC，预计 1–3 周）。
-- **跟踪**：GitHub issue #7 / milestone v0.3.0。
+- **跟踪**：GitHub issue #7。
 
 ## v0.1.20 生命周期与代理租约
 

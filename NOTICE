@@ -3,7 +3,7 @@
 LabVPN 本体以 **独立进程 + 配置文件** 的方式使用下列第三方项目，不进行静态链接。
 各组件版权归原作者所有，分发其二进制时须遵守对应许可证。
 
-> 例外：`fdu-connect` 为了适配桌面端 aTrust 统一身份认证与校园 VPN 慢握手宽限应答，
+> 例外：`fdu-connect` 为了适配桌面端 aTrust 统一身份认证（复旦、同济）、资源下发与校园 VPN 慢握手宽限应答，
 > 在上游 `AkiraSalvare/fdu-connect` 基线 commit `1cc606fb7a7655328a65eae678f9f9b6e22637bf` 上
 > 应用了本地补丁 [`scripts/fdu-connect.patch`](scripts/fdu-connect.patch)。**修改后的完整源码**
 > 随 Release 附件 `fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz` 提供（仓库亦保留补丁与构建脚本 `scripts/fetch-sidecars.mjs`），满足 AGPL-3.0 的 Corresponding Source 义务。
@@ -13,7 +13,7 @@ LabVPN 本体以 **独立进程 + 配置文件** 的方式使用下列第三方�
 | 组件 | 许可证 | 上游 | 用法 |
 |---|---|---|---|
 | mihomo (Clash.Meta) | GPL-3.0 | https://github.com/MetaCubeX/mihomo | 代理核心，通过 `scripts/fetch-sidecars.mjs` 下载官方 release |
-| fdu-connect | AGPL-3.0 | https://github.com/AkiraSalvare/fdu-connect | 复旦校内 RVPN 连接器（支持 aTrust / EasyConnect）；**已随安装包打包**（独立进程，基线 `1cc606fb7a7655328a65eae678f9f9b6e22637bf` + 本地补丁 `scripts/fdu-connect.patch`）。修改后完整源码随 Release `fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz` 提供，许可证随 App 提供 |
+| fdu-connect | AGPL-3.0 | https://github.com/AkiraSalvare/fdu-connect | 校内 VPN 连接器（支持 aTrust / EasyConnect，用于复旦与同济）；**已随安装包打包**（独立进程，基线 `1cc606fb7a7655328a65eae678f9f9b6e22637bf` + 本地补丁 `scripts/fdu-connect.patch`）。修改后完整源码随 Release `fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz` 提供，许可证随 App 提供 |
 | zju-connect | GPL-3.0 | https://github.com/Mythologyli/zju-connect | fdu-connect 的上游项目 |
 | EasierConnect | GPL-3.0 | https://github.com/lyc8503/EasierConnect | EasyConnect 协议逆向实现（zju-connect 前身） |
 
@@ -36,5 +36,5 @@ Zustand（MIT）、lucide-react（ISC）、React Router（MIT）等，详见各�
 
 ## 商标声明
 
-"复旦大学"、"FDU"、"EasyConnect"、"Sangfor" 等名称归其各自权利人所有。
-LabVPN 为非官方开源项目，与复旦大学及深信服科技无隶属关系。
+"复旦大学"、"FDU"、"同济大学"、"EasyConnect"、"aTrust"、"Sangfor" 等名称归其各自权利人所有。
+LabVPN 为非官方开源项目，与复旦大学、同济大学及深信服科技无隶属关系。

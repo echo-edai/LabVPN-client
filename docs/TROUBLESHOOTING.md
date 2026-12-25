@@ -10,16 +10,18 @@
 | 配置不完整 | 总览/向导会给出字段级错误（红色）；补齐后再连接 |
 | 端口被占用 | 设置 → 引擎 → 修改混合端口（默认 7897）或控制端口（9097） |
 | 核心缺失 | 日志出现「找不到 mihomo 核心」：重新安装或运行 `npm run sidecars` 后重启 |
-| helper 未就绪 | TUN 模式需要 helper；在设置页安装，或先使用系统代理模式 |
+| helper 未就绪 | TUN 模式需要 helper；macOS / Linux 在设置页安装，Windows 在连接时的授权窗口选「是」。也可以先使用系统代理模式 |
 | 订阅失效 | 订阅页点「刷新」；检查机场是否到期/流量用尽（订阅页显示） |
 
-## 2. 无法访问校内资源（10.x / *.fudan.edu.cn）
+## 2. 无法访问校内资源（10.x / *.fudan.edu.cn / *.tongji.edu.cn）
 
-1. 第 2 步「测试登录」必须成功（失败通常为账号密码错误、欠费、或需要 TOTP）。
+1. 「并行配置 → 校内 VPN」的登录测试必须成功。
 2. 确认当前为 **TUN 模式**：系统代理模式无法接管裸 IP 流量（例如 `ssh 10.x`、数据库客户端）。
-3. 检查分流组：总览「代理组」中 `🎓 校内` 应为 `🏫 FDU-RVPN`（校外）或 `DIRECT`（校内）。
+3. 检查分流组：总览「代理组」中 `🎓 校内` 应为 `🏫 校内 VPN`（校外）或 `DIRECT`（校内）。
 4. 若在校园网却仍走 VPN：总览点「重新检测」，或把网络位置设为「自动」。
 5. 若内网仍不通，检查是否与其他 TUN（Clash/Shadowrocket）冲突：先退出它们的 TUN 模式。
+6. aTrust 只能访问学校为你的账号开放的资源。能登录但个别校内地址打不开时，先向学校确认权限；
+   已有权限但没有走 VPN 的地址，按[用户指南](USER_GUIDE.md#校内-vpn)第 7 条补充。
 
 ### 2.1 校内网站「时好时坏」/ 旦挞等 App 部分功能打不开
 
@@ -41,11 +43,13 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
 
 | 日志关键字 | 原因 | 处理 |
 |---|---|---|
+| `invalid redirect url: data not found`（Windows） | v0.2.2 及更早版本的登录窗口会先用掉一次性授权码，网关随后拒绝登录 | 升级到 v0.3.0 |
+| `aTrust 网关拒绝了这次登录` | 授权码过期，或账号没有 VPN 权限 | 重新连接一次；多次出现时向学校确认账号的 VPN 权限 |
 | `SMS code verification failed` | 需要短信验证码 | 该场景需在手机端完成一次验证，或配置 TOTP |
 | `password` / `登录失败` | 账号或密码错误 | 重新填写密码；确认没有校园网欠费 |
-| `Initial FDU-Connect failed` | 网络不可达/服务器变更 | 检查服务器地址；尝试填写 `202.120.224.58` |
-| 超时 45s | 被其他代理劫持/防火墙 | 关闭其他 TUN；确认能直连 `202.120.224.58:443` |
-| `fdu-connect 可执行文件不存在` | 未安装/路径错误 | 第 2 步「自动检测」或手动指定路径（见 BUILD.md） |
+| `Initial FDU-Connect failed` | 网络不可达/服务器变更 | 检查服务器地址与学校选择是否正确 |
+| 超时 45s | 被其他代理劫持/防火墙 | 关闭其他 TUN；确认能直连 VPN 服务器的 443 端口 |
+| `fdu-connect 可执行文件不存在` | 安装不完整，或被安全软件隔离 | 重新安装；检查安全软件的隔离记录 |
 
 > 反复失败可能触发学校侧临时封禁；请间隔几分钟再试。
 
@@ -57,6 +61,7 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
   - 确认本机 IP 命中 `10.188.0.0/16` 或 `202.120.0.0/16`；
   - 第 2 步「高级」中增加可用内网探针（如 `10.176.52.2:443`）。
 - 在校外但显示「校内」：把网络位置设为「校外」，或检查是否有同名 SSID 热点。
+- 以上网段与探针属于复旦。同济没有内置依据，默认按校外处理；填写一个只有校内能 ping 通的地址后才会自动判断。
 - 手动强制优先于自动检测，适合演示/固定场景。
 
 ## 5. 订阅导入失败
@@ -71,11 +76,12 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
 
 | 现象 | 处理 |
 |---|---|
-| 设置页提示 helper 未安装 | 点「安装特权服务」，按系统弹窗授权 |
+| 设置页提示 helper 未安装 | macOS / Linux 点「安装特权服务」，按系统弹窗授权 |
+| Windows 报「未收到特权服务的响应 / No response from the updated helper」 | v0.2.2 及更早版本的安装按钮在 Windows 上没有真正启动服务，升级到 v0.3.0。新版若启动失败，会直接显示 `helper.log` 里的原因 |
 | 主程序已更新，设置里的特权服务还是旧版 | 主程序和系统特权服务独立更新。使用随附正确 helper 的新包，先断开 LabVPN，再到「设置 → 特权服务（TUN）」更新并确认管理员授权。完成后核对特权服务版本。 |
 | macOS 安装后仍不可用 | 检查 `/Library/LaunchDaemons/app.labvpn.helper.plist`；`launchctl print system/app.labvpn.helper` |
 | Linux 安装失败 | 需要 `pkexec`/`sudo`；AlmaLinux 可 `sudo dnf install -y polkit` |
-| Windows 每次启动都弹 UAC | 设计如此（无系统服务）；可选 `schtasks /RL HIGHEST` 自建开机任务 |
+| Windows 每次打开 LabVPN 后首次连接都弹管理员授权 | 设计如此：不安装系统服务，每次打开只授权一次。选「否」会改用系统代理，下次连接再询问；不需要 TUN 时在「设置」中关闭「启用 TUN 模式」 |
 | 开启 TUN 后无网络 | 关闭其他 TUN；尝试 TUN 协议栈切换为 `gvisor`；把 MTU 降到 1400 |
 | TUN 与公司 VPN 冲突 | 在设置中把公司 VPN 服务器加入「路由排除地址」 |
 | 裸 IP 不通（`ssh 10.x` 超时，网页/订阅却正常） | 先看 `helper.log` 是否有「TUN 自动路由缺失，已补回」——那是 helper 在自愈。若仍不通：重连一次；`route -n get 10.134.142.226` 应显示 `interface: utun*`（不是 `en0`）；紧急可 `sudo route -n add -net 10.0.0.0/8 -interface utunX` 后重试 |
@@ -205,7 +211,7 @@ macOS 上 `Start TUN listening error: ... add route: 1.0.0.0/8: file exists` 表
 - macOS 没有公开的 CLI/plist 可以直接创建 VPN 服务：`networksetup` 只能创建 PPPoE/VLAN/bond，
   `scutil --nc` 只能管理已存在的 NE VPN 配置，不能创建。
 
-如需在系统设置中出现 LabVPN，必须引入 Network Extension，属于 v0.3.0 计划（见 GitHub issue #7），
+如需在系统设置中出现 LabVPN，必须引入 Network Extension，尚在计划中（见 GitHub issue #7），
 前置条件是 Apple Developer Program 与 Network Extension entitlement。
 
 ## 订阅导入报 HTTP 403 / AUTH_FAIL（IP 鉴权机场）

@@ -59,7 +59,7 @@
 - 需求：像 Shadowrocket 一样在「系统设置 → VPN」出现并可被系统开关控制。
 - 技术结论：必须用 `NEPacketTunnelProvider`；`networksetup`/`scutil --nc` 都无法创建 VPN 服务。
 - 阻塞：Apple Developer Program（$99/年）+ Network Extension entitlement + Developer ID 签名/公证。
-- 跟踪：GitHub issue #7，milestone v0.3.0；方案（轻量控制面 / 完整 tunnel）见 `docs/ARCHITECTURE.md`。
+- 跟踪：GitHub issue #7；方案（轻量控制面 / 完整 tunnel）见 `docs/ARCHITECTURE.md`。
 - 需维护者确认：是否购买/已拥有 Apple Developer Program 账号。
 
 ### 5. 可选：正式签名 / 公证

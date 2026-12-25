@@ -7,7 +7,7 @@
 
 | 平台 | 依赖 |
 |---|---|
-| 通用 | Rust stable（1.85+）、Node.js 20+（推荐 22）、npm、Git |
+| 通用 | Rust stable（1.85+）、Node.js 20+（推荐 22）、npm、Git、Go 1.25.6+（编译 fdu-connect） |
 | macOS | Xcode Command Line Tools（`xcode-select --install`） |
 | Windows | Visual Studio Build Tools（C++ 桌面开发）、WebView2 Runtime（Win10/11 自带） |
 | Ubuntu 22.04+ | `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf` |
@@ -51,26 +51,22 @@ node scripts/fetch-sidecars.mjs --helper   # 同时编译并复制 labvpn-helper
 
 `scripts/fetch-sidecars.mjs` 会自动准备 fdu-connect：
 
-1. 若 `binaries/fdu-connect` 已存在 → 跳过（`--force` 可重建）；
-2. **优先**用 Go 1.24.x 编译 [`vendor/fdu-connect/`](../vendor/fdu-connect/PATCH.md)
-   （上游基线 `a904877f0eda0c7b1d7933ad6e80d5e8d3ffd584` + `robust-socks.patch`：
-   可取消握手 + SOCKS5 宽限应答）；
-3. 没有 Go 时回退：`FDU_CONNECT_BIN` → 本机已有安装 → 从上游固定 commit 克隆编译；
+1. 若 `binaries/fdu-connect` 的构建标识已是脚本里的 `FDU_BUILD_ID` → 跳过（`--force` 可重建）；
+2. 否则取上游固定 commit（`FDU_COMMIT`），应用 [`scripts/fdu-connect.patch`](../scripts/fdu-connect.patch)，
+   用 Go 1.25.6+ 编译，并核对 `--version` 输出的构建标识；
+3. 没有 Go 时保留 `binaries/` 里已有的文件，不会编译新版本。托管 aTrust 只接受带当前构建标识的内置版本；
 4. 最后写入 `binaries/fdu-connect`（Windows 为 `.exe`），随 App 一起打包。
 
-> 必须使用 **Go 1.24.x**：上游依赖 `sagernet/sing` 的 `net.errNoSuchInterface` linkname
-> 在 Go 1.25+ 已变化，链接会失败。
-
 ```bash
-# CI / 干净环境（有 Go）
+# 发布用：缺少 Go 或编译失败时直接报错，并生成源码归档
 node scripts/fetch-sidecars.mjs --require-fdu
-# 本机（使用已有 fdu-connect）
-FDU_CONNECT_BIN=~/LocalDocuments/fdu-connect/fdu-connect node scripts/fetch-sidecars.mjs
 ```
 
+修改 fdu-connect 时，改动写回 `scripts/fdu-connect.patch`，并同时更新脚本里的 `FDU_BUILD_ID`、
+主程序核对的构建标识，以及 NOTICE 里的附件名。
+
 **AGPL-3.0 合规**：fdu-connect 以独立进程打包，源码经本地补丁修改；修改后的**完整源码**
-随仓库提供于 `vendor/fdu-connect/`（`PATCH.md` + `robust-socks.patch`），许可证与 NOTICE
-随 App 位于 `Resources/licenses/`。
+作为 Release 附件 `fdu-connect-source-*.tar.gz` 发布，许可证与 NOTICE 随 App 位于 `Resources/licenses/`。
 
 ### 2.3 labvpn-helper（TUN 模式特权服务）
 
