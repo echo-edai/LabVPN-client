@@ -6,6 +6,7 @@
  * 2. 让截图/自动化测试无需启动 Rust 侧；
  * 3. 前端所有命令都必须在这里有对应实现，保证接口契约清晰。
  */
+import { schoolOf } from "@/lib/campus";
 import { APP_VERSION, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
 import type {
   AiDomainSeries,
@@ -202,20 +203,25 @@ let config = defaultConfig();
 let runningRouting = config.routing;
 let mockAtrustSessionCached = true;
 
-const campusStatus = (): CampusStatus => ({
-  onCampus: true,
-  confidence: 0.86,
-  checkedAt: now(),
-  interface: "en0",
-  manualOverride: null,
-  signals: [
-    { kind: "ipRange", name: "本地 IP 段", ok: true, weight: 80, detail: "10.188.1.10（en0）命中 10.188.0.0/16" },
-    { kind: "tcpProbe", name: "TCP 校内镜像站", ok: true, weight: 100, detail: "8ms；已绑定 en0" },
-    { kind: "dnsProbe", name: "DNS 校内 DNS(UDP)", ok: true, weight: 90, detail: "14ms（DNS 应答）；已绑定 en0" },
-    { kind: "tcpProbe", name: "TCP 校内 DNS(TCP)", ok: true, weight: 70, detail: "12ms；已绑定 en0" },
-    { kind: "tcpProbe", name: "TCP 校内应用服务", ok: false, weight: 50, detail: "1500ms（timed out）；已绑定 en0" },
-  ],
-});
+const fudanSignals: CampusStatus["signals"] = [
+  { kind: "ipRange", name: "本地 IP 段", ok: true, weight: 80, detail: "10.188.1.10（en0）命中 10.188.0.0/16" },
+  { kind: "tcpProbe", name: "TCP 校内镜像站", ok: true, weight: 100, detail: "8ms；已绑定 en0" },
+  { kind: "dnsProbe", name: "DNS 校内 DNS(UDP)", ok: true, weight: 90, detail: "14ms（DNS 应答）；已绑定 en0" },
+  { kind: "tcpProbe", name: "TCP 校内 DNS(TCP)", ok: true, weight: 70, detail: "12ms；已绑定 en0" },
+  { kind: "tcpProbe", name: "TCP 校内应用服务", ok: false, weight: 50, detail: "1500ms（timed out）；已绑定 en0" },
+];
+
+const campusStatus = (): CampusStatus => {
+  const tongji = schoolOf(config.campusVpn.server) === "tongji";
+  return {
+    onCampus: !tongji,
+    confidence: tongji ? 0 : 0.86,
+    checkedAt: now(),
+    interface: "en0",
+    manualOverride: null,
+    signals: tongji ? [] : fudanSignals,
+  };
+};
 
 let engine: EngineStatus = {
   state: "running",
@@ -396,7 +402,7 @@ const validation = (): ValidationIssue[] => {
         issues.push({ field: "campusVpn.server", level: "error", message: "请填写 VPN 服务器地址" });
       }
     } else if (!config.campusVpn.username.trim()) {
-      issues.push({ field: "campusVpn.username", level: "error", message: "请填写复旦上网账号" });
+      issues.push({ field: "campusVpn.username", level: "error", message: "请填写上网账号" });
     }
   }
   if (config.subscription.enabled && !config.subscription.url.trim()) {

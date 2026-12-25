@@ -1,6 +1,8 @@
 import { useState } from "react";
 
 import { Button, Card, Field, Select, Switch, TextInput } from "@/components/ui";
+import { appliesTo, type School } from "@/lib/campus";
+import { cn } from "@/lib/cn";
 import type { CampusPortForward, PortForwardProtocol, ProbeTarget } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
@@ -18,11 +20,13 @@ export interface CampusAdvancedDraft {
 export function CampusAdvancedCard({
   draft,
   atrust,
+  school,
   onPatch,
   onCommit,
 }: {
   draft: CampusAdvancedDraft;
   atrust: boolean;
+  school: School;
   onPatch: (patch: Partial<CampusAdvancedDraft>) => void;
   onCommit?: (patch?: Partial<CampusAdvancedDraft>) => void;
 }) {
@@ -140,8 +144,15 @@ export function CampusAdvancedCard({
           </div>
 
           <div className="space-y-2">
+            {school === "tongji" ? <p className="hint">{t("setupCampus.fudanTargetsUnused")}</p> : null}
             {draft.probeTargets.map((target, index) => (
-              <div key={index} className="grid grid-cols-[0.9fr_1.3fr_0.6fr_0.5fr_auto] items-center gap-2">
+              <div
+                key={index}
+                className={cn(
+                  "grid grid-cols-[0.9fr_1.3fr_0.6fr_0.5fr_auto] items-center gap-2",
+                  !appliesTo(school, target) && "opacity-50",
+                )}
+              >
                 <Select
                   value={target.protocol}
                   onChange={(event) =>
@@ -158,7 +169,7 @@ export function CampusAdvancedCard({
                   onChange={(event) => updateTarget(index, { host: event.target.value })}
                   onBlur={() => onCommit?.()}
                   className="font-mono text-[11.5px]"
-                  placeholder="10.176.52.2"
+                  placeholder={school === "fudan" ? "10.176.52.2" : undefined}
                 />
                 <TextInput
                   type="number"
@@ -232,7 +243,7 @@ export function CampusAdvancedCard({
               }}
               label={t("setupCampus.skipWhenOnCampus")}
             />
-            {draft.managed ? (
+            {draft.managed && !atrust ? (
               <Switch
                 checked={draft.proxyAll}
                 onChange={(proxyAll) => {

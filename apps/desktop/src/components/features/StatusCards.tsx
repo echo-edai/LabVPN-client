@@ -11,6 +11,7 @@ import {
 import { Link } from "react-router-dom";
 
 import { Badge, Button, Card, CardHeader, Progress, Row, StatusDot } from "@/components/ui";
+import { pingTargetOf, schoolOf } from "@/lib/campus";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
 import { formatBytes, relativeTime, trafficUsage } from "@/lib/format";
@@ -26,19 +27,23 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
 
   const onCampus = campus?.onCampus ?? false;
   const override = campus?.manualOverride ?? system?.campusOverride ?? null;
-  const pingHost =
-    config?.campusVpn.probeTargets.find((target) => target.protocol === "icmp")?.host ??
-    "10.134.140.1";
+  const pingHost = config
+    ? pingTargetOf(schoolOf(config.campusVpn.server), config.campusVpn.probeTargets)?.host
+    : undefined;
   const pingSignal = campus?.signals.find((signal) => signal.kind === "pingProbe");
   const matchedSignals = (campus?.signals ?? []).filter((signal) => signal.ok);
-  const basis = pingSignal?.ok
-    ? t("campusCard.pingReachable", { host: pingHost })
-    : matchedSignals.length > 0
-      ? matchedSignals
-          .slice(0, 2)
-          .map((signal) => `${signal.name}`)
-          .join(" · ")
-      : t("campusCard.pingUnreachable", { host: pingHost });
+  const missed = pingHost
+    ? t("campusCard.pingUnreachable", { host: pingHost })
+    : t(campus?.signals.length ? "campusCard.noMatchedSignals" : "campusCard.noTargets");
+  const basis =
+    pingSignal?.ok && pingHost
+      ? t("campusCard.pingReachable", { host: pingHost })
+      : matchedSignals.length > 0
+        ? matchedSignals
+            .slice(0, 2)
+            .map((signal) => `${signal.name}`)
+            .join(" · ")
+        : missed;
 
   return (
     <Card>
@@ -122,7 +127,7 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
                   </div>
                 </div>
               ))}
-            {compact && campus.signals.every((signal) => !signal.ok) ? (
+            {compact && campus.signals.length > 0 && campus.signals.every((signal) => !signal.ok) ? (
               <div className="text-[10.5px] text-ink-muted">{t("campusCard.noMatchedSignals")}</div>
             ) : null}
           </div>

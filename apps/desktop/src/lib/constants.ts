@@ -45,11 +45,6 @@ export const EVENTS = {
   navigateSettings: "navigate://settings",
 } as const;
 
-export const CAMPUS_GATEWAYS = {
-  atrust: "vpn.fudan.edu.cn",
-  easyconnect: "stuvpn.fudan.edu.cn",
-} as const;
-
 export function campusSessionKey(campus: {
   server: string;
   port: number;

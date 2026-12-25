@@ -29,7 +29,8 @@ import {
   Switch,
   TextInput,
 } from "@/components/ui";
-import { CAMPUS_GATEWAYS, campusSessionKey, ROUTES, SECRET_KEYS } from "@/lib/constants";
+import { gatewayOf, pingTargetOf, protocolOf, schoolOf, type School } from "@/lib/campus";
+import { campusSessionKey, ROUTES, SECRET_KEYS } from "@/lib/constants";
 import { mergeUniqueEntries, parseEntryList } from "@/lib/format";
 import type {
   AppConfig,
@@ -232,12 +233,49 @@ export function SetupCampusVpn() {
 
   if (!draft) return null;
   const atrust = draft.protocol === "atrust";
-  const pingHost =
-    draft.probeTargets.find((target) => target.protocol === "icmp")?.host ?? "10.134.140.1";
+  const school = schoolOf(draft.server);
+  const pingTarget = pingTargetOf(school, draft.probeTargets);
+
+  const applyGateway = (patch: Partial<DraftState>) => {
+    const nextPatch: Partial<DraftState> = { password: "", totp: "", ...patch };
+    patchDraft(nextPatch);
+    setDetected(null);
+    setTestResult(null);
+    setShowValidation(false);
+    void persist(nextPatch, { quietValidation: true });
+  };
+
+  // 登录域、固定 IP 与端口都属于原来的网关，换学校时一并还原。
+  const changeSchool = (next: School) =>
+    applyGateway({
+      protocol: "atrust",
+      server: gatewayOf(next, "atrust"),
+      port: 443,
+      loginDomain: "",
+      serverIpOverride: "",
+      binaryPath: "",
+    });
+
+  const changeProtocol = (protocol: CampusVpnProtocol) => {
+    let gateway = protocolOf(draft.server) ? gatewayOf(school, protocol) : "";
+    // aTrust 不接受固定 IP，改用默认网关。
+    if (protocol === "atrust" && looksLikeIpLiteral(draft.server)) gateway = gatewayOf("fudan", protocol);
+    applyGateway({
+      protocol,
+      server: gateway || draft.server,
+      binaryPath: protocol === "atrust" ? "" : draft.binaryPath,
+    });
+  };
+
+  // 已知网关只支持一种协议，填写后直接切换过去。
+  const commitServer = () => {
+    const protocol = protocolOf(draft.server);
+    if (protocol && protocol !== draft.protocol) changeProtocol(protocol);
+    else void persist(undefined, { quietValidation: true });
+  };
 
   const setPingHost = (host: string) => {
-    const existing = draft.probeTargets.find((target) => target.protocol === "icmp");
-    const target: ProbeTarget = existing ?? {
+    const target: ProbeTarget = pingTarget ?? {
       name: t("setupCampus.customProbeName"),
       host,
       port: 0,
@@ -245,9 +283,14 @@ export function SetupCampusVpn() {
       weight: 100,
       timeoutMs: 2000,
     };
-    const others = draft.probeTargets.filter((item) => item.protocol !== "icmp");
+    const others = draft.probeTargets.filter((item) => item !== pingTarget);
     patchDraft({ probeTargets: [{ ...target, host }, ...others] });
   };
+
+  const protocolOptions = [
+    { value: "atrust", label: t("setupCampus.atrustProtocol") },
+    { value: "easyconnect", label: t("setupCampus.easyconnectProtocol") },
+  ].filter((option) => school !== "tongji" || option.value === "atrust" || !atrust);
 
   const serverError =
     showValidation && draft.managed && !draft.server.trim() ? t("setupCampus.serverRequired") : undefined;
@@ -298,62 +341,53 @@ export function SetupCampusVpn() {
             </div>
           </Card>
 
-          {draft.managed ? (
-            <Card>
-              <CardHeader title={t("setupCampus.connection")} icon={<ShieldCheck size={15} />} />
-              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-                <Field
-                  label={t("setupCampus.protocol")}
-                  hint={t(atrust ? "setupCampus.atrustHint" : "setupCampus.easyconnectHint")}
-                >
-                  <Select
-                    value={draft.protocol}
-                    options={[
-                      { value: "atrust", label: t("setupCampus.atrustProtocol") },
-                      { value: "easyconnect", label: t("setupCampus.easyconnectProtocol") },
-                    ]}
-                    onChange={(event) => {
-                      const protocol = event.target.value as CampusVpnProtocol;
-                      const trimmedServer = draft.server.trim();
-                      const shouldReplaceServer =
-                        !trimmedServer ||
-                        trimmedServer === CAMPUS_GATEWAYS[draft.protocol] ||
-                        (protocol === "atrust" &&
-                          (trimmedServer.toLowerCase() === CAMPUS_GATEWAYS.easyconnect ||
-                            looksLikeIpLiteral(trimmedServer)));
-                      const nextPatch: Partial<DraftState> = {
-                        protocol,
-                        server: shouldReplaceServer ? CAMPUS_GATEWAYS[protocol] : draft.server,
-                        binaryPath: protocol === "atrust" ? "" : draft.binaryPath,
-                        password: "",
-                        totp: "",
-                      };
-                      patchDraft(nextPatch);
-                      setDetected(null);
-                      setTestResult(null);
-                      setShowValidation(false);
-                      void persist(nextPatch, { quietValidation: true });
-                    }}
-                  />
-                </Field>
-                <Field
-                  label={t("setupCampus.server")}
-                  required
-                  error={serverError}
-                  hint={atrust ? t("setupCampus.gatewayHint") : undefined}
-                >
-                  <TextInput
-                    value={draft.server}
-                    onChange={(event) => patchDraft({ server: event.target.value })}
-                    onBlur={() => void persist(undefined, { quietValidation: true })}
-                    placeholder={CAMPUS_GATEWAYS[draft.protocol]}
-                    invalid={Boolean(serverError)}
-                    className="font-mono text-[12px]"
-                  />
-                </Field>
-              </div>
-            </Card>
-          ) : null}
+          <Card>
+            <CardHeader title={t("setupCampus.connection")} icon={<ShieldCheck size={15} />} />
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+              <Field label={t("setupCampus.school")} hint={t("setupCampus.schoolHint")}>
+                <Select
+                  value={school}
+                  options={[
+                    { value: "fudan", label: t("setupCampus.schoolFudan") },
+                    { value: "tongji", label: t("setupCampus.schoolTongji") },
+                    { value: "other", label: t("setupCampus.schoolOther") },
+                  ]}
+                  onChange={(event) => changeSchool(event.target.value as School)}
+                />
+              </Field>
+              {draft.managed ? (
+                <>
+                  <Field
+                    label={t("setupCampus.protocol")}
+                    hint={t(atrust ? "setupCampus.atrustHint" : "setupCampus.easyconnectHint")}
+                  >
+                    <Select
+                      value={draft.protocol}
+                      options={protocolOptions}
+                      onChange={(event) => changeProtocol(event.target.value as CampusVpnProtocol)}
+                    />
+                  </Field>
+                  <Field
+                    label={t("setupCampus.server")}
+                    required
+                    error={serverError}
+                    hint={atrust ? t("setupCampus.gatewayHint") : undefined}
+                    className="sm:col-span-2"
+                  >
+                    <TextInput
+                      value={draft.server}
+                      onChange={(event) => patchDraft({ server: event.target.value })}
+                      onBlur={commitServer}
+                      placeholder={gatewayOf(school, draft.protocol) || "vpn.example.edu.cn"}
+                      spellCheck={false}
+                      invalid={Boolean(serverError)}
+                      className="font-mono text-[12px]"
+                    />
+                  </Field>
+                </>
+              ) : null}
+            </div>
+          </Card>
 
           {draft.managed && atrust ? (
             <Card>
@@ -442,12 +476,15 @@ export function SetupCampusVpn() {
                 </Badge>
               }
             />
-            <Field label={t("campusCard.pingTarget")} hint={t("campusCard.pingHint")}>
+            <Field
+              label={t("campusCard.pingTarget")}
+              hint={t(school === "tongji" ? "campusCard.pingHintTongji" : "campusCard.pingHint")}
+            >
               <TextInput
-                value={pingHost}
+                value={pingTarget?.host ?? ""}
                 onChange={(event) => setPingHost(event.target.value)}
                 onBlur={() => void persist(undefined, { quietValidation: true })}
-                placeholder="10.134.140.1"
+                placeholder={school === "tongji" ? undefined : "10.134.140.1"}
                 className="font-mono text-[12px]"
               />
             </Field>
@@ -559,6 +596,7 @@ export function SetupCampusVpn() {
           <CampusAdvancedCard
             draft={draft}
             atrust={atrust}
+            school={school}
             onPatch={patchDraft}
             onCommit={(patch) => void persist(patch, { quietValidation: true })}
           />
