@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use labvpn_core::config::CampusVpnConfig;
 use serde::Deserialize;
-use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Url, WebviewWindow};
 use tokio::sync::oneshot;
 
 use crate::error::{CmdResult, CommandError};
 use crate::events;
+
+use super::login_window::{self, Visit};
 
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) const BRIDGE_VERSION: &str = "-labvpn-a1";
@@ -239,55 +240,27 @@ fn open_login(
         .and_then(|value| Url::parse(value).ok())
         .filter(is_https)
         .ok_or_else(|| error("网关未返回有效的 HTTPS 登录页面 / The gateway did not provide a valid HTTPS login page"))?;
-    let login_origin = login.origin().ascii_serialization();
     let gateway_origin = gateway.origin().ascii_serialization();
-    let nav_gateway = gateway.clone();
-    let nav_gateway_origin = gateway_origin.clone();
-    let nav_login_origin = login_origin.clone();
-    let callback_slot = Arc::clone(slot);
-
-    let window_label = format!("campus-login-{id}");
-    let app_for_popup = app.clone();
-    let label_for_popup = window_label.clone();
-    let popup_gateway = gateway.clone();
-    let popup_slot = Arc::clone(slot);
-
-    let window = WebviewWindowBuilder::new(app, window_label, WebviewUrl::External(login))
-        .title("aTrust · LabVPN")
-        .inner_size(1040.0, 740.0)
-        .center()
-        .incognito(true)
-        .on_navigation(move |url| {
-            if valid_callback(url, &nav_gateway, kind) {
-                reply(&callback_slot, Some(url.as_str().to_string()));
-                return false;
+    let login_origin = login.origin().ascii_serialization();
+    let slot = Arc::clone(slot);
+    login_window::open(
+        app,
+        format!("campus-login-{id}"),
+        login,
+        move |url| {
+            if valid_callback(url, &gateway, kind) {
+                Visit::Callback
+            } else if is_allowed_auth_url(url, &gateway_origin, &login_origin) {
+                Visit::Allow
+            } else {
+                Visit::Deny
             }
-            is_allowed_auth_url(url, &nav_gateway_origin, &nav_login_origin)
-        })
-        .on_new_window(move |url, _features| {
-            if valid_callback(&url, &popup_gateway, kind) {
-                reply(&popup_slot, Some(url.as_str().to_string()));
-                return NewWindowResponse::Deny;
-            }
-            if is_allowed_auth_url(&url, &gateway_origin, &login_origin) {
-                if let Some(existing) = app_for_popup.get_webview_window(&label_for_popup) {
-                    let _ = existing.navigate(url);
-                }
-            }
-            NewWindowResponse::Deny
-        })
-        .build()
-        .map_err(|_| error("无法打开 aTrust 登录窗口 / Could not open the aTrust login window"))?;
-    let cancel_slot = Arc::clone(slot);
-    window.on_window_event(move |event| {
-        if matches!(
-            event,
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-        ) {
-            reply(&cancel_slot, None);
-        }
-    });
-    Ok(window)
+        },
+        move |callback| {
+            reply(&slot, callback);
+        },
+    )
+    .map_err(|_| error("无法打开 aTrust 登录窗口 / Could not open the aTrust login window"))
 }
 
 fn is_https(url: &Url) -> bool {

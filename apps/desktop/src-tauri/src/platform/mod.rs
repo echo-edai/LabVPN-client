@@ -7,7 +7,12 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
+mod webview2;
+#[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+pub use webview2::capture_page_requests;
 
 mod startup;
 pub use startup::{

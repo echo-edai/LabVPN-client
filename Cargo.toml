@@ -39,6 +39,9 @@ futures-util = "0.3.31"
 # 系统
 libc = "0.2.191"
 if-addrs = "0.13.4"
+# Windows：登录窗口请求拦截与 UAC 提权（版本与 Tauri 使用的一致）
+webview2-com = "0.39.1"
+windows = "0.62.2"
 # Tauri
 tauri = { version = "2.12.4", features = ["tray-icon"] }
 tauri-build = "2.7.3"
