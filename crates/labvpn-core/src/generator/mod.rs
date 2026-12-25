@@ -563,10 +563,16 @@ mod tests {
         }
     }
 
+    fn tongji_config() -> AppConfig {
+        let mut config = demo_config();
+        config.campus_vpn.protocol = crate::config::CampusVpnProtocol::MotionPro;
+        config.campus_vpn.server = defaults::TONGJI_VPN_SERVER.into();
+        config
+    }
+
     #[test]
     fn tongji_names_never_use_the_fudan_resolver() {
-        let mut config = demo_config();
-        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        let mut config = tongji_config();
         config.campus_vpn.custom_proxy_domains = vec!["lab.example.net".into()];
         let policy = |config: &AppConfig| {
             let generated = generate(config, &demo_context()).expect("generate");
@@ -580,8 +586,8 @@ mod tests {
             .keys()
             .filter_map(|key| key.as_str())
             .collect();
-        assert_eq!(hosts, ["iam.tongji.edu.cn", "vpn2.tongji.edu.cn"]);
-        assert_eq!(dns["vpn2.tongji.edu.cn"][0].as_str(), Some("223.5.5.5"));
+        assert_eq!(hosts, ["vpn.tongji.cn"]);
+        assert_eq!(dns["vpn.tongji.cn"][0].as_str(), Some("223.5.5.5"));
 
         // 用户填写了自己学校的 DNS 后才对校内域名生效，且不牵涉复旦域名。
         config.routing.dns.campus_dns = "192.0.2.53".into();
@@ -594,8 +600,7 @@ mod tests {
 
     #[test]
     fn gateway_routes_reach_the_generated_config() {
-        let mut config = demo_config();
-        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        let config = tongji_config();
         let mut ctx = demo_context();
         ctx.campus_routes = crate::campus::CampusRoutes {
             domains: vec![".tongji.edu.cn".into()],
@@ -722,15 +727,14 @@ mod tests {
 
     #[test]
     fn golden_snapshot_for_tongji() {
-        let mut config = demo_config();
-        config.campus_vpn.server = defaults::TONGJI_ATRUST_SERVER.into();
         let mut ctx = demo_context();
-        ctx.vpn_server_ips = vec!["202.120.188.205".into()];
+        ctx.vpn_server_ips = vec!["202.120.189.34".into()];
+        // 真实网关要求代理全部流量，这里只应留下校内域名与私网。
         ctx.campus_routes = CampusRoutes {
-            domains: vec![".tongji.edu.cn".into(), "lib.example.org".into()],
-            cidrs: vec!["192.168.30.0/24".into(), "202.120.188.9/32".into()],
+            domains: vec!["tongji.edu.cn".into()],
+            cidrs: vec!["0.0.0.0/0".into()],
         };
-        assert_snapshot("mihomo-tongji.yaml", &config, &ctx);
+        assert_snapshot("mihomo-tongji.yaml", &tongji_config(), &ctx);
     }
 
     #[test]

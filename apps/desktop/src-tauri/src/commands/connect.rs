@@ -38,6 +38,7 @@ pub async fn stop_engine(state: State<'_, AppState>) -> CmdResult<EngineStatus> 
 /// 重启连接。
 #[tauri::command]
 pub async fn restart_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
+    state.vpn.allow_sign_in();
     let result = match orchestrator::apply_config(state.inner()).await? {
         Some(result) => result,
         None => orchestrator::connect(state.inner()).await?,

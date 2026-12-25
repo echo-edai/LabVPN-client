@@ -22,8 +22,7 @@ dns:
   - '*.msftconnecttest.com'
   - '*.msftncsi.com'
   - +.localhost
-  - iam.tongji.edu.cn
-  - vpn2.tongji.edu.cn
+  - vpn.tongji.cn
   default-nameserver:
   - 223.5.5.5
   - 119.29.29.29
@@ -33,10 +32,7 @@ dns:
   proxy-server-nameserver:
   - 223.5.5.5
   nameserver-policy:
-    iam.tongji.edu.cn:
-    - 223.5.5.5
-    - 119.29.29.29
-    vpn2.tongji.edu.cn:
+    vpn.tongji.cn:
     - 223.5.5.5
     - 119.29.29.29
 tun:
@@ -48,7 +44,7 @@ tun:
   - any:53
   - tcp://any:53
   route-exclude-address:
-  - 202.120.188.205/32
+  - 202.120.189.34/32
   mtu: 1500
   strict-route: false
   inet6-address:
@@ -112,10 +108,10 @@ rule-providers:
     behavior: classical
     format: yaml
     payload:
-    - DOMAIN-SUFFIX,lib.example.org
     - DOMAIN-SUFFIX,tongji.edu.cn
-    - IP-CIDR,192.168.30.0/24
-    - IP-CIDR,202.120.188.9/32
+    - IP-CIDR,10.0.0.0/8
+    - IP-CIDR,172.16.0.0/12
+    - IP-CIDR,192.168.0.0/16
   ChinaDomainFallback:
     type: file
     behavior: classical
@@ -180,11 +176,10 @@ rule-providers:
     format: yaml
     path: ./rules/proxy-services.yaml
 rules:
-- DOMAIN,vpn2.tongji.edu.cn,DIRECT
-- IP-CIDR,202.120.188.205/32,DIRECT,no-resolve
+- DOMAIN,vpn.tongji.cn,DIRECT
+- IP-CIDR,202.120.189.34/32,DIRECT,no-resolve
 - PROCESS-NAME,fdu-connect,DIRECT
 - PROCESS-NAME,fdu-connect.exe,DIRECT
-- DOMAIN,iam.tongji.edu.cn,DIRECT
 - PROCESS-NAME,mihomo,DIRECT
 - PROCESS-NAME,mihomo.exe,DIRECT
 - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve

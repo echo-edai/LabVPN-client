@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use labvpn_core::config::AppConfig;
+use labvpn_core::config::{defaults, AppConfig, CampusVpnConfig, CampusVpnProtocol};
 
 use crate::dto::{ConfigEnvelope, SecretUpdates};
 use crate::error::{CmdResult, CommandError};
@@ -95,9 +95,16 @@ pub fn envelope(paths: &AppPaths, config: &AppConfig, secrets: &SecretStore) -> 
 
 /// 配置中引用到的全部密钥键。
 pub fn referenced_secret_keys(config: &AppConfig) -> Vec<String> {
+    let tongji = CampusVpnConfig {
+        protocol: CampusVpnProtocol::MotionPro,
+        server: defaults::TONGJI_VPN_SERVER.to_string(),
+        ..Default::default()
+    };
     let mut keys = vec![
         config.engine.controller_secret_ref.clone(),
         crate::services::vpn::session_key(&config.campus_vpn),
+        config.campus_vpn.password_key(),
+        tongji.password_key(),
     ];
     if let Some(key) = &config.campus_vpn.password_ref {
         keys.push(key.clone());
@@ -153,6 +160,30 @@ mod tests {
         let expected = crate::services::vpn::session_key(&config.campus_vpn);
         let keys = referenced_secret_keys(&config);
         assert!(keys.contains(&expected));
+    }
+
+    #[test]
+    fn referenced_secret_keys_cover_the_password_of_each_protocol() {
+        use labvpn_core::config::secret_keys;
+        let mut config = AppConfig::default();
+        // 还没切换学校时，界面也要知道同济的密码是否已保存。
+        let expected = [
+            "campus_vpn.motionpro:vpn.tongji.cn",
+            secret_keys::CAMPUS_PASSWORD,
+        ];
+        let keys = referenced_secret_keys(&config);
+        for key in expected {
+            assert!(keys.iter().any(|item| item == key), "{key}");
+        }
+        config.campus_vpn.protocol = CampusVpnProtocol::MotionPro;
+        config.campus_vpn.server = "vpn.example.edu".into();
+        let keys = referenced_secret_keys(&config);
+        for key in expected
+            .into_iter()
+            .chain(["campus_vpn.motionpro:vpn.example.edu"])
+        {
+            assert!(keys.iter().any(|item| item == key), "{key}");
+        }
     }
 
     #[test]

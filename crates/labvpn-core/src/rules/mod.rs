@@ -776,7 +776,7 @@ fn push_unique(rules: &mut Vec<String>, rule: String) {
 mod tests {
     use super::*;
     use crate::campus::CampusRoutes;
-    use crate::config::{defaults, AppConfig};
+    use crate::config::{defaults, AppConfig, CampusVpnProtocol};
 
     fn base_config() -> AppConfig {
         let mut config = AppConfig::default();
@@ -824,38 +824,51 @@ mod tests {
 
     #[test]
     fn tongji_uses_its_own_campus_rules_instead_of_fudan_sets() {
-        let mut config = base_config();
-        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
-        config.campus_vpn.custom_proxy_domains = vec!["lab.example.net".into()];
-        let mut ctx = context();
-        ctx.vpn_server_host = "vpn2.tongji.edu.cn".into();
-        let plan = build(&config, &ctx);
-        for name in [FDU_IP, FDU_DOMAIN] {
-            assert!(!plan.rules.iter().any(|rule| rule.contains(name)));
-            assert!(!plan.providers.iter().any(|provider| provider.name == name));
-        }
-        let campus = names::GROUP_CAMPUS;
-        for rule in [
-            format!("DOMAIN-SUFFIX,tongji.edu.cn,{campus}"),
-            format!("IP-CIDR,10.0.0.0/8,{campus}"),
-            format!("DOMAIN-SUFFIX,lab.example.net,{campus}"),
+        // 登录要用到的地址始终直连，重连时不会绕回尚未建立的隧道。
+        for (protocol, direct) in [
+            (CampusVpnProtocol::MotionPro, vec!["vpn.tongji.cn"]),
+            (
+                CampusVpnProtocol::ATrust,
+                vec!["vpn2.tongji.edu.cn", "iam.tongji.edu.cn"],
+            ),
         ] {
-            // 必须早于国内直连规则，否则 .cn 会先被判为直连。
-            assert!(position(&plan, &rule) < position(&plan, "DOMAIN-SUFFIX,cn,"));
-        }
-        // 网关与统一认证始终直连，重连时不会绕回尚未建立的隧道。
-        for host in ["vpn2.tongji.edu.cn", "iam.tongji.edu.cn"] {
-            assert!(
-                position(&plan, &format!("DOMAIN,{host},DIRECT"))
-                    < position(&plan, "DOMAIN-SUFFIX,tongji.edu.cn,")
-            );
+            let mut config = base_config();
+            config.campus_vpn.protocol = protocol;
+            config.campus_vpn.server = direct[0].into();
+            config.campus_vpn.custom_proxy_domains = vec!["lab.example.net".into()];
+            let mut ctx = context();
+            ctx.vpn_server_host = direct[0].into();
+            let plan = build(&config, &ctx);
+            for name in [FDU_IP, FDU_DOMAIN] {
+                assert!(!plan.rules.iter().any(|rule| rule.contains(name)));
+                assert!(!plan.providers.iter().any(|provider| provider.name == name));
+            }
+            let campus = names::GROUP_CAMPUS;
+            for rule in [
+                format!("DOMAIN-SUFFIX,tongji.edu.cn,{campus}"),
+                format!("IP-CIDR,10.0.0.0/8,{campus}"),
+                format!("DOMAIN-SUFFIX,lab.example.net,{campus}"),
+            ] {
+                // 必须早于国内直连规则，否则 .cn 会先被判为直连。
+                assert!(position(&plan, &rule) < position(&plan, "DOMAIN-SUFFIX,cn,"));
+            }
+            for host in direct {
+                assert!(
+                    position(&plan, &format!("DOMAIN,{host},DIRECT"))
+                        < position(&plan, "DOMAIN-SUFFIX,tongji.edu.cn,")
+                );
+            }
         }
     }
 
     #[test]
     fn gateway_routes_beat_private_ranges_but_not_the_local_network() {
-        for server in ["vpn2.tongji.edu.cn", "atrust.example.edu"] {
+        for (protocol, server) in [
+            (CampusVpnProtocol::MotionPro, "vpn.tongji.cn"),
+            (CampusVpnProtocol::ATrust, "atrust.example.edu"),
+        ] {
             let mut config = base_config();
+            config.campus_vpn.protocol = protocol;
             config.campus_vpn.server = server.into();
             let mut ctx = context();
             ctx.vpn_server_host = server.into();

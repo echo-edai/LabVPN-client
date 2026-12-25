@@ -14,7 +14,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::util;
 
 /// 当前配置版本，结构变更时 +1 并在 [`AppConfig::migrate`] 中补迁移。
-pub const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 
 /// 默认参数（与 demand.md §9 保持一致）。
 pub mod defaults {
@@ -32,12 +32,14 @@ pub mod defaults {
     pub const ATRUST_IDP: &str = "id.fudan.edu.cn";
     /// 复旦 UIS 登录入口。
     pub const FUDAN_UIS: &str = "uis.fudan.edu.cn";
-    /// 同济 aTrust VPN 服务器
+    /// 同济 VPN 服务器（MotionPro）
+    pub const TONGJI_VPN_SERVER: &str = "vpn.tongji.cn";
+    /// 同济 aTrust 服务器，只接受另外开通过的账号
     pub const TONGJI_ATRUST_SERVER: &str = "vpn2.tongji.edu.cn";
     /// 同济统一身份认证。
     pub const TONGJI_IDP: &str = "iam.tongji.edu.cn";
-    /// 已知 aTrust 公网网关使用的直连解析器。
-    pub const ATRUST_PUBLIC_DNS: &str = "223.5.5.5";
+    /// 解析已知公网网关时使用的直连解析器。
+    pub const GATEWAY_PUBLIC_DNS: &str = "223.5.5.5";
     /// 校内 VPN 端口
     pub const VPN_PORT: u16 = 443;
     /// 复旦校内 DNS
@@ -387,6 +389,24 @@ pub enum CampusVpnProtocol {
     EasyConnect,
     /// 新版零信任 VPN，使用浏览器认证。
     ATrust,
+    /// Array Networks SSL VPN，官方客户端为 MotionPro，使用账号密码。
+    MotionPro,
+}
+
+impl CampusVpnProtocol {
+    /// 界面和提示中使用的名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EasyConnect => "EasyConnect",
+            Self::ATrust => "aTrust",
+            Self::MotionPro => "MotionPro",
+        }
+    }
+
+    /// 是否依赖内置连接程序：它按域名校验网关证书、上报校内资源，并自行维持会话。
+    pub fn is_bridged(self) -> bool {
+        matches!(self, Self::ATrust | Self::MotionPro)
+    }
 }
 
 /// fdu-connect 端口转发配置。
@@ -1214,10 +1234,15 @@ impl AppConfig {
             return;
         }
         if vpn.managed {
-            if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.username.trim().is_empty() {
+            // aTrust 在浏览器窗口中登录，不需要账号。
+            if vpn.protocol != CampusVpnProtocol::ATrust && vpn.username.trim().is_empty() {
                 issues.push(ValidationIssue::error(
                     "campusVpn.username",
-                    "请填写上网账号",
+                    if vpn.protocol == CampusVpnProtocol::MotionPro {
+                        "请填写统一身份认证账号"
+                    } else {
+                        "请填写上网账号"
+                    },
                 ));
             }
             if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.password_ref.is_none() {
@@ -1232,10 +1257,11 @@ impl AppConfig {
                     "校内 VPN 服务器地址不能为空",
                 ));
             }
-            if vpn.protocol == CampusVpnProtocol::ATrust && !vpn.atrust_gateway_valid() {
+            if vpn.protocol.is_bridged() && !vpn.gateway_host_valid() {
+                let name = vpn.protocol.label();
                 issues.push(ValidationIssue::error(
                     "campusVpn.server",
-                    "aTrust 需要网关域名和有效端口 / aTrust requires a gateway hostname and valid port",
+                    format!("{name} 需要网关域名和有效端口 / {name} requires a gateway hostname and valid port"),
                 ));
             }
         }
@@ -1438,7 +1464,7 @@ impl AppConfig {
                 "配置版本 {version} 高于当前程序支持的 {CONFIG_VERSION}，请升级 LabVPN"
             )));
         }
-        if version < CONFIG_VERSION {
+        if version < 3 {
             // 已保存的账号和网关继续使用旧协议，即使之前采用了非默认域名。
             if value.get("campusVpn").is_none() {
                 value["campusVpn"] = serde_json::json!({});
@@ -1453,6 +1479,9 @@ impl AppConfig {
             }
         }
         let mut config: AppConfig = serde_json::from_value(value)?;
+        if version < 4 {
+            config.campus_vpn.leave_tongji_atrust();
+        }
         config.version = CONFIG_VERSION;
         config.ensure_new_defaults();
         if !config.ui.setup_completed && config.has_configured_service() {
@@ -1498,8 +1527,8 @@ impl AppConfig {
 }
 
 impl CampusVpnConfig {
-    /// aTrust 保留网关域名，以校验证书和认证回调。
-    pub fn atrust_gateway_valid(&self) -> bool {
+    /// 网关是否以域名填写：证书和认证回调都按域名校验。
+    pub fn gateway_host_valid(&self) -> bool {
         let host = self.server.trim();
         self.port != 0
             && !host.starts_with("*.")
@@ -1514,22 +1543,56 @@ impl CampusVpnConfig {
         School::from_server(&self.server)
     }
 
-    fn managed_atrust(&self) -> bool {
-        self.enabled && self.managed && self.protocol == CampusVpnProtocol::ATrust
+    /// 登录密码在密钥库中的键。
+    ///
+    /// MotionPro 按网关分开保存：换学校后不会把原来的密码发给另一所学校。
+    pub fn password_key(&self) -> String {
+        if self.protocol == CampusVpnProtocol::MotionPro {
+            let server = self.server.trim().to_ascii_lowercase();
+            return format!("campus_vpn.motionpro:{server}");
+        }
+        self.password_ref
+            .clone()
+            .unwrap_or_else(|| secret_keys::CAMPUS_PASSWORD.to_string())
+    }
+
+    /// 同济的 aTrust 不接受普通账号，0.3.0 保存的设置改用学校公布的 MotionPro 网关。
+    fn leave_tongji_atrust(&mut self) {
+        let server = self.server.trim();
+        if !self.managed
+            || self.protocol != CampusVpnProtocol::ATrust
+            || !server.eq_ignore_ascii_case(defaults::TONGJI_ATRUST_SERVER)
+        {
+            return;
+        }
+        self.protocol = CampusVpnProtocol::MotionPro;
+        self.server = defaults::TONGJI_VPN_SERVER.to_string();
+        self.port = defaults::VPN_PORT;
+        self.server_ip_override = None;
+        // aTrust 不使用账号，留下的可能属于之前的学校。
+        self.username.clear();
+    }
+
+    fn managed_bridge(&self) -> bool {
+        self.enabled && self.managed && self.protocol.is_bridged()
     }
 
     /// 是否按网关下发的资源分流。复旦使用内置规则集；复用模式拿不到网关资源。
     pub fn uses_gateway_routes(&self) -> bool {
-        self.managed_atrust() && self.school() != School::Fudan
+        self.managed_bridge() && self.school() != School::Fudan
     }
 
     /// 解析托管网关时使用的公共 DNS，`None` 表示沿用系统解析。
     pub fn gateway_dns(&self) -> Option<&'static str> {
         let server = self.server.trim();
-        let known = [defaults::ATRUST_SERVER, defaults::TONGJI_ATRUST_SERVER]
-            .iter()
-            .any(|host| server.eq_ignore_ascii_case(host));
-        (self.managed_atrust() && known).then_some(defaults::ATRUST_PUBLIC_DNS)
+        let known = [
+            defaults::ATRUST_SERVER,
+            defaults::TONGJI_VPN_SERVER,
+            defaults::TONGJI_ATRUST_SERVER,
+        ]
+        .iter()
+        .any(|host| server.eq_ignore_ascii_case(host));
+        (self.managed_bridge() && known).then_some(defaults::GATEWAY_PUBLIC_DNS)
     }
 
     /// 适用于当前学校的探测目标。
@@ -1572,8 +1635,8 @@ impl CampusVpnConfig {
                 defaults::VPN_SERVER,
                 defaults::ATRUST_SERVER,
             ],
-            School::Tongji => &[defaults::TONGJI_IDP],
-            School::Other => &[],
+            School::Tongji if self.protocol == CampusVpnProtocol::ATrust => &[defaults::TONGJI_IDP],
+            School::Tongji | School::Other => &[],
         };
         hosts.extend(sign_in.iter().map(|host| host.to_string()));
         hosts.sort();
@@ -1703,6 +1766,15 @@ mod tests {
 
     fn tongji_vpn() -> CampusVpnConfig {
         CampusVpnConfig {
+            protocol: CampusVpnProtocol::MotionPro,
+            server: "vpn.tongji.cn".into(),
+            username: "2150000".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tongji_atrust() -> CampusVpnConfig {
+        CampusVpnConfig {
             server: "vpn2.tongji.edu.cn".into(),
             ..Default::default()
         }
@@ -1710,23 +1782,68 @@ mod tests {
 
     #[test]
     fn tongji_gateway_keeps_its_own_sign_in_hosts_direct() {
-        let vpn = tongji_vpn();
-        assert_eq!(vpn.school(), School::Tongji);
-        assert_eq!(
-            vpn.control_hosts(),
-            vec!["iam.tongji.edu.cn", "vpn2.tongji.edu.cn"]
-        );
-        let config = AppConfig {
-            campus_vpn: vpn,
-            ..Default::default()
-        };
-        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        for (vpn, hosts) in [
+            // MotionPro 直接向网关提交账号密码，统一认证网站照常走隧道。
+            (tongji_vpn(), vec!["vpn.tongji.cn"]),
+            (
+                tongji_atrust(),
+                vec!["iam.tongji.edu.cn", "vpn2.tongji.edu.cn"],
+            ),
+        ] {
+            assert_eq!(vpn.school(), School::Tongji);
+            assert_eq!(vpn.control_hosts(), hosts);
+            let config = AppConfig {
+                campus_vpn: vpn,
+                ..Default::default()
+            };
+            assert!(config.errors().is_empty(), "{:?}", config.errors());
+        }
     }
 
     #[test]
-    fn gateway_routes_apply_to_managed_atrust_outside_fudan() {
-        assert!(!CampusVpnConfig::default().uses_gateway_routes());
+    fn motionpro_needs_an_account_and_a_gateway_name() {
+        let fields = |vpn: CampusVpnConfig| -> Vec<String> {
+            let config = AppConfig {
+                campus_vpn: vpn,
+                ..Default::default()
+            };
+            config
+                .errors()
+                .into_iter()
+                .map(|issue| issue.field)
+                .collect()
+        };
         let mut vpn = tongji_vpn();
+        vpn.username = " ".into();
+        assert_eq!(fields(vpn), ["campusVpn.username"]);
+        // 证书按域名校验，不能填 IP。
+        for (server, port) in [("", 443), ("202.120.189.34", 443), ("vpn.tongji.cn", 0)] {
+            let mut vpn = tongji_vpn();
+            vpn.server = server.into();
+            vpn.port = port;
+            assert_eq!(fields(vpn), ["campusVpn.server"], "{server}:{port}");
+        }
+    }
+
+    #[test]
+    fn a_password_is_only_used_for_the_gateway_it_was_saved_for() {
+        let mut vpn = tongji_vpn();
+        vpn.server = " VPN.Tongji.cn ".into();
+        assert_eq!(vpn.password_key(), "campus_vpn.motionpro:vpn.tongji.cn");
+        vpn.server = "vpn.example.edu".into();
+        assert_eq!(vpn.password_key(), "campus_vpn.motionpro:vpn.example.edu");
+        // 旧版协议沿用原来的键，已保存的密码继续有效。
+        vpn.protocol = CampusVpnProtocol::EasyConnect;
+        assert_eq!(vpn.password_key(), secret_keys::CAMPUS_PASSWORD);
+        vpn.password_ref = Some("custom".into());
+        assert_eq!(vpn.password_key(), "custom");
+    }
+
+    #[test]
+    fn gateway_routes_apply_to_bridged_gateways_outside_fudan() {
+        assert!(!CampusVpnConfig::default().uses_gateway_routes());
+        assert!(tongji_vpn().uses_gateway_routes());
+        let mut vpn = tongji_atrust();
         assert!(vpn.uses_gateway_routes());
         vpn.server = "atrust.shu.edu.cn".into();
         assert!(vpn.uses_gateway_routes());
@@ -1741,11 +1858,16 @@ mod tests {
     }
 
     #[test]
-    fn known_atrust_gateways_are_resolved_with_public_dns() {
+    fn known_gateways_are_resolved_with_public_dns() {
+        for vpn in [CampusVpnConfig::default(), tongji_vpn(), tongji_atrust()] {
+            assert_eq!(
+                vpn.gateway_dns(),
+                Some(defaults::GATEWAY_PUBLIC_DNS),
+                "{}",
+                vpn.server
+            );
+        }
         let mut vpn = CampusVpnConfig::default();
-        assert_eq!(vpn.gateway_dns(), Some(defaults::ATRUST_PUBLIC_DNS));
-        vpn.server = "vpn2.tongji.edu.cn".into();
-        assert_eq!(vpn.gateway_dns(), Some(defaults::ATRUST_PUBLIC_DNS));
         // 未单独核对过的网关沿用系统解析，其域名可能只在内网可见。
         for server in ["vpn.example.test", "other.fudan.edu.cn"] {
             vpn.server = server.into();
@@ -1754,6 +1876,66 @@ mod tests {
         vpn.server = defaults::ATRUST_SERVER.into();
         vpn.managed = false;
         assert_eq!(vpn.gateway_dns(), None);
+    }
+
+    /// 0.3.0 保存的同济配置。
+    fn tongji_config_v3() -> serde_json::Value {
+        let mut value = serde_json::to_value(AppConfig {
+            campus_vpn: CampusVpnConfig {
+                server: " VPN2.tongji.edu.cn".into(),
+                port: 4433,
+                username: "21300000000".into(),
+                server_ip_override: Some("202.120.188.205".into()),
+                custom_proxy_domains: vec!["lab.example.net".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .expect("serialize");
+        value["version"] = serde_json::json!(3);
+        value
+    }
+
+    #[test]
+    fn saved_tongji_atrust_settings_move_to_motionpro() {
+        let vpn = AppConfig::migrate_json(tongji_config_v3())
+            .expect("migrate")
+            .campus_vpn;
+        assert_eq!(vpn.protocol, CampusVpnProtocol::MotionPro);
+        assert_eq!((vpn.server.as_str(), vpn.port), ("vpn.tongji.cn", 443));
+        assert_eq!(vpn.server_ip_override, None);
+        // aTrust 不使用账号，留下的可能是另一所学校的，不能提交给新网关。
+        assert_eq!(vpn.username, "");
+        assert_eq!(vpn.custom_proxy_domains, ["lab.example.net"]);
+    }
+
+    #[test]
+    fn only_managed_tongji_atrust_settings_are_moved() {
+        let untouched = |value: serde_json::Value| {
+            let before = value["campusVpn"].clone();
+            let after = AppConfig::migrate_json(value).expect("migrate").campus_vpn;
+            assert_eq!(serde_json::to_value(after).unwrap(), before);
+        };
+        // 用户在新版本里重新选回 aTrust。
+        let mut value = tongji_config_v3();
+        value["version"] = serde_json::json!(CONFIG_VERSION);
+        untouched(value);
+        // 复用模式下网关由用户自己的客户端决定。
+        let mut value = tongji_config_v3();
+        value["campusVpn"]["managed"] = serde_json::json!(false);
+        untouched(value);
+        for server in ["vpn.fudan.edu.cn", "atrust.example.edu"] {
+            let mut value = tongji_config_v3();
+            value["campusVpn"]["server"] = serde_json::json!(server);
+            untouched(value);
+        }
+    }
+
+    #[test]
+    fn a_version_3_file_without_a_protocol_keeps_the_default() {
+        let json = serde_json::json!({"version": 3, "campusVpn": {"username": "u"}});
+        let migrated = AppConfig::migrate_json(json).expect("migrate");
+        assert_eq!(migrated.campus_vpn.protocol, CampusVpnProtocol::ATrust);
     }
 
     #[test]

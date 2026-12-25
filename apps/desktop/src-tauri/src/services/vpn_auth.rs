@@ -15,7 +15,7 @@ use crate::events;
 use super::login_window::{self, Visit};
 
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
-pub(super) const BRIDGE_VERSION: &str = "-labvpn-a2";
+pub(super) const BRIDGE_VERSION: &str = "-labvpn-a3";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

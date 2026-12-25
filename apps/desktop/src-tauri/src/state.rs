@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use labvpn_core::config::AppConfig;
 use labvpn_core::probe::CampusStatus;
@@ -148,6 +148,7 @@ impl AppState {
         let campus = &config.campus_vpn;
         let credentials_changed = updates.iter().any(|(key, value)| {
             let relevant = key == labvpn_core::config::secret_keys::CAMPUS_PASSWORD
+                || *key == campus.password_key()
                 || campus.password_ref.as_ref() == Some(key)
                 || campus.totp_secret_ref.as_ref() == Some(key);
             let current = self.secrets.get(key).unwrap_or_default();
@@ -181,6 +182,11 @@ impl AppState {
         if let Ok(mut guard) = self.campus_override.write() {
             *guard = value;
         }
+    }
+
+    /// 后台检查使用的连接事务锁。两个监控会同时醒来，只试一次会让其中一个反复轮空。
+    pub async fn background_turn(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        background_turn(&self.connection_operation, Duration::from_secs(5)).await
     }
 
     /// 当前核心信息。
@@ -217,5 +223,38 @@ impl AppState {
     /// 运行时长（秒）。
     pub fn uptime_secs(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+}
+
+/// 后台检查取得连接事务锁；用户操作占用较久时放弃本轮。
+async fn background_turn(
+    operation: &tokio::sync::Mutex<()>,
+    limit: Duration,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+    tokio::time::timeout(limit, operation.lock()).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_background_check_waits_for_another_check_but_not_for_a_long_operation() {
+        let operation = Arc::new(tokio::sync::Mutex::new(()));
+        let limit = Duration::from_millis(300);
+        for (held, expected) in [
+            (Duration::from_millis(20), true),
+            (Duration::from_secs(1), false),
+        ] {
+            let busy = Arc::clone(&operation).lock_owned().await;
+            let other = tokio::spawn(async move {
+                tokio::time::sleep(held).await;
+                drop(busy);
+            });
+            let turn = background_turn(&operation, limit).await;
+            assert_eq!(turn.is_some(), expected, "held for {held:?}");
+            drop(turn);
+            other.await.unwrap();
+        }
     }
 }

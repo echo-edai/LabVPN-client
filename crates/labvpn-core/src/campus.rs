@@ -11,6 +11,9 @@ use crate::util;
 /// 同济主域，内置分流规则与校内 DNS 都以它为准。
 pub const TONGJI_DOMAIN: &str = "tongji.edu.cn";
 
+/// 同济 VPN 网关使用的域名。
+const TONGJI_GATEWAY_DOMAIN: &str = "tongji.cn";
+
 /// 有专门适配的学校。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum School {
@@ -30,7 +33,7 @@ impl School {
         }
         match util::registrable_domain(server).as_deref() {
             Some("fudan.edu.cn") => Self::Fudan,
-            Some(TONGJI_DOMAIN) => Self::Tongji,
+            Some(TONGJI_DOMAIN | TONGJI_GATEWAY_DOMAIN) => Self::Tongji,
             _ => Self::Other,
         }
     }
@@ -146,7 +149,11 @@ mod tests {
             ("vpn2.tongji.edu.cn", School::Tongji),
             ("VPN2.Tongji.edu.cn", School::Tongji),
             ("tongji.edu.cn", School::Tongji),
+            ("vpn.tongji.cn", School::Tongji),
+            ("VPN.Tongji.cn.", School::Tongji),
             ("nottongji.edu.cn", School::Other),
+            ("nottongji.cn", School::Other),
+            ("vpn.tongji.cn.example.org", School::Other),
             ("tongji.edu.cn.example.org", School::Other),
             ("atrust.shu.edu.cn", School::Other),
             ("202.120.188.205", School::Other),

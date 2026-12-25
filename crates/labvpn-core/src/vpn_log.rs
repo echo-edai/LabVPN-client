@@ -33,7 +33,7 @@ pub enum VpnEventKind {
     KeepAliveOk,
     /// KeepAlive 失败（隧道内 DNS 不通）
     KeepAliveFail,
-    /// RVPN 数据连接收发异常（fdu-connect 正在重新握手）
+    /// 隧道数据连接中断（fdu-connect 正在重新建立）
     TunnelReset,
     /// 校内 TCP 建连失败（context deadline / reset 等）
     DialError,
@@ -91,7 +91,7 @@ pub struct VpnLogAnalysis {
     pub dial_errors: u32,
     /// 连接被重置次数
     pub connection_resets: u32,
-    /// RVPN 数据连接异常（收发重连）次数
+    /// 隧道数据连接中断后重新建立的次数
     pub tunnel_resets: u32,
     /// 隧道中断窗口
     pub failure_windows: Vec<VpnFailureWindow>,
@@ -211,6 +211,7 @@ fn classify(message: &str) -> Option<VpnEventKind> {
     }
     if message.starts_with("Error occurred while receiving")
         || message.starts_with("Error occurred while sending")
+        || message.starts_with("MotionPro tunnel lost")
     {
         return Some(VpnEventKind::TunnelReset);
     }
@@ -378,7 +379,8 @@ fn build_findings(analysis: &VpnLogAnalysis) -> Vec<String> {
     } else {
         findings.push("未检测到 KeepAlive 连续失败窗口（隧道数据面健康）".to_string());
     }
-    if analysis.sessions > 0 && analysis.reauth_events <= analysis.sessions {
+    // TWFID 是 EasyConnect 的登录凭据，其他协议的日志里不会出现。
+    if analysis.reauth_events > 0 && analysis.reauth_events <= analysis.sessions {
         findings.push(
             "会话中途没有出现 TWFID 重新授权事件：fdu-connect 只在启动时登录一次，\
              隧道被服务端/NAT 丢弃后不会自动重新登录，只能等待恢复或重启校内 VPN"
@@ -387,7 +389,7 @@ fn build_findings(analysis: &VpnLogAnalysis) -> Vec<String> {
     }
     if analysis.connection_resets > 0 || analysis.tunnel_resets > 0 {
         findings.push(format!(
-            "连接被重置 {} 次、RVPN 数据连接重新握手 {} 次：说明隧道数据面出现过丢包/中断，\
+            "连接被重置 {} 次、隧道数据连接重新建立 {} 次：说明隧道数据面出现过丢包/中断，\
              并非单纯认证失败",
             analysis.connection_resets, analysis.tunnel_resets
         ));
@@ -510,6 +512,20 @@ mod tests {
         let analysis = analyze_log(slice);
         println!("{}", serde_json::to_string_pretty(&analysis).expect("json"));
         assert!(analysis.total_lines > 0);
+    }
+
+    #[test]
+    fn motionpro_reconnects_are_counted_without_easyconnect_advice() {
+        let text = "\
+[2026-12-25 10:00:00] [info] [vpn] 2026/12/25 10:00:00 Start FDU Connect dev
+[2026-12-25 10:05:00] [info] [vpn] 2026/12/25 10:05:00 MotionPro tunnel lost, reconnecting: EOF
+[2026-12-25 10:05:01] [info] [vpn] 2026/12/25 10:05:01 MotionPro tunnel restored
+";
+        let analysis = analyze_log(text);
+        assert_eq!(analysis.sessions, 1);
+        assert_eq!(analysis.tunnel_resets, 1);
+        // 只有 EasyConnect 使用 TWFID，也只有它断线后不会重新登录。
+        assert!(!analysis.findings.iter().any(|line| line.contains("TWFID")));
     }
 
     #[test]

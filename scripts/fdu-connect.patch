@@ -790,10 +790,10 @@ index cdab4f6..8882ed4 100644
  				t.Fatalf("missing diagnostic %q: %s", want, output)
 diff --git a/client/authchallenge/labvpn.go b/client/authchallenge/labvpn.go
 new file mode 100644
-index 0000000..6ca4dad
+index 0000000..275f3d4
 --- /dev/null
 +++ b/client/authchallenge/labvpn.go
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,136 @@
 +package authchallenge
 +
 +import (
@@ -804,7 +804,9 @@ index 0000000..6ca4dad
 +	"fmt"
 +	"io"
 +	"os"
++	"os/signal"
 +	"strings"
++	"syscall"
 +)
 +
 +// Managed 标记由桌面端设置，命令行使用方式保持原样。
@@ -908,20 +910,45 @@ index 0000000..6ca4dad
 +	_, err = fmt.Fprintf(h.writer(), "LABVPN_ROUTES %s\n", payload)
 +	return err
 +}
++
++// ParentExit 返回的通道在桌面端关闭管道后关闭，正常停止和桌面端意外退出都会触发。
++// 命令行运行时返回 nil，不受标准输入影响。
++func ParentExit() <-chan struct{} {
++	if !Managed() {
++		return nil
++	}
++	// 日志管道会随桌面端一起断开，不能因为写日志失败而来不及注销。
++	signal.Ignore(syscall.SIGPIPE)
++	return inputClosed(os.Stdin)
++}
++
++func inputClosed(input io.Reader) <-chan struct{} {
++	closed := make(chan struct{})
++	go func() {
++		defer close(closed)
++		_, _ = io.Copy(io.Discard, input)
++	}()
++	return closed
++}
 diff --git a/client/authchallenge/labvpn_test.go b/client/authchallenge/labvpn_test.go
 new file mode 100644
-index 0000000..f02e875
+index 0000000..f0d58f8
 --- /dev/null
 +++ b/client/authchallenge/labvpn_test.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,199 @@
 +package authchallenge
 +
 +import (
 +	"bytes"
 +	"encoding/base64"
 +	"encoding/json"
++	"fmt"
++	"os"
++	"os/exec"
++	"path/filepath"
 +	"strings"
 +	"testing"
++	"time"
 +)
 +
 +func TestManagedHandlerCodeChallengeIncludesDeviceAndMessage(t *testing.T) {
@@ -1039,6 +1066,89 @@ index 0000000..f02e875
 +		t.Fatalf("output = %q, want %q", got, want)
 +	}
 +}
++
++func TestInputClosedWaitsForTheDesktop(t *testing.T) {
++	reader, writer, err := os.Pipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = reader.Close() })
++	closed := inputClosed(reader)
++	if _, err := writer.Write([]byte("\n")); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-closed:
++		t.Fatal("reported an exit while the pipe was still open")
++	case <-time.After(20 * time.Millisecond):
++	}
++	_ = writer.Close()
++	select {
++	case <-closed:
++	case <-time.After(5 * time.Second):
++		t.Fatal("closing the pipe was not noticed")
++	}
++}
++
++func TestParentExitOnlyAppliesToTheDesktop(t *testing.T) {
++	t.Setenv("LABVPN_FDU_MANAGED", "")
++	if ParentExit() != nil {
++		t.Fatal("command-line runs must not depend on standard input")
++	}
++}
++
++// 桌面端被强制结束时，日志管道会和标准输入一起断开；继续写日志不能中断注销。
++func TestSigningOutSurvivesALostDesktop(t *testing.T) {
++	const marker = "LABVPN_TEST_SIGNED_OUT"
++	if path := os.Getenv(marker); path != "" {
++		<-ParentExit()
++		fmt.Fprintln(os.Stderr, "signing out")
++		fmt.Println("signing out")
++		if err := os.WriteFile(path, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		return
++	}
++	signedOut := filepath.Join(t.TempDir(), "signed-out")
++	child := exec.Command(os.Args[0], "-test.run=^TestSigningOutSurvivesALostDesktop$")
++	child.Env = append(os.Environ(), "LABVPN_FDU_MANAGED=1", marker+"="+signedOut)
++	input, err := child.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stdout, err := child.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stderr, err := child.StderrPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := child.Start(); err != nil {
++		t.Fatal(err)
++	}
++	_ = stdout.Close()
++	_ = stderr.Close()
++	_ = input.Close()
++	exit := child.Wait()
++	if _, err := os.Stat(signedOut); err != nil {
++		t.Fatalf("the client stopped before signing out: %v", exit)
++	}
++}
+diff --git a/client/client.go b/client/client.go
+index 9e2025f..7ba1d4e 100644
+--- a/client/client.go
++++ b/client/client.go
+@@ -11,6 +11,9 @@ import (
+ 
+ var ErrResourceNotFound = errors.New("resource not found")
+ 
++// ErrSessionEnded 表示登录状态已经失效且无法自动恢复，需要用户重新连接。
++var ErrSessionEnded = errors.New("VPN session ended")
++
+ type DialContextFunc func(context.Context, string, string) (net.Conn, error)
+ 
+ // UnderlayDialer provides network connections used to reach the VPN server.
 diff --git a/client/easyconnect/request.go b/client/easyconnect/request.go
 index 80361b1..3b4835d 100644
 --- a/client/easyconnect/request.go
@@ -1179,19 +1289,2507 @@ index 0000000..6dec437
 +		t.Fatalf("twfID = %q, want twf2", c.twfID)
 +	}
 +}
+diff --git a/client/motionpro/campus_test.go b/client/motionpro/campus_test.go
+new file mode 100644
+index 0000000..8bc5ef5
+--- /dev/null
++++ b/client/motionpro/campus_test.go
+@@ -0,0 +1,199 @@
++package motionpro
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/akirasalvare/fdu-connect/internal/hook_func"
++	"github.com/akirasalvare/fdu-connect/stack/gvisor"
++	"github.com/miekg/dns"
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++)
++
++const (
++	campusDNS  = "202.120.190.208"
++	campusSite = "10.67.0.251"
++)
++
++// campus 是网关后面的校内网络：一台 DNS 和一个网站。
++type campus struct {
++	stack    *stack.Stack
++	endpoint *channel.Endpoint
++}
++
++func newCampus(t *testing.T, site http.Handler) *campus {
++	t.Helper()
++	inside := &campus{
++		stack: stack.New(stack.Options{
++			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
++		}),
++		endpoint: channel.New(1024, gvisor.MTU, ""),
++	}
++	if err := inside.stack.CreateNIC(1, inside.endpoint); err != nil {
++		t.Fatal(err)
++	}
++	for _, address := range []string{campusDNS, campusSite} {
++		if err := inside.stack.AddProtocolAddress(1, tcpip.ProtocolAddress{
++			Protocol:          ipv4.ProtocolNumber,
++			AddressWithPrefix: tcpAddress(address, 0).Addr.WithPrefix(),
++		}, stack.AddressProperties{}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	inside.stack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 1})
++	t.Cleanup(inside.stack.Destroy)
++
++	listener, err := gonet.ListenTCP(inside.stack, tcpAddress(campusSite, 80), ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := &http.Server{Handler: site}
++	go func() { _ = server.Serve(listener) }()
++	t.Cleanup(func() { _ = server.Close() })
++
++	resolver := tcpAddress(campusDNS, 53)
++	packets, err := gonet.DialUDP(inside.stack, &resolver, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	names := &dns.Server{PacketConn: packets, Handler: dns.HandlerFunc(answerCampusName)}
++	go func() { _ = names.ActivateAndServe() }()
++	t.Cleanup(func() { _ = packets.Close() })
++	return inside
++}
++
++func tcpAddress(address string, port uint16) tcpip.FullAddress {
++	return tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFromSlice(net.ParseIP(address).To4()), Port: port}
++}
++
++func answerCampusName(writer dns.ResponseWriter, request *dns.Msg) {
++	response := new(dns.Msg)
++	response.SetReply(request)
++	question := request.Question[0]
++	if question.Qtype == dns.TypeA && question.Name == "agi.tongji.edu.cn." {
++		record, _ := dns.NewRR(question.Name + " 60 IN A " + campusSite)
++		response.Answer = append(response.Answer, record)
++	} else {
++		response.Rcode = dns.RcodeNameError
++	}
++	_ = writer.WriteMsg(response)
++}
++
++// serve 在隧道与校内网络之间转发数据包，直到隧道断开。
++func (inside *campus) serve(tunnel *peer) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	go func() {
++		for {
++			packet := inside.endpoint.ReadContext(ctx)
++			if packet == nil {
++				return
++			}
++			view := packet.ToView()
++			_, err := tunnel.Write(view.AsSlice())
++			view.Release()
++			packet.DecRef()
++			if err != nil {
++				return
++			}
++		}
++	}()
++	record := make([]byte, 16<<10)
++	for {
++		n, err := tunnel.Read(record)
++		if err != nil {
++			return
++		}
++		if n == len(keepAlivePacket) && record[9] == 0xff {
++			_, _ = tunnel.Write(record[:n])
++			continue
++		}
++		packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(bytes.Clone(record[:n]))})
++		inside.endpoint.InjectInbound(ipv4.ProtocolNumber, packet)
++		packet.DecRef()
++	}
++}
++
++func TestCampusSiteIsReachableThroughTheTunnel(t *testing.T) {
++	g := startGateway(t)
++	download := bytes.Repeat([]byte("LabVPN tongji "), 150_000)
++	inside := newCampus(t, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
++		if request.Method == http.MethodPost {
++			digest := sha256.New()
++			_, _ = io.Copy(digest, request.Body)
++			fmt.Fprintf(writer, "%x", digest.Sum(nil))
++			return
++		}
++		_, _ = writer.Write(download)
++	}))
++	go func() {
++		for tunnel := range g.tunnels {
++			go inside.serve(tunnel)
++		}
++	}()
++
++	c, _ := newTestClient(t, g)
++	// 协议栈把未预期的断开视为致命错误，结束前先标记正在退出。
++	t.Cleanup(func() { hook_func.ExecTerminalFunc(context.Background()) })
++	setup(t, c)
++	vpn, err := gvisor.NewStack(c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	go vpn.Run()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	server, err := c.DNSServer()
++	if err != nil {
++		t.Fatal(err)
++	}
++	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return vpn.DialUDP(ctx, &net.UDPAddr{IP: net.ParseIP(server), Port: 53})
++	}}
++	addresses, err := resolver.LookupIP(ctx, "ip4", "agi.tongji.edu.cn")
++	if err != nil || len(addresses) != 1 || addresses[0].String() != campusSite {
++		t.Fatalf("LookupIP = %v, %v", addresses, err)
++	}
++
++	web := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return vpn.DialTCP(ctx, &net.TCPAddr{IP: addresses[0], Port: 80})
++	}}}
++	started := time.Now()
++	response, err := web.Get("http://agi.tongji.edu.cn/")
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, err := io.ReadAll(response.Body)
++	_ = response.Body.Close()
++	if err != nil || !bytes.Equal(body, download) {
++		t.Fatalf("downloaded %d of %d bytes, %v", len(body), len(download), err)
++	}
++	t.Logf("downloaded %d bytes in %s", len(body), time.Since(started).Round(time.Millisecond))
++
++	response, err = web.Post("http://agi.tongji.edu.cn/", "application/octet-stream", bytes.NewReader(download))
++	if err != nil {
++		t.Fatal(err)
++	}
++	digest, _ := io.ReadAll(response.Body)
++	_ = response.Body.Close()
++	if want := fmt.Sprintf("%x", sha256.Sum256(download)); string(digest) != want {
++		t.Fatalf("upload digest = %s, want %s", digest, want)
++	}
++}
+diff --git a/client/motionpro/client.go b/client/motionpro/client.go
+new file mode 100644
+index 0000000..fca38d0
+--- /dev/null
++++ b/client/motionpro/client.go
+@@ -0,0 +1,314 @@
++// Package motionpro 实现 Array Networks SSL VPN，即 MotionPro 客户端使用的协议。
++//
++// 登录是一次表单提交；隧道是一条 TLS 连接，协商之后双向直接传送 IP 数据包。
++// 报文格式参考 OpenConnect 的 array.c。
++package motionpro
++
++import (
++	"context"
++	"crypto/sha256"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/cookiejar"
++	"net/url"
++	"os"
++	"strconv"
++	"sync"
++	"time"
++
++	"github.com/akirasalvare/fdu-connect/client"
++	"github.com/akirasalvare/fdu-connect/log"
++	"inet.af/netaddr"
++)
++
++const (
++	connectTimeout = 8 * time.Second
++	requestTimeout = 12 * time.Second
++	logoutTimeout  = 2 * time.Second
++)
++
++var (
++	// ErrLoginRejected 表示网关没有接受账号密码。再次提交可能导致账号被锁定。
++	ErrLoginRejected = errors.New("gateway rejected the login")
++	// ErrNotGateway 表示服务器上没有 MotionPro 登录页。
++	ErrNotGateway = errors.New("server has no MotionPro login page")
++
++	errSessionExpired = errors.New("gateway no longer accepts the session")
++)
++
++// knownAddresses 记录学校网关的固定地址。部分境外 DNS 会给出没有登录页的地址，
++// 此时改用这里的地址；证书始终按域名校验。
++var knownAddresses = map[string]string{"vpn.tongji.cn": "202.120.189.34"}
++
++// Options 是连接一个 MotionPro 网关所需的参数。
++type Options struct {
++	// Server 是网关域名，也用于校验证书。
++	Server          string
++	Port            int
++	Username        string
++	Password        string
++	UnderlayDialer  client.UnderlayDialer
++	TLSKeyLogWriter io.Writer
++}
++
++// Client 维护一次登录和它的隧道。
++type Client struct {
++	portal    *url.URL
++	addresses []string
++	username  string
++	password  string
++	clientID  string
++	dialer    client.UnderlayDialer
++	tlsConfig *tls.Config
++	http      *http.Client
++
++	ctx       context.Context
++	cancel    context.CancelFunc
++	closeOnce sync.Once
++
++	reconnect reconnectPolicy
++	attempts  int // 自上次稳定以来的重连次数，只由读取端使用
++
++	mu         sync.Mutex
++	address    string
++	cookies    http.CookieJar
++	signedInAt time.Time
++	tunnel     *tunnel
++	network    network
++	onIPUpdate func(net.IP) error
++}
++
++// NewClient 创建客户端，不会发起连接。
++func NewClient(options Options) *Client {
++	port := strconv.Itoa(options.Port)
++	host := options.Server
++	addresses := []string{net.JoinHostPort(options.Server, port)}
++	if known := knownAddresses[options.Server]; known != "" {
++		addresses = append(addresses, net.JoinHostPort(known, port))
++	}
++	if options.Port != 443 {
++		host = addresses[0]
++	}
++	jar, _ := cookiejar.New(nil)
++	ctx, cancel := context.WithCancel(context.Background())
++	c := &Client{
++		portal:    &url.URL{Scheme: "https", Host: host},
++		addresses: addresses,
++		address:   addresses[0],
++		username:  options.Username,
++		password:  options.Password,
++		clientID:  deviceID(options.Server, options.Username),
++		dialer:    options.UnderlayDialer,
++		tlsConfig: gatewayTLSConfig(options.Server, options.TLSKeyLogWriter),
++		cookies:   jar,
++		reconnect: defaultReconnect,
++		ctx:       ctx,
++		cancel:    cancel,
++	}
++	c.http = &http.Client{
++		Timeout: requestTimeout,
++		Transport: &http.Transport{
++			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++				return c.connect(ctx)
++			},
++			DisableCompression: true,
++			IdleConnTimeout:    30 * time.Second,
++		},
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	return c
++}
++
++// gatewayTLSConfig 补上 Go 默认停用的 RSA 密钥交换，同济网关只接受这一类套件。
++func gatewayTLSConfig(server string, keyLog io.Writer) *tls.Config {
++	return &tls.Config{
++		ServerName: server,
++		MinVersion: tls.VersionTLS12,
++		CipherSuites: []uint16{
++			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++			tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
++			tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
++			tls.TLS_RSA_WITH_AES_128_CBC_SHA,
++			tls.TLS_RSA_WITH_AES_256_CBC_SHA,
++		},
++		// 每个 IP 包对应一个 TLS 记录，与官方客户端一致。
++		DynamicRecordSizingDisabled: true,
++		KeyLogWriter:                keyLog,
++	}
++}
++
++// deviceID 为同一台电脑上的同一账号生成固定的客户端标识，不含可识别信息。
++func deviceID(server, username string) string {
++	hostname, _ := os.Hostname()
++	sum := sha256.Sum256([]byte("labvpn-motionpro\x00" + hostname + "\x00" + server + "\x00" + username))
++	return fmt.Sprintf("%X-%X-%X-%X-%X", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
++}
++
++// connect 建立到网关的 TLS 连接。
++func (c *Client) connect(ctx context.Context) (net.Conn, error) {
++	if c.dialer == nil {
++		return nil, errors.New("underlay dialer is required")
++	}
++	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
++	defer cancel()
++	c.mu.Lock()
++	address := c.address
++	c.mu.Unlock()
++	raw, err := c.dialer.DialContext(ctx, "tcp", address)
++	if err != nil {
++		return nil, err
++	}
++	conn := tls.Client(raw, c.tlsConfig)
++	if err := conn.HandshakeContext(ctx); err != nil {
++		_ = raw.Close()
++		return nil, err
++	}
++	return conn, nil
++}
++
++// Setup 登录并建立隧道，返回后即可读取网关下发的配置。
++func (c *Client) Setup(ctx context.Context) error {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	defer context.AfterFunc(c.ctx, cancel)()
++
++	if err := c.locate(ctx); err != nil {
++		return err
++	}
++	if err := c.login(ctx); err != nil {
++		return err
++	}
++	opened, assigned, err := c.openTunnel(ctx)
++	if errors.Is(err, errSessionExpired) {
++		return fmt.Errorf("%w: no tunnel for this account", ErrLoginRejected)
++	}
++	if err != nil {
++		return err
++	}
++	c.mu.Lock()
++	c.tunnel, c.network = opened, assigned
++	c.mu.Unlock()
++	if c.ctx.Err() != nil {
++		opened.Close()
++		return c.ctx.Err()
++	}
++	log.Printf("MotionPro tunnel ready: address %s, DNS %v", assigned.ip, assigned.dns)
++	return nil
++}
++
++// Close 断开隧道并退出登录，避免占用账号的在线名额。
++func (c *Client) Close() {
++	c.closeOnce.Do(func() {
++		c.cancel()
++		c.mu.Lock()
++		opened := c.tunnel
++		c.mu.Unlock()
++		if opened != nil {
++			opened.Close()
++		}
++		c.logout()
++		c.http.CloseIdleConnections()
++	})
++}
++
++func (c *Client) assigned() network {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.network
++}
++
++// IP 返回网关分配的地址。
++func (c *Client) IP() (net.IP, error) {
++	if ip := c.assigned().ip; ip != nil {
++		return ip, nil
++	}
++	return nil, errors.New("IP not available")
++}
++
++// IPSet 返回允许进入隧道的网段。
++func (c *Client) IPSet() (*netaddr.IPSet, error) {
++	if routes := c.assigned().routes; routes != nil {
++		return routes, nil
++	}
++	return nil, errors.New("IP set not available")
++}
++
++// IPResources 返回与 IPSet 相同的范围，供拨号时判断去向。
++func (c *Client) IPResources() ([]client.IPResource, error) {
++	routes, err := c.IPSet()
++	if err != nil {
++		return nil, err
++	}
++	var resources []client.IPResource
++	for _, item := range routes.Ranges() {
++		resources = append(resources, client.IPResource{
++			IPMin:    item.From().IPAddr().IP,
++			IPMax:    item.To().IPAddr().IP,
++			PortMin:  1,
++			PortMax:  65535,
++			Protocol: "all",
++		})
++	}
++	return resources, nil
++}
++
++// DomainResources 返回网关下发的校内域名。
++func (c *Client) DomainResources() (client.DomainResources, error) {
++	resources := make(client.DomainResources)
++	for _, domain := range c.assigned().domains {
++		resources[domain] = []client.DomainResource{{PortMin: 1, PortMax: 65535, Protocol: "all"}}
++	}
++	if len(resources) == 0 {
++		return nil, errors.New("domain resources not available")
++	}
++	return resources, nil
++}
++
++// DNSResource 始终为空：协议不下发静态解析。
++func (c *Client) DNSResource() (map[string][]net.IP, error) {
++	return nil, errors.New("DNS resource not available")
++}
++
++// DNSServer 返回首选的校内 DNS。
++func (c *Client) DNSServer() (string, error) {
++	servers, err := c.DNSServers()
++	if err != nil {
++		return "", err
++	}
++	return servers[0], nil
++}
++
++// DNSServers 返回网关下发的全部 DNS。
++func (c *Client) DNSServers() ([]string, error) {
++	if servers := c.assigned().dns; len(servers) > 0 {
++		return append([]string(nil), servers...), nil
++	}
++	return nil, errors.New("DNS servers not available")
++}
++
++// Routes 返回域名和网段，供桌面端决定哪些流量进入隧道。
++func (c *Client) Routes() (domains, cidrs []string) {
++	assigned := c.assigned()
++	domains, cidrs = append([]string{}, assigned.domains...), []string{}
++	if assigned.routes != nil {
++		for _, prefix := range assigned.routes.Prefixes() {
++			cidrs = append(cidrs, prefix.String())
++		}
++	}
++	return domains, cidrs
++}
++
++// CanUseTCPTunnel 恒为 false：全部流量以 IP 包形式进入隧道。
++func (c *Client) CanUseTCPTunnel() bool { return false }
++
++// DialTCP 不可用，见 CanUseTCPTunnel。
++func (c *Client) DialTCP(context.Context, *net.TCPAddr) (net.Conn, error) {
++	return nil, errors.New("MotionPro has no TCP tunnel")
++}
+diff --git a/client/motionpro/client_test.go b/client/motionpro/client_test.go
+new file mode 100644
+index 0000000..dd9d0cf
+--- /dev/null
++++ b/client/motionpro/client_test.go
+@@ -0,0 +1,185 @@
++package motionpro
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestSetupSignsInAndReadsTheAssignedNetwork(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++
++	if g.loginCount() != 1 {
++		t.Fatalf("logins = %d, want 1", g.loginCount())
++	}
++	form := g.logins[0]
++	if form.Get("uname") != testUser || form.Get("pwd") != testPassword || !form.Has("method") || form.Get("method") != "" {
++		t.Fatalf("unexpected login form fields: %d", len(form))
++	}
++	header := g.acceptTunnel().header
++	if header.Get("appid") != "SSPVPN" || header.Get("payload-ip-version") != "6" || header.Get("x-devtype") != "6" {
++		t.Fatalf("unexpected tunnel headers: %v", header)
++	}
++	if header.Get("clientid") == "" || header.Get("clientid") != header.Get("cpuid") {
++		t.Fatalf("client id = %q, cpu id = %q", header.Get("clientid"), header.Get("cpuid"))
++	}
++
++	if ip, err := c.IP(); err != nil || ip.String() != "198.51.100.26" {
++		t.Fatalf("IP = %v, %v", ip, err)
++	}
++	if server, err := c.DNSServer(); err != nil || server != "202.120.190.208" {
++		t.Fatalf("DNSServer = %q, %v", server, err)
++	}
++	if servers, err := c.DNSServers(); err != nil || strings.Join(servers, ",") != "202.120.190.208,202.120.190.108" {
++		t.Fatalf("DNSServers = %v, %v", servers, err)
++	}
++	domains, cidrs := c.Routes()
++	if strings.Join(domains, ",") != "tongji.edu.cn" || strings.Join(cidrs, ",") != "0.0.0.0/0" {
++		t.Fatalf("Routes = %v, %v", domains, cidrs)
++	}
++	resources, err := c.IPResources()
++	if err != nil || len(resources) != 1 || resources[0].IPMax.String() != "255.255.255.255" {
++		t.Fatalf("IPResources = %v, %v", resources, err)
++	}
++}
++
++// 网关会锁定连续输错密码的账号，被拒后不得再次提交。
++func TestRejectedLoginIsSubmittedOnlyOnce(t *testing.T) {
++	g := startGateway(t)
++	g.password = "changed"
++	c, _ := newTestClient(t, g)
++
++	err := c.Setup(context.Background())
++	if !errors.Is(err, ErrLoginRejected) {
++		t.Fatalf("Setup error = %v, want ErrLoginRejected", err)
++	}
++	if g.loginCount() != 1 {
++		t.Fatalf("logins = %d, want 1", g.loginCount())
++	}
++	if g.sawRequest("GET /vpntunnel") {
++		t.Fatal("tunnel requested without a session")
++	}
++	if strings.Contains(err.Error(), testPassword) || strings.Contains(err.Error(), testUser) {
++		t.Fatal("error reveals the account")
++	}
++}
++
++func TestCredentialsStayLocalWhenTheCertificateIsNotTrusted(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	c.tlsConfig.RootCAs = nil
++
++	err := c.Setup(context.Background())
++	if err == nil || !strings.Contains(err.Error(), "x509:") {
++		t.Fatalf("Setup error = %v, want a certificate error", err)
++	}
++	if g.loginCount() != 0 {
++		t.Fatal("credentials were sent to an untrusted server")
++	}
++}
++
++// 境外 DNS 会把同济网关解析到没有登录页的地址。
++func TestKnownAddressIsUsedWhenDNSPointsElsewhere(t *testing.T) {
++	g, other := startGateway(t), startGateway(t)
++	other.portal = false
++	c, dialer := newTestClient(t, g)
++	dialer.route(testHost+":443", other)
++	dialer.route("202.120.189.34:443", g)
++
++	setup(t, c)
++	if other.loginCount() != 0 {
++		t.Fatal("credentials were sent to a server without a login page")
++	}
++	if g.loginCount() != 1 {
++		t.Fatalf("logins = %d, want 1", g.loginCount())
++	}
++}
++
++func TestServerWithoutALoginPageIsReported(t *testing.T) {
++	g := startGateway(t)
++	g.portal = false
++	c, _ := newTestClient(t, g)
++
++	if err := c.Setup(context.Background()); !errors.Is(err, ErrNotGateway) {
++		t.Fatalf("Setup error = %v, want ErrNotGateway", err)
++	}
++	if g.loginCount() != 0 {
++		t.Fatal("credentials were sent to a server without a login page")
++	}
++}
++
++func TestCloseSignsOut(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++	tunnel := g.acceptTunnel()
++
++	c.Close()
++	c.Close()
++	if !g.sawRequest("GET /prx/000/http/localhost/logout") {
++		t.Fatal("session was left open on the gateway")
++	}
++	_ = tunnel.SetReadDeadline(time.Now().Add(2 * time.Second))
++	if _, err := tunnel.Read(make([]byte, 1)); err == nil {
++		t.Fatal("tunnel is still open")
++	}
++}
++
++func TestCanceledSetupReturnsPromptly(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if err := c.Setup(ctx); err == nil {
++		t.Fatal("Setup succeeded after cancellation")
++	}
++	if g.loginCount() != 0 {
++		t.Fatal("credentials were sent after cancellation")
++	}
++}
++
++// 二次验证等页面只能从回应里辨认，错误要带上足够的线索，但不含账号。
++func TestRejectionDescribesThePageThatWasShown(t *testing.T) {
++	g := startGateway(t)
++	g.password = "changed"
++	g.refusal = `<html><head><title> 短信验证 </title></head><body>` + testUser + `<form><input type="text" name="smscode"><input name='uname' value="` + testUser + `"></form>`
++	c, _ := newTestClient(t, g)
++
++	err := c.Setup(context.Background())
++	if !errors.Is(err, ErrLoginRejected) {
++		t.Fatalf("Setup error = %v, want ErrLoginRejected", err)
++	}
++	for _, want := range []string{"status 200", loginPath, "短信验证", "smscode"} {
++		if !strings.Contains(err.Error(), want) {
++			t.Errorf("error %q does not mention %q", err, want)
++		}
++	}
++	if strings.Contains(err.Error(), testUser) || strings.Contains(err.Error(), "\n") {
++		t.Errorf("error is not safe to show: %q", err)
++	}
++}
++
++// 网关繁忙与密码错误是两回事，前者可以重试。
++func TestBusyGatewayIsNotARejectedLogin(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	if err := c.locate(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	g.mu.Lock()
++	g.busy = true
++	g.mu.Unlock()
++	for _, step := range []struct {
++		name string
++		run  func(context.Context) error
++	}{{"login", c.login}, {"locate", c.locate}} {
++		err := step.run(context.Background())
++		if err == nil || errors.Is(err, ErrLoginRejected) || errors.Is(err, ErrNotGateway) || !strings.Contains(err.Error(), "503") {
++			t.Errorf("%s error = %v", step.name, err)
++		}
++	}
++}
+diff --git a/client/motionpro/gateway_test.go b/client/motionpro/gateway_test.go
+new file mode 100644
+index 0000000..ebb01bf
+--- /dev/null
++++ b/client/motionpro/gateway_test.go
+@@ -0,0 +1,365 @@
++package motionpro
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/binary"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++const (
++	testHost     = "vpn.tongji.cn"
++	testUser     = "2150000"
++	testPassword = "p@ss word&=+%"
++	sessionName  = "ANsession5301755367574550"
++)
++
++// 同济网关下发的配置：全局路由、两台直连主机和校内 DNS。
++var tongjiNetwork = fmt.Sprintf(
++	`{"client_ipv4":%d,"client_ipv4_mask":%d,"include_network_resource":{"ipv4":[{"ip":0,"mask":0},{"ip":%d,"mask":%d}]},"exclude_network_resource":{"ipv4":[]},"dns_servers":[{"ipv4":[%d,%d]}],"search_domains":["tongji.edu.cn"]}`,
++	wireIP("198.51.100.26"), wireIP("255.255.224.0"),
++	wireIP("202.120.189.23"), wireIP("255.255.255.255"),
++	wireIP("202.120.190.208"), wireIP("202.120.190.108"),
++)
++
++// wireIP 按网关的小端整数表示地址。
++func wireIP(address string) uint32 {
++	return binary.LittleEndian.Uint32(net.ParseIP(address).To4())
++}
++
++// gateway 模拟同济网关：只接受 TLS 1.2 的 RSA 密钥交换。
++type gateway struct {
++	t        *testing.T
++	listener net.Listener
++	tunnels  chan *peer
++
++	mu       sync.Mutex
++	portal   bool
++	busy     bool
++	refusal  string
++	password string
++	network  string
++	sessions map[string]bool
++	logins   []url.Values
++	requests []string
++}
++
++// peer 是网关一侧已建立的隧道。
++type peer struct {
++	net.Conn
++	header  http.Header
++	session string
++}
++
++// testCertificate 签发一张同济域名的测试证书，各网关共用。
++var testCertificate = sync.OnceValues(func() (tls.Certificate, *x509.CertPool) {
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		panic(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		Subject:      pkix.Name{CommonName: "*.tongji.cn"},
++		DNSNames:     []string{"*.tongji.cn"},
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
++		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		panic(err)
++	}
++	leaf, err := x509.ParseCertificate(der)
++	if err != nil {
++		panic(err)
++	}
++	roots := x509.NewCertPool()
++	roots.AddCert(leaf)
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, roots
++})
++
++func startGateway(t *testing.T) *gateway {
++	t.Helper()
++	certificate, _ := testCertificate()
++
++	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
++		Certificates: []tls.Certificate{certificate},
++		MaxVersion:   tls.VersionTLS12,
++		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	g := &gateway{
++		t:        t,
++		listener: listener,
++		tunnels:  make(chan *peer, 8),
++		portal:   true,
++		password: testPassword,
++		network:  tongjiNetwork,
++		sessions: make(map[string]bool),
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go g.serve(conn)
++		}
++	}()
++	return g
++}
++
++func (g *gateway) serve(conn net.Conn) {
++	keep := false
++	defer func() {
++		if !keep {
++			_ = conn.Close()
++		}
++	}()
++	reader := bufio.NewReader(conn)
++	for {
++		request, err := http.ReadRequest(reader)
++		if err != nil {
++			return
++		}
++		body, _ := io.ReadAll(request.Body)
++		g.mu.Lock()
++		g.requests = append(g.requests, request.Method+" "+request.URL.Path)
++		portal, busy, session := g.portal, g.busy, ""
++		for _, cookie := range request.Cookies() {
++			if cookie.Name == sessionName && g.sessions[cookie.Value] {
++				session = cookie.Value
++			}
++		}
++		g.mu.Unlock()
++
++		if busy {
++			reply(conn, 503, "")
++			continue
++		}
++		const portalPath = "/prx/000/http/localhost/"
++		switch request.Method + " " + request.URL.Path {
++		case "GET " + portalPath + "login":
++			if !portal {
++				reply(conn, 404, "")
++				continue
++			}
++			reply(conn, 301, "/prx/000/https/vpn.tongji.edu.cn")
++		case "POST " + portalPath + "login":
++			g.login(conn, string(body))
++		case "GET " + portalPath + "welcome":
++			reply(conn, 302, portalPath+"welcome/index.html")
++		case "GET " + portalPath + "welcome/index.html":
++			reply(conn, 200, "")
++		case "GET " + portalPath + "logout":
++			g.mu.Lock()
++			delete(g.sessions, session)
++			g.mu.Unlock()
++			reply(conn, 302, portalPath+"login")
++		case "GET /vpntunnel":
++			if session == "" {
++				reply(conn, 302, portalPath+"cookietest")
++				continue
++			}
++			_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nConnection: Keep-Alive\r\n\r\n")
++			if err := g.negotiate(conn, reader); err != nil {
++				g.t.Errorf("tunnel negotiation: %v", err)
++				return
++			}
++			keep = true
++			g.tunnels <- &peer{Conn: conn, header: request.Header, session: session}
++			return
++		default:
++			reply(conn, 404, "")
++		}
++	}
++}
++
++func (g *gateway) login(conn net.Conn, body string) {
++	form, err := url.ParseQuery(body)
++	if err != nil {
++		g.t.Errorf("login form: %v", err)
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	g.logins = append(g.logins, form)
++	if form.Get("uname") != testUser || form.Get("pwd") != g.password {
++		if g.refusal != "" {
++			fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(g.refusal), g.refusal)
++			return
++		}
++		reply(conn, 302, "/prx/000/http/localhost/login")
++		return
++	}
++	random := make([]byte, 16)
++	_, _ = rand.Read(random)
++	session := hex.EncodeToString(random)
++	g.sessions[session] = true
++	reply(conn, 302, "https://"+testHost+"/prx/000/http/localhost/welcome",
++		"Set-Cookie: "+sessionName+"="+session+"; path=/;secure",
++		"Set-Cookie: "+sessionName+"=tongji;path=/;domain=.tongji.cn;expires=Thu, 01-Jan-1971 00:00:01 GMT;secure")
++}
++
++// negotiate 核对两条配置请求，并把应答拆到多个 TLS 记录里。
++func (g *gateway) negotiate(conn net.Conn, reader io.Reader) error {
++	first := make([]byte, 16)
++	if _, err := io.ReadFull(reader, first); err != nil {
++		return err
++	}
++	if want := append([]byte{0x50}, make([]byte, 15)...); !bytes.Equal(first, want) {
++		return fmt.Errorf("unexpected session request % x", first)
++	}
++	if err := sendConfig(conn, 'Q', `{"allow_speed_tunnel":1,"speed_tunnel_encryption":1,"keepalive_interval":30}`+"\x00"); err != nil {
++		return err
++	}
++	second := make([]byte, 48)
++	if _, err := io.ReadFull(reader, second); err != nil {
++		return err
++	}
++	if second[0] != 0x54 || binary.LittleEndian.Uint32(second[12:]) != 32 {
++		return fmt.Errorf("unexpected network request % x", second)
++	}
++	g.mu.Lock()
++	network := g.network
++	g.mu.Unlock()
++	return sendConfig(conn, 'U', network+"\x00")
++}
++
++func sendConfig(conn net.Conn, kind byte, body string) error {
++	message := make([]byte, 16, 16+len(body))
++	message[0] = kind
++	binary.LittleEndian.PutUint32(message[12:], uint32(len(body)))
++	message = append(message, body...)
++	half := len(message) / 2
++	for _, part := range [][]byte{message[:9], message[9:half], message[half:]} {
++		if _, err := conn.Write(part); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func reply(conn net.Conn, status int, location string, headers ...string) {
++	var response strings.Builder
++	fmt.Fprintf(&response, "HTTP/1.1 %d %s\r\n", status, http.StatusText(status))
++	if location != "" {
++		fmt.Fprintf(&response, "Location: %s\r\n", location)
++	}
++	for _, header := range headers {
++		response.WriteString(header + "\r\n")
++	}
++	response.WriteString("Connection: Keep-Alive\r\nContent-Length: 0\r\n\r\n")
++	_, _ = io.WriteString(conn, response.String())
++}
++
++func (g *gateway) acceptTunnel() *peer {
++	g.t.Helper()
++	select {
++	case tunnel := <-g.tunnels:
++		g.t.Cleanup(func() { _ = tunnel.Close() })
++		return tunnel
++	case <-time.After(5 * time.Second):
++		g.t.Fatal("no tunnel was opened")
++		return nil
++	}
++}
++
++func (g *gateway) loginCount() int {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	return len(g.logins)
++}
++
++func (g *gateway) sawRequest(want string) bool {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	for _, request := range g.requests {
++		if request == want {
++			return true
++		}
++	}
++	return false
++}
++
++func (g *gateway) endSessions() {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	clear(g.sessions)
++}
++
++// testDialer 把网关地址映射到本机监听端口，并记录实际连接的地址。
++type testDialer struct {
++	mu     sync.Mutex
++	routes map[string]*gateway
++	dialed []string
++}
++
++func (d *testDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	d.mu.Lock()
++	d.dialed = append(d.dialed, address)
++	target := d.routes[address]
++	d.mu.Unlock()
++	if target == nil {
++		return nil, errors.New("dial " + address + ": host is unreachable")
++	}
++	return (&net.Dialer{}).DialContext(ctx, network, target.listener.Addr().String())
++}
++
++func (d *testDialer) ExcludeIP(net.IP) {}
++
++func (d *testDialer) route(address string, target *gateway) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	d.routes[address] = target
++}
++
++func (d *testDialer) dialCount() int {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	return len(d.dialed)
++}
++
++func newTestClient(t *testing.T, g *gateway) (*Client, *testDialer) {
++	t.Helper()
++	dialer := &testDialer{routes: map[string]*gateway{testHost + ":443": g}}
++	c := NewClient(Options{
++		Server:         testHost,
++		Port:           443,
++		Username:       testUser,
++		Password:       testPassword,
++		UnderlayDialer: dialer,
++	})
++	_, c.tlsConfig.RootCAs = testCertificate()
++	t.Cleanup(c.Close)
++	return c, dialer
++}
++
++func setup(t *testing.T, c *Client) {
++	t.Helper()
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	if err := c.Setup(ctx); err != nil {
++		t.Fatalf("Setup: %v", err)
++	}
++}
+diff --git a/client/motionpro/l3conn.go b/client/motionpro/l3conn.go
+new file mode 100644
+index 0000000..75e99c0
+--- /dev/null
++++ b/client/motionpro/l3conn.go
+@@ -0,0 +1,199 @@
++package motionpro
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"time"
++
++	"github.com/akirasalvare/fdu-connect/client"
++	"github.com/akirasalvare/fdu-connect/log"
++)
++
++const (
++	// loggedAttempts 之后的重连失败不再写日志，避免长时间断网时刷屏。
++	loggedAttempts = 5
++	// stableTunnel 是隧道视为稳定的时长，此后断线重新从最短间隔开始。
++	stableTunnel = time.Minute
++)
++
++// reconnectPolicy 控制断线后的重试节奏。
++type reconnectPolicy struct {
++	firstDelay time.Duration
++	maxDelay   time.Duration
++	// signInInterval 是两次提交账号密码的最短间隔。
++	signInInterval time.Duration
++	// takeover 内刚登录就被网关下线，视为账号在其他设备登录，不再抢回。
++	takeover time.Duration
++}
++
++var defaultReconnect = reconnectPolicy{
++	firstDelay:     time.Second,
++	maxDelay:       15 * time.Second,
++	signInInterval: time.Minute,
++	takeover:       10 * time.Minute,
++}
++
++// delay 返回第 n 次重试前的等待时间，逐次加倍。
++func (p reconnectPolicy) delay(n int) time.Duration {
++	delay := p.firstDelay
++	for ; n > 1 && delay < p.maxDelay; n-- {
++		delay *= 2
++	}
++	return min(delay, p.maxDelay)
++}
++
++// l3Conn 让上层看到一条不中断的连接：断线期间读取等待重连，写入直接丢弃。
++type l3Conn struct{ client *Client }
++
++// NewL3Conn 返回收发 IP 包的连接，每次读写对应一个完整的包。
++func (c *Client) NewL3Conn() (io.ReadWriteCloser, error) {
++	current := c.currentTunnel()
++	if current == nil {
++		return nil, errors.New("tunnel is not ready")
++	}
++	go current.watch()
++	return &l3Conn{client: c}, nil
++}
++
++// Read 只在客户端关闭或登录无法恢复时返回错误。
++func (l *l3Conn) Read(p []byte) (int, error) {
++	for {
++		current := l.client.currentTunnel()
++		n, err := current.readPacket(p)
++		if err == nil {
++			return n, nil
++		}
++		if err := l.client.restore(current, err); err != nil {
++			return 0, err
++		}
++	}
++}
++
++func (l *l3Conn) Write(p []byte) (int, error) {
++	current := l.client.currentTunnel()
++	if err := current.writePacket(p); err != nil {
++		// 丢掉这个包即可，读取端会发现断线并重连。
++		current.fail(err)
++	}
++	return len(p), nil
++}
++
++func (l *l3Conn) Close() error {
++	l.client.Close()
++	return nil
++}
++
++// SetIPUpdateHandler 注册重连后地址变化的回调。
++func (c *Client) SetIPUpdateHandler(handler func(net.IP) error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.onIPUpdate = handler
++}
++
++func (c *Client) currentTunnel() *tunnel {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.tunnel
++}
++
++// restore 重新建立隧道，直到成功、客户端关闭或登录无法恢复。
++func (c *Client) restore(lost *tunnel, cause error) error {
++	lost.Close()
++	if c.ctx.Err() != nil {
++		return net.ErrClosed
++	}
++	log.Printf("MotionPro tunnel lost, reconnecting: %v", cause)
++	// 除了收不到任何数据，其他断开方式都可能是网关主动下线。
++	outage := errors.Is(cause, errGatewaySilent) || errors.Is(cause, os.ErrDeadlineExceeded)
++	if time.Since(lost.openedAt) >= stableTunnel {
++		c.attempts = 0
++	}
++	for {
++		// 首次断线立即重连；刚连上又断开的，沿用递增的间隔。
++		if c.attempts > 0 && !c.sleep(c.reconnect.delay(c.attempts)) {
++			return net.ErrClosed
++		}
++		c.attempts++
++		err := c.reopen(outage)
++		if err == nil {
++			log.Println("MotionPro tunnel restored")
++			return nil
++		}
++		if c.ctx.Err() != nil {
++			return net.ErrClosed
++		}
++		if errors.Is(err, client.ErrSessionEnded) {
++			return err
++		}
++		switch {
++		case c.attempts < loggedAttempts:
++			log.Printf("MotionPro reconnect failed, next attempt in %s: %v", c.reconnect.delay(c.attempts), err)
++		case c.attempts == loggedAttempts:
++			log.Printf("MotionPro reconnect failed, still retrying without further messages: %v", err)
++		}
++	}
++}
++
++func (c *Client) reopen(outage bool) error {
++	opened, assigned, err := c.openTunnel(c.ctx)
++	if errors.Is(err, errSessionExpired) {
++		if err := c.signInAgain(outage); err != nil {
++			return err
++		}
++		if opened, assigned, err = c.openTunnel(c.ctx); errors.Is(err, errSessionExpired) {
++			return fmt.Errorf("%w: %v", client.ErrSessionEnded, err)
++		}
++	}
++	if err != nil {
++		return err
++	}
++
++	c.mu.Lock()
++	changed := !assigned.ip.Equal(c.network.ip)
++	c.tunnel, c.network = opened, assigned
++	handler := c.onIPUpdate
++	c.mu.Unlock()
++	// Close 可能恰好先一步执行，那时它还看不到新的隧道。
++	if c.ctx.Err() != nil {
++		opened.Close()
++		return net.ErrClosed
++	}
++	go opened.watch()
++	if changed && handler != nil {
++		if err := handler(assigned.ip); err != nil {
++			log.Printf("MotionPro address update failed: %v", err)
++		}
++	}
++	return nil
++}
++
++// signInAgain 用本次运行中已验证过的密码重新登录一次，被拒绝就结束。
++func (c *Client) signInAgain(outage bool) error {
++	c.mu.Lock()
++	age := time.Since(c.signedInAt)
++	c.mu.Unlock()
++	if !outage && age < c.reconnect.takeover {
++		return fmt.Errorf("%w: signed out by the gateway, the account may be in use on another device", client.ErrSessionEnded)
++	}
++	if !c.sleep(c.reconnect.signInInterval - age) {
++		return net.ErrClosed
++	}
++	log.Println("MotionPro session expired, signing in again")
++	err := c.login(c.ctx)
++	if errors.Is(err, ErrLoginRejected) {
++		return fmt.Errorf("%w: %v", client.ErrSessionEnded, err)
++	}
++	return err
++}
++
++// sleep 等待一段时间，客户端关闭时提前返回 false。
++func (c *Client) sleep(duration time.Duration) bool {
++	ctx, cancel := context.WithTimeout(c.ctx, duration)
++	defer cancel()
++	<-ctx.Done()
++	return c.ctx.Err() == nil
++}
+diff --git a/client/motionpro/l3conn_test.go b/client/motionpro/l3conn_test.go
+new file mode 100644
+index 0000000..f25bbc9
+--- /dev/null
++++ b/client/motionpro/l3conn_test.go
+@@ -0,0 +1,307 @@
++package motionpro
++
++import (
++	"bytes"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	stdlog "log"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/akirasalvare/fdu-connect/client"
++)
++
++func fastReconnect(c *Client) {
++	c.reconnect = reconnectPolicy{firstDelay: 5 * time.Millisecond, maxDelay: 20 * time.Millisecond}
++}
++
++type lockedBuffer struct {
++	mu     sync.Mutex
++	buffer bytes.Buffer
++}
++
++func (b *lockedBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buffer.Write(p)
++}
++
++func (b *lockedBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.buffer.String()
++}
++
++func readError(t *testing.T, conn io.Reader) error {
++	t.Helper()
++	done := make(chan error, 1)
++	go func() {
++		_, err := conn.Read(make([]byte, 1500))
++		done <- err
++	}()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(5 * time.Second):
++		t.Fatal("Read did not return")
++		return nil
++	}
++}
++
++func TestLostTunnelIsReopenedWithTheSameSession(t *testing.T) {
++	g := startGateway(t)
++	c, dialer := newTestClient(t, g)
++	fastReconnect(c)
++	setup(t, c)
++	conn, first := openL3(t, c), g.acceptTunnel()
++
++	updated := make(chan net.IP, 1)
++	client.RegisterIPUpdateHandler(c, func(ip net.IP) error {
++		updated <- ip
++		return nil
++	})
++	g.mu.Lock()
++	g.network = fmt.Sprintf(`{"client_ipv4":%d}`, wireIP("198.51.100.99"))
++	g.mu.Unlock()
++	dialer.route(testHost+":443", nil)
++	_ = first.Close()
++
++	received := make(chan []byte, 1)
++	go func() {
++		buffer := make([]byte, 1500)
++		n, _ := conn.Read(buffer)
++		received <- buffer[:n]
++	}()
++	time.Sleep(30 * time.Millisecond)
++	if n, err := conn.Write(ipv4Packet(60, 1)); n != 60 || err != nil {
++		t.Fatalf("Write while disconnected = %d, %v", n, err)
++	}
++	dialer.route(testHost+":443", g)
++
++	second := g.acceptTunnel()
++	if second.session != first.session || g.loginCount() != 1 {
++		t.Fatalf("session was not reused (logins = %d)", g.loginCount())
++	}
++	select {
++	case ip := <-updated:
++		if ip.String() != "198.51.100.99" {
++			t.Fatalf("updated IP = %s", ip)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("new address was not reported")
++	}
++	want := ipv4Packet(80, 7)
++	second.send(t, want)
++	select {
++	case got := <-received:
++		if !bytes.Equal(got, want) {
++			t.Fatalf("got %d bytes after reconnecting", len(got))
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("no packet after reconnecting")
++	}
++}
++
++func TestExpiredSessionSignsInOnceMore(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	fastReconnect(c)
++	setup(t, c)
++	conn, first := openL3(t, c), g.acceptTunnel()
++
++	g.endSessions()
++	_ = first.Close()
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++	if second := g.acceptTunnel(); second.session == first.session {
++		t.Fatal("expired session was reused")
++	}
++	if g.loginCount() != 2 {
++		t.Fatalf("logins = %d, want 2", g.loginCount())
++	}
++}
++
++// 密码在连接期间被修改时只试一次，避免锁定账号。
++func TestRejectedSignInEndsTheSession(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	fastReconnect(c)
++	setup(t, c)
++	conn, first := openL3(t, c), g.acceptTunnel()
++
++	g.mu.Lock()
++	g.password = "changed"
++	g.mu.Unlock()
++	g.endSessions()
++	_ = first.Close()
++	if err := readError(t, conn); !errors.Is(err, client.ErrSessionEnded) {
++		t.Fatalf("Read error = %v, want ErrSessionEnded", err)
++	}
++	if g.loginCount() != 2 {
++		t.Fatalf("logins = %d, want 2", g.loginCount())
++	}
++}
++
++// 刚登录就被网关下线，多半是同一账号在别处登录；此时让出，不互相挤下线。
++func TestSessionTakenOverByAnotherDeviceIsNotReclaimed(t *testing.T) {
++	for name, hangUp := range map[string]func(*peer){
++		"closed": func(p *peer) { _ = p.Close() },
++		"reset": func(p *peer) {
++			raw := p.Conn.(*tls.Conn).NetConn().(*net.TCPConn)
++			_ = raw.SetLinger(0)
++			_ = raw.Close()
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			g := startGateway(t)
++			c, _ := newTestClient(t, g)
++			fastReconnect(c)
++			c.reconnect.takeover = time.Minute
++			setup(t, c)
++			conn, first := openL3(t, c), g.acceptTunnel()
++
++			g.endSessions()
++			hangUp(first)
++			if err := readError(t, conn); !errors.Is(err, client.ErrSessionEnded) {
++				t.Fatalf("Read error = %v, want ErrSessionEnded", err)
++			}
++			if g.loginCount() != 1 {
++				t.Fatalf("logins = %d, want 1", g.loginCount())
++			}
++		})
++	}
++}
++
++// 网络中断期间会话过期与其他设备无关，恢复后应自动登录。
++func TestOutageWithAnExpiredSessionSignsInAgain(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	fastReconnect(c)
++	c.reconnect.takeover = time.Minute
++	setup(t, c)
++	c.tunnel.keepAlive = 30 * time.Millisecond
++	conn, first := openL3(t, c), g.acceptTunnel()
++
++	g.endSessions()
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++	if second := g.acceptTunnel(); second.session == first.session || g.loginCount() != 2 {
++		t.Fatalf("logins = %d, want 2", g.loginCount())
++	}
++}
++
++func TestLongOutageDoesNotFloodTheLog(t *testing.T) {
++	var output lockedBuffer
++	stdlog.SetOutput(&output)
++	t.Cleanup(func() { stdlog.SetOutput(os.Stderr) })
++
++	g := startGateway(t)
++	c, dialer := newTestClient(t, g)
++	c.reconnect = reconnectPolicy{firstDelay: time.Millisecond, maxDelay: 2 * time.Millisecond}
++	setup(t, c)
++	conn, first := openL3(t, c), g.acceptTunnel()
++	dialer.route(testHost+":443", nil)
++	_ = first.Close()
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++
++	deadline := time.Now().Add(5 * time.Second)
++	for dialer.dialCount() < 40 {
++		if time.Now().After(deadline) {
++			t.Fatal("reconnect attempts stopped")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	if lines := strings.Count(output.String(), "reconnect failed"); lines == 0 || lines > 5 {
++		t.Fatalf("reconnect failures logged %d times", lines)
++	}
++}
++
++func TestSilentGatewayIsProbedAndReplaced(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	fastReconnect(c)
++	setup(t, c)
++	c.tunnel.keepAlive = 120 * time.Millisecond
++	conn, first := openL3(t, c), g.acceptTunnel()
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++
++	probe := make([]byte, 64)
++	_ = first.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, err := first.Read(probe)
++	if err != nil || !bytes.Equal(probe[:n], keepAlivePacket[:]) {
++		t.Fatalf("probe = % x, %v", probe[:n], err)
++	}
++	if second := g.acceptTunnel(); second.session != first.session {
++		t.Fatal("silent tunnel was not reopened with the same session")
++	}
++}
++
++func TestAnsweredProbesKeepTheTunnel(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	fastReconnect(c)
++	setup(t, c)
++	c.tunnel.keepAlive = 500 * time.Millisecond
++	conn, tunnel := openL3(t, c), g.acceptTunnel()
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++
++	buffer := make([]byte, 64)
++	for range 3 {
++		_ = tunnel.SetReadDeadline(time.Now().Add(5 * time.Second))
++		n, err := tunnel.Read(buffer)
++		if err != nil {
++			t.Fatalf("probe: %v", err)
++		}
++		tunnel.send(t, buffer[:n])
++	}
++	select {
++	case <-g.tunnels:
++		t.Fatal("tunnel was replaced although the gateway answered")
++	default:
++	}
++}
++
++func TestReadStopsWhenTheClientCloses(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++	conn := openL3(t, c)
++	g.acceptTunnel()
++
++	time.AfterFunc(30*time.Millisecond, c.Close)
++	if err := readError(t, conn); !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("Read error = %v, want net.ErrClosed", err)
++	}
++	if n, err := conn.Write(ipv4Packet(60, 1)); n != 60 || err != nil {
++		t.Fatalf("Write after close = %d, %v", n, err)
++	}
++}
++
++// 隧道一建好就被断开时要逐次拉长间隔，不能反复冲击网关。
++func TestUnstableTunnelsAreRetriedMoreSlowly(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	c.reconnect = reconnectPolicy{firstDelay: 20 * time.Millisecond, maxDelay: 100 * time.Millisecond}
++	setup(t, c)
++	conn := openL3(t, c)
++	go func() { _, _ = conn.Read(make([]byte, 1500)) }()
++
++	opened := 0
++	for deadline := time.After(400 * time.Millisecond); ; {
++		select {
++		case tunnel := <-g.tunnels:
++			opened++
++			_ = tunnel.Close()
++			continue
++		case <-deadline:
++		}
++		break
++	}
++	if opened < 4 || opened > 9 {
++		t.Fatalf("tunnel was opened %d times in 400ms", opened)
++	}
++}
+diff --git a/client/motionpro/login.go b/client/motionpro/login.go
+new file mode 100644
+index 0000000..5f412b7
+--- /dev/null
++++ b/client/motionpro/login.go
+@@ -0,0 +1,194 @@
++package motionpro
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/cookiejar"
++	"net/url"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/akirasalvare/fdu-connect/log"
++)
++
++const (
++	portalPath    = "/prx/000/http/localhost/"
++	loginPath     = portalPath + "login"
++	logoutPath    = portalPath + "logout"
++	sessionPrefix = "ANsession"
++	userAgent     = "fdu-connect"
++
++	maxRedirects = 4
++	maxPageSize  = 64 << 10
++	maxTitle     = 60
++)
++
++var (
++	titlePattern = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
++	fieldPattern = regexp.MustCompile(`(?is)<(?:input|select)\b[^>]*?\sname\s*=\s*["']?([\w.-]+)`)
++)
++
++// page 是登录门户的一次应答。
++type page struct {
++	status int
++	path   string
++	next   string // 仍在门户内的跳转目标
++	body   []byte
++}
++
++// String 概括页面，便于判断网关是否要求额外验证。只含标题和字段名，不含已填写的内容。
++func (p page) String() string {
++	parts := []string{fmt.Sprintf("status %d", p.status), p.path}
++	if title := titlePattern.FindSubmatch(p.body); title != nil {
++		text := []rune(strings.Join(strings.Fields(string(title[1])), " "))
++		parts = append(parts, string(text[:min(len(text), maxTitle)]))
++	}
++	var fields []string
++	for _, field := range fieldPattern.FindAllSubmatch(p.body, 12) {
++		fields = append(fields, string(field[1]))
++	}
++	if len(fields) > 0 {
++		parts = append(parts, "fields "+strings.Join(fields, " "))
++	}
++	return strings.Join(parts, ", ")
++}
++
++// locate 找到有登录页的地址。账号密码只会发往通过这项检查的服务器。
++func (c *Client) locate(ctx context.Context) error {
++	var failure error
++	for _, address := range c.addresses {
++		c.mu.Lock()
++		c.address = address
++		c.mu.Unlock()
++		c.http.CloseIdleConnections()
++
++		found, err := c.request(ctx, http.MethodGet, loginPath, "")
++		if err == nil && found.status >= 400 {
++			err = fmt.Errorf("%w (status %d)", ErrNotGateway, found.status)
++		}
++		if err == nil {
++			return nil
++		}
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		if failure == nil {
++			failure = err
++		}
++		log.Printf("MotionPro gateway %s is not usable: %v", address, err)
++	}
++	return failure
++}
++
++// login 提交一次账号密码。学校会锁定连续输错的账号，因此被拒后不重试。
++func (c *Client) login(ctx context.Context) error {
++	jar, err := cookiejar.New(nil)
++	if err != nil {
++		return err
++	}
++	c.mu.Lock()
++	c.cookies = jar
++	c.mu.Unlock()
++
++	form := "method=&uname=" + formValue(c.username) + "&pwd=" + formValue(c.password)
++	shown, err := c.request(ctx, http.MethodPost, loginPath, form)
++	if err != nil {
++		return err
++	}
++	for hops := 0; shown.next != "" && hops < maxRedirects; hops++ {
++		following, err := c.request(ctx, http.MethodGet, shown.next, "")
++		if err != nil {
++			// 会话在首个应答里已经给出，后续页面打不开不影响隧道。
++			if c.signedIn() {
++				break
++			}
++			return err
++		}
++		shown = following
++	}
++	if !c.signedIn() {
++		return fmt.Errorf("%w (%s)", ErrLoginRejected, shown)
++	}
++	c.mu.Lock()
++	// 去掉单调时钟，睡眠时间也计入登录时长。
++	c.signedInAt = time.Now().Round(0)
++	c.mu.Unlock()
++	return nil
++}
++
++// logout 尽力退出登录，失败时会话由网关自行过期。
++func (c *Client) logout() {
++	if !c.signedIn() {
++		return
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
++	defer cancel()
++	if _, err := c.request(ctx, http.MethodGet, logoutPath, ""); err != nil {
++		log.Printf("MotionPro sign-out failed: %v", err)
++		return
++	}
++	log.Println("MotionPro signed out")
++}
++
++// request 访问一次登录门户并保存 Cookie，不跟随跳转。
++func (c *Client) request(ctx context.Context, method, path, form string) (page, error) {
++	request, err := http.NewRequestWithContext(ctx, method, c.portal.String()+path, strings.NewReader(form))
++	if err != nil {
++		return page{}, err
++	}
++	request.Header.Set("User-Agent", userAgent)
++	if method == http.MethodPost {
++		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	}
++	jar := c.cookieJar()
++	for _, cookie := range jar.Cookies(request.URL) {
++		request.AddCookie(cookie)
++	}
++	response, err := c.http.Do(request)
++	if err != nil {
++		return page{}, err
++	}
++	defer response.Body.Close()
++	jar.SetCookies(request.URL, response.Cookies())
++	if response.StatusCode >= 500 {
++		return page{}, fmt.Errorf("gateway is unavailable (status %d)", response.StatusCode)
++	}
++	shown := page{status: response.StatusCode, path: request.URL.Path}
++	if target, err := response.Location(); err == nil && response.StatusCode < 400 &&
++		target.Host == request.URL.Host && strings.HasPrefix(target.Path, portalPath) {
++		shown.next = target.RequestURI()
++	}
++	shown.body, err = io.ReadAll(io.LimitReader(response.Body, maxPageSize))
++	return shown, err
++}
++
++func (c *Client) cookieJar() http.CookieJar {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.cookies
++}
++
++// cookieHeader 返回建立隧道时携带的全部 Cookie。
++func (c *Client) cookieHeader() string {
++	var pairs []string
++	for _, cookie := range c.cookieJar().Cookies(c.portal) {
++		pairs = append(pairs, cookie.Name+"="+cookie.Value)
++	}
++	return strings.Join(pairs, "; ")
++}
++
++func (c *Client) signedIn() bool {
++	for _, cookie := range c.cookieJar().Cookies(c.portal) {
++		if strings.HasPrefix(cookie.Name, sessionPrefix) {
++			return true
++		}
++	}
++	return false
++}
++
++func formValue(value string) string {
++	return strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
++}
+diff --git a/client/motionpro/tunnel.go b/client/motionpro/tunnel.go
+new file mode 100644
+index 0000000..70076e1
+--- /dev/null
++++ b/client/motionpro/tunnel.go
+@@ -0,0 +1,370 @@
++package motionpro
++
++import (
++	"bufio"
++	"context"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/textproto"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"inet.af/netaddr"
++)
++
++const (
++	messageHeaderSize = 16
++	maxConfigSize     = 1 << 20
++	readBufferSize    = 64 << 10
++	ipv4HeaderSize    = 20
++	ipv6HeaderSize    = 40
++	writeTimeout      = 10 * time.Second
++
++	defaultKeepAlive = 30 * time.Second
++	minKeepAlive     = 10 * time.Second
++	maxKeepAlive     = 60 * time.Second
++)
++
++var (
++	// 协商的两条固定请求：先取隧道参数，再取地址、路由和 DNS。
++	sessionRequest = [16]byte{0: 0x50}
++	networkRequest = [48]byte{
++		0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
++		0x01, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x02, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x52, 0x54, 0x00, 0xde, 0xa2, 0xa6, 0x00, 0x00,
++	}
++	// 控制包借用 IPv4 头，协议号 0xff，类型 1 为保活。
++	keepAlivePacket = [ipv4HeaderSize]byte{0: 0x45, 3: ipv4HeaderSize, 9: 0xff, 13: 1}
++
++	errGatewaySilent = errors.New("gateway stopped responding")
++)
++
++// network 是网关分配给本次会话的网络配置。
++type network struct {
++	ip      net.IP
++	dns     []string
++	domains []string
++	routes  *netaddr.IPSet
++}
++
++// tunnel 是一条已协商完成、可收发 IP 包的连接。
++type tunnel struct {
++	conn      net.Conn
++	reader    *bufio.Reader
++	openedAt  time.Time
++	keepAlive time.Duration
++	lastRead  atomic.Int64
++	writeMu   sync.Mutex
++
++	reason    atomic.Pointer[error]
++	done      chan struct{}
++	closeOnce sync.Once
++}
++
++func newTunnel(conn net.Conn) *tunnel {
++	t := &tunnel{
++		conn:      conn,
++		reader:    bufio.NewReaderSize(conn, readBufferSize),
++		openedAt:  time.Now(),
++		keepAlive: defaultKeepAlive,
++		done:      make(chan struct{}),
++	}
++	t.lastRead.Store(time.Now().UnixNano())
++	return t
++}
++
++func (t *tunnel) Close() {
++	t.closeOnce.Do(func() {
++		close(t.done)
++		_ = t.conn.Close()
++	})
++}
++
++// fail 记录断开原因并关闭连接，读取端会得到这个原因。
++func (t *tunnel) fail(reason error) {
++	t.reason.CompareAndSwap(nil, &reason)
++	t.Close()
++}
++
++// openTunnel 用当前会话建立隧道。会话失效时返回 errSessionExpired。
++func (c *Client) openTunnel(ctx context.Context) (*tunnel, network, error) {
++	conn, err := c.connect(ctx)
++	if err != nil {
++		return nil, network{}, err
++	}
++	_ = conn.SetDeadline(time.Now().Add(requestTimeout))
++	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
++	t := newTunnel(conn)
++	assigned, err := c.negotiate(t)
++	if !stop() && err == nil {
++		err = ctx.Err()
++	}
++	if err != nil {
++		t.Close()
++		return nil, network{}, err
++	}
++	_ = conn.SetDeadline(time.Time{})
++	return t, assigned, nil
++}
++
++func (c *Client) negotiate(t *tunnel) (network, error) {
++	request := strings.Join([]string{
++		"GET /vpntunnel HTTP/1.1",
++		"Host: " + c.portal.Host,
++		"User-Agent: " + userAgent,
++		"Cookie: " + c.cookieHeader(),
++		"appid: SSPVPN",
++		"clientid: " + c.clientID,
++		"cpuid: " + c.clientID,
++		"hostname: LabVPN",
++		"payload-ip-version: 6",
++		"x-devtype: 6",
++		"", "",
++	}, "\r\n")
++	if _, err := io.WriteString(t.conn, request); err != nil {
++		return network{}, err
++	}
++	if err := readTunnelResponse(t.reader); err != nil {
++		return network{}, err
++	}
++
++	var session struct {
++		KeepAlive int64 `json:"keepalive_interval"`
++	}
++	if err := t.exchange(sessionRequest[:], &session); err != nil {
++		return network{}, fmt.Errorf("read tunnel settings: %w", err)
++	}
++	if session.KeepAlive > 0 {
++		t.keepAlive = min(max(time.Duration(session.KeepAlive)*time.Second, minKeepAlive), maxKeepAlive)
++	}
++
++	var config networkConfig
++	if err := t.exchange(networkRequest[:], &config); err != nil {
++		return network{}, fmt.Errorf("read network settings: %w", err)
++	}
++	return config.network()
++}
++
++// readTunnelResponse 只读到响应头结束，之后的内容都是隧道数据。
++func readTunnelResponse(reader *bufio.Reader) error {
++	text := textproto.NewReader(reader)
++	status, err := text.ReadLine()
++	if err != nil {
++		return err
++	}
++	if _, err := text.ReadMIMEHeader(); err != nil {
++		return err
++	}
++	_, code, _ := strings.Cut(status, " ")
++	switch {
++	case strings.HasPrefix(code, "200"), strings.HasPrefix(code, "201"):
++		return nil
++	case strings.HasPrefix(code, "30"):
++		return errSessionExpired
++	default:
++		return fmt.Errorf("gateway refused the tunnel: %s", strings.TrimSpace(code))
++	}
++}
++
++// exchange 发送一条协商请求并解析应答中的 JSON。
++func (t *tunnel) exchange(request []byte, target any) error {
++	if _, err := t.conn.Write(request); err != nil {
++		return err
++	}
++	if err := t.skipPadding(); err != nil {
++		return err
++	}
++	if _, err := io.CopyN(io.Discard, t.reader, messageHeaderSize); err != nil {
++		return err
++	}
++	if first, err := t.reader.Peek(1); err != nil {
++		return err
++	} else if first[0] != '{' {
++		return errors.New("unexpected reply")
++	}
++	// 应答可能跨越多个 TLS 记录，读到完整的 JSON 对象为止，不多取后面的数据。
++	err := json.NewDecoder(io.LimitReader(byteReader{t.reader}, maxConfigSize)).Decode(target)
++	var mismatch *json.UnmarshalTypeError
++	if errors.As(err, &mismatch) {
++		return nil
++	}
++	return err
++}
++
++// skipPadding 跳过上一条应答末尾的零字节。
++func (t *tunnel) skipPadding() error {
++	for {
++		next, err := t.reader.Peek(1)
++		if err != nil {
++			return err
++		}
++		if next[0] != 0 {
++			return nil
++		}
++		_, _ = t.reader.Discard(1)
++	}
++}
++
++// watch 在空闲时探测网关，连续两个周期收不到任何数据就断开，由读取端重连。
++// 空闲时间按系统时钟计算，电脑从睡眠中醒来后能立即发现旧连接已失效。
++func (t *tunnel) watch() {
++	ticker := time.NewTicker(t.keepAlive / 6)
++	defer ticker.Stop()
++	var probed time.Time
++	for {
++		select {
++		case <-t.done:
++			return
++		case <-ticker.C:
++		}
++		now := time.Now().Round(0)
++		idle := now.Sub(time.Unix(0, t.lastRead.Load()))
++		switch {
++		case idle >= 2*t.keepAlive:
++			t.fail(errGatewaySilent)
++			return
++		case idle >= t.keepAlive && now.Sub(probed) >= t.keepAlive:
++			probed = now
++			if err := t.writePacket(keepAlivePacket[:]); err != nil {
++				t.fail(err)
++				return
++			}
++		}
++	}
++}
++
++// readPacket 读取下一个 IPv4 包。控制包、IPv6 包和超长的包会被跳过。
++func (t *tunnel) readPacket(p []byte) (int, error) {
++	n, err := t.nextPacket(p)
++	if err != nil {
++		if reason := t.reason.Load(); reason != nil {
++			err = *reason
++		}
++	}
++	return n, err
++}
++
++func (t *tunnel) nextPacket(p []byte) (int, error) {
++	for {
++		if err := t.skipPadding(); err != nil {
++			return 0, err
++		}
++		header, err := t.reader.Peek(ipv4HeaderSize)
++		if err != nil {
++			return 0, err
++		}
++		t.lastRead.Store(time.Now().UnixNano())
++		size, wanted := 0, false
++		switch header[0] >> 4 {
++		case 4:
++			size = int(binary.BigEndian.Uint16(header[2:]))
++			control := header[0] == 0x45 && header[9] == 0xff
++			wanted = !control && size <= len(p)
++		case 6:
++			size = int(binary.BigEndian.Uint16(header[4:])) + ipv6HeaderSize
++		}
++		if size < ipv4HeaderSize {
++			return 0, errors.New("gateway sent unexpected data")
++		}
++		if wanted {
++			return io.ReadFull(t.reader, p[:size])
++		}
++		if _, err := t.reader.Discard(size); err != nil {
++			return 0, err
++		}
++	}
++}
++
++func (t *tunnel) writePacket(p []byte) error {
++	t.writeMu.Lock()
++	defer t.writeMu.Unlock()
++	_ = t.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
++	_, err := t.conn.Write(p)
++	return err
++}
++
++type byteReader struct{ source io.Reader }
++
++func (r byteReader) Read(p []byte) (int, error) {
++	if len(p) > 1 {
++		p = p[:1]
++	}
++	return r.source.Read(p)
++}
++
++// networkConfig 对应网关的 JSON。IPv4 地址以小端整数表示。
++type networkConfig struct {
++	ClientIPv4 int64      `json:"client_ipv4"`
++	Include    routeGroup `json:"include_network_resource"`
++	Exclude    routeGroup `json:"exclude_network_resource"`
++	DNSServers []struct {
++		IPv4 []int64 `json:"ipv4"`
++	} `json:"dns_servers"`
++	SearchDomains []string `json:"search_domains"`
++}
++
++type routeGroup struct {
++	IPv4 []struct {
++		IP   int64 `json:"ip"`
++		Mask int64 `json:"mask"`
++	} `json:"ipv4"`
++}
++
++func (config networkConfig) network() (network, error) {
++	assigned := network{ip: wireAddress(config.ClientIPv4)}
++	if assigned.ip.IsUnspecified() {
++		return network{}, errors.New("gateway did not assign an address")
++	}
++	for _, group := range config.DNSServers {
++		for _, value := range group.IPv4 {
++			if server := wireAddress(value); !server.IsUnspecified() {
++				assigned.dns = append(assigned.dns, server.String())
++			}
++		}
++	}
++	for _, domain := range config.SearchDomains {
++		if domain = strings.ToLower(strings.Trim(strings.TrimSpace(domain), ".")); domain != "" {
++			assigned.domains = append(assigned.domains, domain)
++		}
++	}
++
++	var routes netaddr.IPSetBuilder
++	include := config.Include.prefixes()
++	if len(include) == 0 {
++		include = []netaddr.IPPrefix{netaddr.MustParseIPPrefix("0.0.0.0/0")}
++	}
++	for _, prefix := range include {
++		routes.AddPrefix(prefix)
++	}
++	for _, prefix := range config.Exclude.prefixes() {
++		routes.RemovePrefix(prefix)
++	}
++	var err error
++	assigned.routes, err = routes.IPSet()
++	return assigned, err
++}
++
++func (group routeGroup) prefixes() []netaddr.IPPrefix {
++	var prefixes []netaddr.IPPrefix
++	for _, item := range group.IPv4 {
++		bits, size := net.IPMask(wireAddress(item.Mask)).Size()
++		address, ok := netaddr.FromStdIP(wireAddress(item.IP))
++		if size == 0 || !ok {
++			continue
++		}
++		prefixes = append(prefixes, netaddr.IPPrefixFrom(address, uint8(bits)).Masked())
++	}
++	return prefixes
++}
++
++func wireAddress(value int64) net.IP {
++	ip := make(net.IP, net.IPv4len)
++	binary.LittleEndian.PutUint32(ip, uint32(value))
++	return ip
++}
+diff --git a/client/motionpro/tunnel_test.go b/client/motionpro/tunnel_test.go
+new file mode 100644
+index 0000000..506f8f9
+--- /dev/null
++++ b/client/motionpro/tunnel_test.go
+@@ -0,0 +1,147 @@
++package motionpro
++
++import (
++	"bytes"
++	"context"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++	"time"
++)
++
++// ipv4Packet 生成指定总长度的 IPv4 包，内容以 mark 填充。
++func ipv4Packet(size int, mark byte) []byte {
++	packet := bytes.Repeat([]byte{mark}, size)
++	copy(packet, []byte{0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2})
++	binary.BigEndian.PutUint16(packet[2:], uint16(size))
++	return packet
++}
++
++func ipv6Packet(payload int) []byte {
++	packet := make([]byte, 40+payload)
++	packet[0] = 0x60
++	binary.BigEndian.PutUint16(packet[4:], uint16(payload))
++	return packet
++}
++
++func openL3(t *testing.T, c *Client) io.ReadWriteCloser {
++	t.Helper()
++	conn, err := c.NewL3Conn()
++	if err != nil {
++		t.Fatalf("NewL3Conn: %v", err)
++	}
++	return conn
++}
++
++func readPacket(t *testing.T, conn io.Reader) []byte {
++	t.Helper()
++	type result struct {
++		packet []byte
++		err    error
++	}
++	done := make(chan result, 1)
++	go func() {
++		buffer := make([]byte, 1500)
++		n, err := conn.Read(buffer)
++		done <- result{buffer[:n], err}
++	}()
++	select {
++	case got := <-done:
++		if got.err != nil {
++			t.Fatalf("Read: %v", got.err)
++		}
++		return got.packet
++	case <-time.After(5 * time.Second):
++		t.Fatal("no packet arrived")
++		return nil
++	}
++}
++
++func (p *peer) send(t *testing.T, data ...[]byte) {
++	t.Helper()
++	if _, err := p.Write(bytes.Join(data, nil)); err != nil {
++		t.Fatalf("gateway write: %v", err)
++	}
++}
++
++// 网关会把多个包合并到一个 TLS 记录，也会把一个包拆到多个记录。
++func TestIncomingPacketsKeepTheirBoundaries(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++	conn, tunnel := openL3(t, c), g.acceptTunnel()
++
++	first, second, third := ipv4Packet(1400, 1), ipv4Packet(28, 2), ipv4Packet(900, 3)
++	control := []byte{0x45, 0, 0, 20, 0, 0, 0, 0, 0, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0}
++	tunnel.send(t, first[:3])
++	tunnel.send(t, first[3:700])
++	tunnel.send(t, first[700:], control, second, ipv6Packet(30), ipv4Packet(1600, 9), third[:10])
++	tunnel.send(t, third[10:])
++
++	for index, want := range [][]byte{first, second, third} {
++		if got := readPacket(t, conn); !bytes.Equal(got, want) {
++			t.Fatalf("packet %d: got %d bytes, want %d", index, len(got), len(want))
++		}
++	}
++}
++
++func TestEachOutgoingPacketIsOneRecord(t *testing.T) {
++	g := startGateway(t)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++	conn, tunnel := openL3(t, c), g.acceptTunnel()
++
++	packets := [][]byte{ipv4Packet(1400, 1), ipv4Packet(40, 2), ipv4Packet(1400, 3)}
++	for _, packet := range packets {
++		if n, err := conn.Write(packet); err != nil || n != len(packet) {
++			t.Fatalf("Write = %d, %v", n, err)
++		}
++	}
++	buffer := make([]byte, 16<<10)
++	_ = tunnel.SetReadDeadline(time.Now().Add(5 * time.Second))
++	for index, want := range packets {
++		n, err := tunnel.Read(buffer)
++		if err != nil || !bytes.Equal(buffer[:n], want) {
++			t.Fatalf("record %d: got %d bytes (%v), want %d", index, n, err, len(want))
++		}
++	}
++}
++
++func TestSplitTunnelRoutesAreRead(t *testing.T) {
++	g := startGateway(t)
++	g.network = fmt.Sprintf(
++		`{"client_ipv4":%d,"include_network_resource":{"ipv4":[{"ip":%d,"mask":%d}]},"exclude_network_resource":{"ipv4":[{"ip":%d,"mask":%d}]},"dns_servers":null,"search_domains":"none"}`,
++		wireIP("10.8.0.2"), wireIP("10.0.0.0"), wireIP("255.0.0.0"), wireIP("10.128.0.0"), wireIP("255.128.0.0"),
++	)
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++
++	domains, cidrs := c.Routes()
++	if len(domains) != 0 || strings.Join(cidrs, ",") != "10.0.0.0/9" {
++		t.Fatalf("Routes = %v, %v", domains, cidrs)
++	}
++	if _, err := c.DNSServer(); err == nil {
++		t.Fatal("a DNS server was reported although none was assigned")
++	}
++}
++
++func TestMissingRoutesMeanFullTunnel(t *testing.T) {
++	g := startGateway(t)
++	g.network = fmt.Sprintf(`{"client_ipv4":%d}`, wireIP("10.8.0.2"))
++	c, _ := newTestClient(t, g)
++	setup(t, c)
++	if _, cidrs := c.Routes(); strings.Join(cidrs, ",") != "0.0.0.0/0" {
++		t.Fatalf("Routes = %v", cidrs)
++	}
++}
++
++func TestSessionWithoutAnAddressIsAnError(t *testing.T) {
++	g := startGateway(t)
++	g.network = `{"client_ipv4":0}`
++	c, _ := newTestClient(t, g)
++	if err := c.Setup(context.Background()); err == nil || !strings.Contains(err.Error(), "did not assign an address") {
++		t.Fatalf("Setup error = %v", err)
++	}
++}
+diff --git a/init.go b/init.go
+index 0e079e8..0e73b8e 100644
+--- a/init.go
++++ b/init.go
+@@ -69,9 +69,9 @@ func fduConnectVersionString() string {
+ 
+ func newFlagSet(defaults configs.Config) *pflag.FlagSet {
+ 	flags := pflag.NewFlagSet("fdu-connect", pflag.ContinueOnError)
+-	flags.String("protocol", defaults.Protocol, "Protocol (easyconnect, atrust)")
+-	flags.String("server", defaults.ServerAddress, "EasyConnect/aTrust server address")
+-	flags.Int("port", defaults.ServerPort, "EasyConnect/aTrust port address")
++	flags.String("protocol", defaults.Protocol, "Protocol (easyconnect, atrust, motionpro)")
++	flags.String("server", defaults.ServerAddress, "VPN server address")
++	flags.Int("port", defaults.ServerPort, "VPN server port")
+ 	flags.String("username", defaults.Username, "Your username")
+ 	flags.String("password", defaults.Password, "Your password")
+ 	flags.String("totp-secret", defaults.TOTPSecret, "TOTP secret")
+@@ -425,7 +425,9 @@ func parseProxyDomains(value string) []string {
+ }
+ 
+ func validateConfig(cfg configs.Config) error {
+-	if cfg.Protocol != "easyconnect" && cfg.Protocol != "atrust" {
++	switch cfg.Protocol {
++	case "easyconnect", "atrust", "motionpro":
++	default:
+ 		return fmt.Errorf("unsupported VPN protocol: %s", cfg.Protocol)
+ 	}
+ 	if cfg.ServerPort < 1 || cfg.ServerPort > 65535 {
+@@ -465,6 +467,12 @@ func validateConnectConfig(cfg configs.Config) error {
+ 		}
+ 		return nil
+ 	}
++	if cfg.Protocol == "motionpro" {
++		if cfg.Username == "" || cfg.Password == "" {
++			return errors.New("FDU Connect: missing required arguments")
++		}
++		return nil
++	}
+ 
+ 	var primaryCredentialsPresent bool
+ 	switch cfg.AuthType {
+diff --git a/init_test.go b/init_test.go
+index 5089a38..3384628 100644
+--- a/init_test.go
++++ b/init_test.go
+@@ -285,3 +285,25 @@ func writeConfig(t *testing.T, contents string) string {
+ 	}
+ 	return path
+ }
++
++func TestMotionProRequiresAnAccount(t *testing.T) {
++	options, _, err := loadStartupOptions(
++		[]string{"-protocol", "motionpro", "-server", "vpn.tongji.cn"},
++		func() []string { return []string{"FDU_CONNECT_USERNAME=2150000", "FDU_CONNECT_PASSWORD=secret"} },
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := options.Config
++	if err := validateConnectConfig(cfg); err != nil {
++		t.Fatalf("complete account was refused: %v", err)
++	}
++	cfg.Password = ""
++	if err := validateConnectConfig(cfg); err == nil {
++		t.Fatal("missing password was accepted")
++	}
++	cfg.Username, cfg.Password = "", "secret"
++	if err := validateConnectConfig(cfg); err == nil {
++		t.Fatal("missing username was accepted")
++	}
++}
+diff --git a/internal/hook_func/session_end.go b/internal/hook_func/session_end.go
+new file mode 100644
+index 0000000..8452e90
+--- /dev/null
++++ b/internal/hook_func/session_end.go
+@@ -0,0 +1,23 @@
++package hook_func
++
++import (
++	"context"
++	"errors"
++	"os"
++
++	"github.com/akirasalvare/fdu-connect/client"
++	"github.com/akirasalvare/fdu-connect/log"
++)
++
++var exit = os.Exit
++
++// ExitOnSessionEnd 在登录状态无法恢复时先清理再退出，由外层决定是否重新连接。
++// 其他错误不处理。
++func ExitOnSessionEnd(err error) {
++	if !errors.Is(err, client.ErrSessionEnded) {
++		return
++	}
++	log.Println(err)
++	ExecTerminalFunc(context.Background())
++	exit(2)
++}
+diff --git a/internal/hook_func/session_end_test.go b/internal/hook_func/session_end_test.go
+new file mode 100644
+index 0000000..39889f4
+--- /dev/null
++++ b/internal/hook_func/session_end_test.go
+@@ -0,0 +1,28 @@
++package hook_func
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"testing"
++
++	"github.com/akirasalvare/fdu-connect/client"
++)
++
++func TestExitOnSessionEndCleansUpFirst(t *testing.T) {
++	var events []string
++	exit = func(code int) { events = append(events, fmt.Sprintf("exit %d", code)) }
++	RegisterTerminalFunc("test", func(context.Context) error {
++		events = append(events, "cleanup")
++		return nil
++	})
++
++	ExitOnSessionEnd(errors.New("connection reset"))
++	if len(events) != 0 {
++		t.Fatalf("other errors must not end the process: %v", events)
++	}
++	ExitOnSessionEnd(fmt.Errorf("%w: signed out", client.ErrSessionEnded))
++	if fmt.Sprint(events) != "[cleanup exit 2]" {
++		t.Fatalf("events = %v", events)
++	}
++}
 diff --git a/main.go b/main.go
-index ab6b8e9..73eda27 100644
+index ab6b8e9..9eedeef 100644
 --- a/main.go
 +++ b/main.go
-@@ -17,6 +17,7 @@ import (
+@@ -17,7 +17,9 @@ import (
  	"github.com/akirasalvare/fdu-connect/client"
  	atrustclient "github.com/akirasalvare/fdu-connect/client/atrust"
  	"github.com/akirasalvare/fdu-connect/client/atrust/auth"
 +	"github.com/akirasalvare/fdu-connect/client/authchallenge"
  	easyconnectclient "github.com/akirasalvare/fdu-connect/client/easyconnect"
++	motionproclient "github.com/akirasalvare/fdu-connect/client/motionpro"
  	"github.com/akirasalvare/fdu-connect/configs"
  	"github.com/akirasalvare/fdu-connect/dial"
-@@ -178,6 +179,8 @@ func main() {
+ 	"github.com/akirasalvare/fdu-connect/internal/hook_func"
+@@ -35,6 +37,9 @@ import (
+ 	"inet.af/netaddr"
+ )
+ 
++// motionProSetupTimeout 略短于桌面端的等待时间，让具体原因先于超时返回。
++const motionProSetupTimeout = 40 * time.Second
++
+ var conf configs.Config
+ 
+ func main() {
+@@ -75,6 +80,7 @@ func main() {
+ 		log.Printf("TLS key logging enabled: %s", conf.DebugTLSLogFile)
+ 	}
+ 	var vpnClient client.Client
++	var parentExit <-chan struct{}
+ 	switch conf.Protocol {
+ 	case "easyconnect":
+ 		tlsCert := tls.Certificate{}
+@@ -178,6 +184,8 @@ func main() {
  			TLSKeyLogWriter: tlsKeyLogWriter,
  		})
  
@@ -1200,7 +3798,7 @@ index ab6b8e9..73eda27 100644
  		var saveClientDataFunc func(data []byte) error
  		if conf.ClientDataFile != "" {
  			saveClientDataFunc = func(data []byte) error {
-@@ -185,12 +188,21 @@ func main() {
+@@ -185,12 +193,21 @@ func main() {
  			}
  		}
  
@@ -1222,7 +3820,7 @@ index ab6b8e9..73eda27 100644
  			ClientData:               clientData,
  			ResourceData:             resourceData,
  			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,
-@@ -205,6 +217,11 @@ func main() {
+@@ -205,6 +222,47 @@ func main() {
  			}
  			log.Fatalf("VPN client setup error: %s", err)
  		}
@@ -1231,10 +3829,57 @@ index ab6b8e9..73eda27 100644
 +				log.Printf("Send routes to desktop: %v", err)
 +			}
 +		}
++	case "motionpro":
++		motionPro := motionproclient.NewClient(motionproclient.Options{
++			Server:          conf.ServerAddress,
++			Port:            conf.ServerPort,
++			Username:        conf.Username,
++			Password:        conf.Password,
++			UnderlayDialer:  underlayDialer,
++			TLSKeyLogWriter: tlsKeyLogWriter,
++		})
++		vpnClient = motionPro
++		parentExit = authchallenge.ParentExit()
++
++		log.Printf("VPN protocol: %s", conf.Protocol)
++		setupCtx, stopSetup := context.WithTimeout(context.Background(), motionProSetupTimeout)
++		go func() {
++			select {
++			case <-parentExit:
++				stopSetup()
++			case <-setupCtx.Done():
++			}
++		}()
++		err := motionPro.Setup(setupCtx)
++		stopSetup()
++		if err != nil {
++			motionPro.Close()
++			_ = underlayDialer.Close()
++			if tlsKeyLogWriter != nil {
++				_ = tlsKeyLogWriter.Close()
++			}
++			log.Fatalf("VPN client setup error: %s", err)
++		}
++		if handler := authchallenge.NewManagedHandler(); handler != nil {
++			if err := handler.SendRoutes(motionPro.Routes()); err != nil {
++				log.Printf("Send routes to desktop: %v", err)
++			}
++		}
  	}
  
  	log.Printf("VPN client started")
-@@ -393,7 +410,7 @@ func main() {
+@@ -243,8 +301,8 @@ func main() {
+ 		log.Println("No DNS resource")
+ 	}
+ 
+-	if conf.Protocol == "easyconnect" {
+-		if !conf.DisableFDUConfig {
++	if conf.Protocol == "easyconnect" || conf.Protocol == "motionpro" {
++		if conf.Protocol == "easyconnect" && !conf.DisableFDUConfig {
+ 			if domainResources == nil {
+ 				domainResources = make(client.DomainResources)
+ 			}
+@@ -393,7 +451,7 @@ func main() {
  	}
  
  	if conf.SocksBind != "" {
@@ -1243,6 +3888,26 @@ index ab6b8e9..73eda27 100644
  	}
  
  	if conf.HTTPBind != "" {
+@@ -432,11 +490,17 @@ func main() {
+ 		done := make(chan os.Signal, 1)
+ 		signal.Notify(done, syscall.SIGINT)
+ 		winquit.SimulateSigTermOnQuit(done)
+-		<-done
++		select {
++		case <-done:
++		case <-parentExit:
++		}
+ 	} else {
+ 		quit := make(chan os.Signal, 1)
+ 		signal.Notify(quit, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+-		<-quit
++		select {
++		case <-quit:
++		case <-parentExit:
++		}
+ 	}
+ 	log.Println("Shutdown FDU-Connect ......")
+ 	if errs := hook_func.ExecTerminalFunc(context.Background()); errs != nil {
 diff --git a/service/graceful.go b/service/graceful.go
 new file mode 100644
 index 0000000..0de3cd6
@@ -1810,3 +4475,72 @@ index 0f2e296..a372433 100644
  	hook_func.RegisterTerminalFunc("CloseSocks5Listener", func(ctx context.Context) error {
  		log.Println("Closing SOCKS5 listener...")
  		if err := listener.Close(); err != nil {
+diff --git a/stack/gvisor/stack.go b/stack/gvisor/stack.go
+index 0cef932..4dd7ae1 100644
+--- a/stack/gvisor/stack.go
++++ b/stack/gvisor/stack.go
+@@ -7,6 +7,7 @@ import (
+ 	"net"
+ 	"os"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	clientpkg "github.com/akirasalvare/fdu-connect/client"
+ 	"github.com/akirasalvare/fdu-connect/client/easyconnect"
+@@ -40,7 +41,8 @@ const maxInboundPacketSize = 1500
+ type Endpoint struct {
+ 	client clientpkg.Client
+ 
+-	l3Conn io.ReadWriteCloser
++	// Run 在后台建立连接，其他协程可能同时开始发包。
++	l3Conn atomic.Pointer[io.ReadWriteCloser]
+ 
+ 	dispatcher stack.NetworkDispatcher
+ }
+@@ -96,8 +98,8 @@ func (ep *Endpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error)
+ 	for _, packetBuffer := range list.AsSlice() {
+ 		buf := joinPacketSlices(packetBuffer.AsSlices())
+ 
+-		if ep.l3Conn != nil {
+-			n, err := ep.l3Conn.Write(buf)
++		if l3Conn := ep.l3Conn.Load(); l3Conn != nil {
++			n, err := (*l3Conn).Write(buf)
+ 			if err != nil {
+ 				if errors.Is(err, clientpkg.ErrResourceNotFound) {
+ 					log.Printf("%v", err)
+@@ -228,19 +230,20 @@ func (s *Stack) SetupIPPool(ipPool *ippool.IPPool[[]clientpkg.DomainResource]) {
+ }
+ 
+ func (s *Stack) Run() {
+-	var connErr error
+-	s.endpoint.l3Conn, connErr = s.endpoint.client.NewL3Conn()
++	l3Conn, connErr := s.endpoint.client.NewL3Conn()
+ 	if connErr != nil {
+ 		panic(connErr)
+ 	}
++	s.endpoint.l3Conn.Store(&l3Conn)
+ 	// Read from VPN server and send to gVisor stack
+ 	buf := make([]byte, maxInboundPacketSize)
+ 	for {
+-		n, err := s.endpoint.l3Conn.Read(buf)
++		n, err := l3Conn.Read(buf)
+ 		if err != nil {
+ 			if hook_func.IsTerminal() {
+ 				return
+ 			} else {
++				hook_func.ExitOnSessionEnd(err)
+ 				panic(err)
+ 			}
+ 		}
+diff --git a/stack/tun/stack.go b/stack/tun/stack.go
+index 48ed17b..15a9b2d 100644
+--- a/stack/tun/stack.go
++++ b/stack/tun/stack.go
+@@ -75,6 +75,7 @@ func (s *Stack) Run() {
+ 				if hook_func.IsTerminal() {
+ 					return
+ 				}
++				hook_func.ExitOnSessionEnd(err)
+ 				panic(err)
+ 			}
+ 			log.DebugPrintf("Recv: read %d bytes", n)

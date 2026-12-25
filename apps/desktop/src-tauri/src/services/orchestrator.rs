@@ -17,6 +17,7 @@ use crate::platform;
 use crate::services::config as config_service;
 use crate::services::core_bin;
 use crate::services::engine::{EngineMode, StartRequest};
+use crate::services::vpn::LiveSession;
 use crate::services::{campus, helper, subscription};
 use crate::state::AppState;
 
@@ -60,6 +61,7 @@ pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
             "连接已取消 / Connection cancelled",
         ));
     }
+    state.vpn.allow_sign_in();
     let result = connect_locked(state, true, epoch_before).await;
     let still_current = !state.exiting.load(Ordering::Acquire)
         && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
@@ -478,6 +480,7 @@ pub async fn set_system_proxy(state: &AppState, enabled: bool) -> CmdResult<Oper
 pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
     let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    state.vpn.allow_sign_in();
     let config = state.config_snapshot();
     if config.campus_vpn.enabled {
         validate_campus_ports(state, &config).await?;
@@ -520,6 +523,19 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
             .test(&config.campus_vpn, &state.secrets, &state.paths)
             .await;
     }
+    let live = state
+        .vpn
+        .live_session(&config.campus_vpn, &state.secrets)
+        .await;
+    if live == LiveSession::SameSignIn {
+        return Ok(crate::dto::VpnTestResult {
+            ok: true,
+            message:
+                "这个账号已经登录，SOCKS5 就绪 / Already signed in with this account and SOCKS5 is ready"
+                    .into(),
+            log_lines: Vec::new(),
+        });
+    }
     let was_running = state.engine.is_running().await;
     if was_running {
         state.logs.info(
@@ -536,20 +552,36 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
             ));
         }
     }
+    // 同一账号重新登录会把现有会话顶下线，先正常退出，测试后再恢复。
+    let replaced = live == LiveSession::SameAccount;
+    if replaced {
+        state.vpn.stop(&config.campus_vpn).await;
+    }
     let result = state
         .vpn
         .test(&config.campus_vpn, &state.secrets, &state.paths)
         .await;
-    if was_running
-        && !state.exiting.load(Ordering::Acquire)
-        && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before
+    if state.exiting.load(Ordering::Acquire)
+        || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
     {
-        if let Err(err) = connect_locked(state, false, epoch_before).await {
-            state.logs.warn(
-                "orchestrator",
-                format!("校园 VPN 测试后恢复代理核心失败：{err}"),
-            );
-        }
+        return result;
+    }
+    let restored = if was_running {
+        connect_locked(state, false, epoch_before).await.map(drop)
+    } else if replaced && result.as_ref().is_ok_and(|test| test.ok) {
+        state
+            .vpn
+            .start(&config.campus_vpn, &state.secrets, &state.paths, false)
+            .await
+            .map(drop)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = restored {
+        state.logs.warn(
+            "orchestrator",
+            format!("校园 VPN 测试后恢复连接失败：{err}"),
+        );
     }
     result
 }
@@ -719,7 +751,7 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let state = app.state::<AppState>();
-            let Ok(_operation) = state.connection_operation.try_lock() else {
+            let Some(_operation) = state.background_turn().await else {
                 continue;
             };
             if !state.connection_requested.load(Ordering::Acquire)
