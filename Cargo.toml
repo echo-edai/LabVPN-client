@@ -7,13 +7,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 authors = ["LabVPN Contributors"]
 repository = "https://github.com/labvpn/labvpn-client"
-description = "LabVPN — 复旦校园网/订阅/SSH 一体化自动分流客户端"
+description = "LabVPN — 校园网/订阅/SSH 一体化自动分流客户端"
 
 [workspace.dependencies]
 # 序列化
