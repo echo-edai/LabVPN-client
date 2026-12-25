@@ -54,6 +54,38 @@
 4. **SSH 绑定**可插在 CN 之前（用户自定义优先级"最高/普通"两档）。
 5. 规则集来源与更新见 §6。
 
+### 3.1 按学校调整的校内规则
+
+学校由 VPN 服务器地址判断（`labvpn-core/src/campus.rs`），没有单独的开关。上面第 6–8 条按学校替换，其余顺序不变：
+
+| | 复旦（`fudan.edu.cn` 或留空） | 同济（`tongji.edu.cn`） | 其他网关 |
+|---|---|---|---|
+| 网关下发的资源 | 不使用 | `RULE-SET,CampusGateway,🎓 校内` | 同左 |
+| 局域网 | `RULE-SET,LAN,DIRECT` | 同左 | 同左 |
+| 内置校内规则 | `FDUIP`、`FDUDomain` | `DOMAIN-SUFFIX,tongji.edu.cn`、`IP-CIDR,10.0.0.0/8` | 沿用复旦规则 |
+| 登录域名直连 | 复旦统一身份认证等 | `iam.tongji.edu.cn` | 仅网关自身 |
+
+`CampusGateway` 是内联规则集，内容来自托管 aTrust 登录后网关下发的当前账号资源，因此每个人看到的条数可能不同：
+
+- 校内服务器也会用 `192.168.0.0/16`、`172.16.0.0/12`，所以它排在 `LAN` 之前；本机所在子网仍然最先直连。
+- 公共后缀（如 `edu.cn`）、回环、组播和 Fake-IP 网段不采用。网关要求代理全部流量时只保留私网，公网照常分流。
+- 最多采用 4096 条。复用模式和 EasyConnect 拿不到这份资源，只用内置规则；缺少的地址可在「高级」补充。
+
+用随包的 mihomo v1.19.32 加载同济快照配置（`tests/fixtures/mihomo-tongji.yaml`）核对的命中结果，网关资源为示例数据：
+
+| 目标 | 命中规则 | 出口 |
+|---|---|---|
+| `vpn2.tongji.edu.cn` / `iam.tongji.edu.cn` / `202.120.188.205` | 防环与登录直连 | DIRECT |
+| `www.tongji.edu.cn`、公网 DNS 查不到的 `*.tongji.edu.cn` | `CampusGateway` | 🎓 校内 |
+| `lib.example.org`（网关下发的校外域名） | `CampusGateway` | 🎓 校内 |
+| `192.168.30.20`、`202.120.188.9`（网关下发的地址） | `CampusGateway` | 🎓 校内 |
+| `10.20.30.40` | `IP-CIDR,10.0.0.0/8` | 🎓 校内 |
+| `192.168.1.50`（本机子网）、`192.168.99.1` | 本机子网 / `LAN` | DIRECT |
+| `www.fudan.edu.cn` | 国内域名 | DIRECT |
+| `www.example.com` | 兜底 | 🚀 代理 |
+
+同一次核对中，除网关和统一身份认证外，没有同济域名被发往公网 DNS。
+
 ## 4. 预设（Routing Preset）
 
 | 预设 | 说明 | 与智能分流的差异 |
@@ -109,6 +141,7 @@ Clash YAML 规则引用 `school`（不区分大小写）时，映射到 LabVPN �
 |---|---|---|---|
 | `fdu-domain.yaml` | `DOMAIN-SUFFIX,fudan.edu.cn` / `fducslg.com` / `fduhole.com` / `fudan.sh.cn` 等 | [fdu-netrules](https://github.com/AkiraSalvare/fdu-netrules) + 官方域名核对 | `npm run sync:rules` 同步 |
 | `fdu-ip.yaml` | `IP-CIDR,10.0.0.0/8` | fdu-netrules | 同上 |
+| `CampusGateway`（内联，无文件） | 网关下发的域名与 IPv4 网段 | 非复旦网关的托管 aTrust 登录结果 | 每次登录 |
 | `lan.yaml` | 私有/保留网段 | 内置 | 手工 |
 | `china-domain-fallback.yaml` | 常见国内域名（离线兜底） | 手工维护 | 随版本 |
 | `proxy-services.yaml` | 必须走订阅的 AI / 开发 / 通讯后缀 | 按 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 的 AI 与国外服务归并 | 随版本 |
@@ -183,6 +216,7 @@ dns:
 - 校内域名规则命中在 DNS 之前（DOMAIN 规则），因此离校时域名会透传给 FDU SOCKS，由其校内 DNS 解析，无需本地可达。
 - 校内域名**保持 fake-ip**：在校内时连接回到 mihomo 后由 `nameserver-policy` 用校内 DNS 解析；离校时由 fdu-connect 解析，两条路径都可用。
 - `nameserver-policy` 仅在需要本地真实解析（如 DIRECT 直连校内）时生效。
+- 同济没有内置校内 DNS：`+.tongji.edu.cn` 不写入策略，域名由 VPN 网关在隧道内解析；手动填写校内 DNS 后才会加入。
 - 若用户手工切换"直连模式"，DNS 同步回退为系统解析。
 
 ## 8. TUN 配置（TUN 模式）

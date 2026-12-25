@@ -600,6 +600,11 @@ export const zhCN = {
   "settings.resetConfirmExtra": "此操作不可撤销。密钥库中的密码会保留，但需要重新填写配置向导。",
   "settings.helper": "特权服务（TUN）",
   "settings.helperDesc": "TUN 模式需要以管理员身份运行 mihomo。LabVPN 通过独立的特权 helper 完成，核心逻辑仍由你控制。",
+  "settings.helperDescOnDemand":
+    "TUN 模式需要以管理员身份运行 mihomo。Windows 版不安装系统服务：连接时弹出一次管理员授权，退出 LabVPN 后自动关闭。",
+  "settings.helperStart": "启动特权服务",
+  "settings.helperStop": "停止特权服务",
+  "settings.helperStopped": "特权服务未启动",
   "settings.helperInstall": "安装特权服务",
   "settings.helperUninstall": "卸载特权服务",
   "settings.helperElevated": "临时提权启动",

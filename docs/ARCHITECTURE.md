@@ -60,7 +60,7 @@
 | **系统代理模式**（user） | GUI 子进程 | 用户态 | HTTP/SOCKS 代理生效；非代理应用（裸 TCP/IP）不接管 | 回退 |
 | **TUN 模式**（helper） | helper 子进程 | root/admin | 全流量接管：`10.0.0.0/8`、任意 TCP/UDP、SSH | 首选（一次提权） |
 
-- 首次启用 TUN：安装 helper（macOS LaunchDaemon / Linux systemd；Windows 每次启动弹 UAC）。
+- 启用 TUN：macOS / Linux 安装一次 helper 服务（LaunchDaemon / systemd）；Windows 不装服务，每次打开应用后首次连接时弹一次 UAC 启动，应用退出即关闭（见 §8）。
 - helper 不可用或用户拒绝提权 → 自动降级系统代理，并在 UI 明确提示"当前模式下裸 IP 流量不走分流"。
 - 模式切换不丢配置：同一份 `mihomo.yaml`，TUN 相关字段由生成器按模式裁剪。
 
@@ -251,7 +251,14 @@ AppConfig {
   |---|---|---|
   | macOS | `/Library/LaunchDaemons/app.labvpn.helper.plist` + `launchctl bootstrap system` | `osascript … with administrator privileges` 临时启动 |
   | Linux | `/etc/systemd/system/labvpn-helper.service` + `systemctl enable --now` | `pkexec`/`sudo` 临时启动 |
-  | Windows | 无服务（避免 SCM 复杂度）：每次开启 TUN 以 UAC 启动 helper 进程；提供 `schtasks /RL HIGHEST` 脚本给高级用户 | 系统代理模式 |
+  | Windows | 无服务（避免 SCM 复杂度）：按需以 UAC 启动 helper 进程 | 系统代理模式 |
+- **Windows 按需启动**（`services/helper.rs` + `platform/elevation.rs`）：
+  - 触发：TUN 已开启、helper 未运行、且连接由用户发起时请求授权；「设置 → 特权服务」也可手动启动或停止。后台自动恢复只使用已在运行的 helper，不弹窗。
+  - 启动：`ShellExecuteExW` 的 `runas` 运行随包附带的 `labvpn-helper serve … --parent-pid <主程序进程号>`。参数按 C 运行时规则加引号，安装目录和用户名可以含空格或中文。
+  - 就绪：等到版本与协议都和主程序一致。同版本已在运行时直接使用，旧版本先停止并释放端口。进程提前退出时，从 `helper.log` 读取本次写入的错误，不等超时。
+  - 降级：用户拒绝或启动失败时回退系统代理，并在连接结果中给出原因。
+  - 退出：主程序正常退出时发送 `shutdown`；崩溃或被安装程序结束时，helper 等到主程序进程消失，停止核心后退出，避免残留的提权进程占用端口和安装文件。标准用户借用其他管理员账号授权时，helper 可能无权等待主程序，此时只依赖 `shutdown`。
+  - `helper install` 在 Windows 上返回错误。旧版返回成功却什么也没做，主程序随后一直等不到响应。
 
 ## 9. 平台差异矩阵
 

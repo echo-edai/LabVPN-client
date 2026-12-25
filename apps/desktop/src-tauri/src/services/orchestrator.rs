@@ -166,8 +166,11 @@ async fn connect_locked(
     } else {
         EngineMode::SystemProxy
     };
-    if want_tun && !helper_ready {
-        warnings.push(helper::TUN_FALLBACK.to_string());
+    // 按需启动的平台没有可安装的服务，原因已在授权失败时给出。
+    if want_tun && !helper_ready && !helper::ON_DEMAND {
+        warnings.push(
+            "TUN 模式需要安装特权 helper（设置页可一键安装）。当前已回退系统代理模式".to_string(),
+        );
     }
 
     // 先确认自己的旧核心退出，再按实际运行权限探测端口。

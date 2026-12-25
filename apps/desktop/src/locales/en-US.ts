@@ -615,6 +615,11 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "settings.helper": "Privileged helper (TUN)",
   "settings.helperDesc":
     "TUN mode requires running mihomo with administrator privileges via a dedicated helper while you retain full control.",
+  "settings.helperDescOnDemand":
+    "TUN mode requires running mihomo as administrator. On Windows no system service is installed: approve one administrator prompt when connecting, and the helper closes when LabVPN exits.",
+  "settings.helperStart": "Start helper",
+  "settings.helperStop": "Stop helper",
+  "settings.helperStopped": "Helper not running",
   "settings.helperInstall": "Install helper",
   "settings.helperUninstall": "Uninstall helper",
   "settings.helperElevated": "Start elevated (temporary)",

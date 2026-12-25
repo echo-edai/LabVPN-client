@@ -100,6 +100,8 @@ export function Settings() {
       rawHelperVersion &&
       rawHelperVersion.replace(/^v/i, "") !== currentVersion.replace(/^v/i, ""),
   );
+  // Windows 不安装系统服务，特权服务按需启动、随主程序退出
+  const helperOnDemand = system?.os === "windows";
 
   const commitNumberField = (
     raw: string,
@@ -390,11 +392,13 @@ export function Settings() {
                   ? t("settings.helperRunning")
                   : system?.helperInstalled
                     ? t("common.configured")
-                    : t("status.helperMissing")}
+                    : t(helperOnDemand ? "settings.helperStopped" : "status.helperMissing")}
               </Badge>
             }
           />
-          <p className="text-[11.5px] leading-5 text-ink-muted">{t("settings.helperDesc")}</p>
+          <p className="text-[11.5px] leading-5 text-ink-muted">
+            {t(helperOnDemand ? "settings.helperDescOnDemand" : "settings.helperDesc")}
+          </p>
           <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
             <div className="rounded-lg border border-line bg-card px-2.5 py-1.5">
               <div className="text-ink-muted">{t("settings.helperVersion")}</div>
@@ -414,27 +418,41 @@ export function Settings() {
             <Button
               size="sm"
               variant="primary"
-              disabled={Boolean(busy) || Boolean(engine?.running)}
+              disabled={
+                Boolean(busy) ||
+                Boolean(engine?.running) ||
+                (helperOnDemand && system?.helperRunning && !helperMismatch)
+              }
               loading={busy === "helper"}
               onClick={() => void installHelper()}
             >
-              {t(system?.helperInstalled ? "settings.helperUpdate" : "settings.helperInstall")}
+              {t(
+                helperOnDemand && !helperMismatch
+                  ? "settings.helperStart"
+                  : system?.helperInstalled
+                    ? "settings.helperUpdate"
+                    : "settings.helperInstall",
+              )}
             </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={Boolean(busy) || Boolean(engine?.running)}
-              onClick={() => void startHelperElevated()}
-            >
-              {t("settings.helperElevated")}
-            </Button>
+            {helperOnDemand ? null : (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={Boolean(busy) || Boolean(engine?.running)}
+                onClick={() => void startHelperElevated()}
+              >
+                {t("settings.helperElevated")}
+              </Button>
+            )}
             <Button
               size="sm"
               variant="ghost"
-              disabled={Boolean(busy) || Boolean(engine?.running)}
+              disabled={
+                Boolean(busy) || Boolean(engine?.running) || (helperOnDemand && !system?.helperRunning)
+              }
               onClick={() => void uninstallHelper()}
             >
-              {t("settings.helperUninstall")}
+              {t(helperOnDemand ? "settings.helperStop" : "settings.helperUninstall")}
             </Button>
           </div>
           {system?.portConflicts?.length ? (

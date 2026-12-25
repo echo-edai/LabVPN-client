@@ -21,13 +21,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(if ON_DEMAND { 30 } else { 1
 /// Windows 不安装系统服务，需要 TUN 时才弹出授权启动 helper。
 pub const ON_DEMAND: bool = cfg!(windows);
 
-/// TUN 未启用时告诉用户怎么办。
-pub const TUN_FALLBACK: &str = if ON_DEMAND {
-    "TUN 未启用，当前使用系统代理模式，不遵循系统代理的程序不会分流。重新连接并在管理员授权窗口选择“是”即可启用；不需要 TUN 可在设置中关闭 / TUN is off: approve the administrator prompt on the next connection, or turn TUN off in Settings"
-} else {
-    "TUN 模式需要安装特权 helper（设置页可一键安装）。当前已回退系统代理模式"
-};
-
 /// 启动 helper 的固定参数，路径由主程序解析，不接受界面传入。
 #[derive(Clone)]
 pub struct HelperSpec {
@@ -376,7 +369,7 @@ fn elevated_launch(
             .ok_or_else(|| {
                 CommandError::new(
                     "helper_declined",
-                    "未获得管理员授权 / Administrator approval was declined",
+                    "未获得管理员授权：需要 TUN 请重试并在授权窗口选择“是”，不需要可在设置中关闭 / Administrator approval was declined: retry and choose Yes, or turn TUN off in Settings",
                 )
             })?;
         Ok(Box::new(move || process.exit_code()) as ExitCheck)
