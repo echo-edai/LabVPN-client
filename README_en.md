@@ -10,7 +10,7 @@
 
 LabVPN integrates **Clash/mihomo subscription + campus VPN + SSH outbound** into one desktop app:
 three independent config panels, one merged config, tuned routing rules, and a local network dashboard.
-The campus VPN supports aTrust sign-in for **Fudan University** and **Tongji University**.
+The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
 Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLinux. **fdu-connect is bundled.**
 
 > **Disclaimer**: This project is for learning, exchange and technical research only.
@@ -34,11 +34,12 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
 
 - **Three independent configs** (enable any combination, no forced wizard steps):
   subscriptions / campus VPN (built-in fdu-connect) / SSH forwarding.
-- **Campus VPN**: pick your school and finish the single sign-on in the window that opens (aTrust). The session
-  is stored encrypted on your device, so reconnecting shows no window until it expires. Legacy EasyConnect
-  accounts and an existing local SOCKS5 service also work.
+- **Campus VPN**: pick your school. For Fudan, finish the single sign-on in the window that opens (aTrust); the
+  session is stored encrypted on your device, so reconnecting shows no window until it expires. For Tongji, enter
+  your unified identity account and password (MotionPro, the school's official VPN). Legacy EasyConnect accounts
+  and an existing local SOCKS5 service also work.
 - **Automatic split routing**: campus resources → campus VPN (Fudan: `10.0.0.0/8` + Fudan domains; Tongji:
-  `10.0.0.0/8`, `*.tongji.edu.cn` and whatever the gateway grants your account); China domains/IP → direct;
+  `*.tongji.edu.cn` + private addresses outside your own subnet); China domains/IP → direct;
   `geolocation-!cn` → subscription proxy; custom targets → SSH; the fallback `🐟` uses the subscription
   when there is one.
 - **Campus auto-detection**: pings a campus gateway (`10.134.140.1` for Fudan, editable) — on success it
@@ -84,4 +85,4 @@ Docs: [ARCHITECTURE](docs/ARCHITECTURE.md), [RULES](docs/RULES.md), [BUILD](docs
 
 [MIT](LICENSE). Bundled sidecars: mihomo (GPL-3.0), fdu-connect (AGPL-3.0) — see [NOTICE](NOTICE);
 corresponding source archives are attached to releases. This is an unofficial project, not affiliated with
-Fudan University, Tongji University or Sangfor.
+Fudan University, Tongji University, Sangfor or Array Networks.

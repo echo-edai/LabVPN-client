@@ -3,22 +3,23 @@
 LabVPN 本体以 **独立进程 + 配置文件** 的方式使用下列第三方项目，不进行静态链接。
 各组件版权归原作者所有，分发其二进制时须遵守对应许可证。
 
-> 例外：`fdu-connect` 为了适配桌面端 aTrust 统一身份认证（复旦、同济）、资源下发与校园 VPN 慢握手宽限应答，
+> 例外：`fdu-connect` 为了适配桌面端 aTrust 统一身份认证、同济大学使用的 MotionPro 协议、资源下发与校园 VPN 慢握手宽限应答，
 > 在上游 `AkiraSalvare/fdu-connect` 基线 commit `1cc606fb7a7655328a65eae678f9f9b6e22637bf` 上
 > 应用了本地补丁 [`scripts/fdu-connect.patch`](scripts/fdu-connect.patch)。**修改后的完整源码**
-> 随 Release 附件 `fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz` 提供（仓库亦保留补丁与构建脚本 `scripts/fetch-sidecars.mjs`），满足 AGPL-3.0 的 Corresponding Source 义务。
+> 随 Release 附件 `fdu-connect-source-1cc606fb7a76-labvpn-a3.tar.gz` 提供（仓库亦保留补丁与构建脚本 `scripts/fetch-sidecars.mjs`），满足 AGPL-3.0 的 Corresponding Source 义务。
 
 ## 运行时 sidecar（随安装包分发）
 
 | 组件 | 许可证 | 上游 | 用法 |
 |---|---|---|---|
 | mihomo (Clash.Meta) | GPL-3.0 | https://github.com/MetaCubeX/mihomo | 代理核心，通过 `scripts/fetch-sidecars.mjs` 下载官方 release |
-| fdu-connect | AGPL-3.0 | https://github.com/AkiraSalvare/fdu-connect | 校内 VPN 连接器（支持 aTrust / EasyConnect，用于复旦与同济）；**已随安装包打包**（独立进程，基线 `1cc606fb7a7655328a65eae678f9f9b6e22637bf` + 本地补丁 `scripts/fdu-connect.patch`）。修改后完整源码随 Release `fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz` 提供，许可证随 App 提供 |
+| fdu-connect | AGPL-3.0 | https://github.com/AkiraSalvare/fdu-connect | 校内 VPN 连接器（支持 aTrust / EasyConnect，补丁加入 MotionPro；用于复旦与同济）；**已随安装包打包**（独立进程，基线 `1cc606fb7a7655328a65eae678f9f9b6e22637bf` + 本地补丁 `scripts/fdu-connect.patch`）。修改后完整源码随 Release `fdu-connect-source-1cc606fb7a76-labvpn-a3.tar.gz` 提供，许可证随 App 提供 |
 | zju-connect | GPL-3.0 | https://github.com/Mythologyli/zju-connect | fdu-connect 的上游项目 |
 | EasierConnect | GPL-3.0 | https://github.com/lyc8503/EasierConnect | EasyConnect 协议逆向实现（zju-connect 前身） |
+| OpenConnect | LGPL-2.1 | https://gitlab.com/openconnect/openconnect | MotionPro（Array Networks AG）协议参考其 `array.c`；补丁为独立的 Go 实现，不随包分发 OpenConnect |
 
 > GPL/AGPL 义务：mihomo 与 fdu-connect 二进制随 Release 分发；mihomo 对应版本来源与
-> 应用补丁后的 `fdu-connect` **完整源码归档**（`fdu-connect-source-1cc606fb7a76-labvpn-a2.tar.gz`）随 Release 一并发布，App 内
+> 应用补丁后的 `fdu-connect` **完整源码归档**（`fdu-connect-source-1cc606fb7a76-labvpn-a3.tar.gz`）随 Release 一并发布，App 内
 > `Resources/licenses/` 附带 AGPL-3.0 许可证与 NOTICE，满足 GPL/AGPL 的源码提供义务。
 
 ## 规则数据
@@ -36,5 +37,5 @@ Zustand（MIT）、lucide-react（ISC）、React Router（MIT）等，详见各�
 
 ## 商标声明
 
-"复旦大学"、"FDU"、"同济大学"、"EasyConnect"、"aTrust"、"Sangfor" 等名称归其各自权利人所有。
-LabVPN 为非官方开源项目，与复旦大学、同济大学及深信服科技无隶属关系。
+"复旦大学"、"FDU"、"同济大学"、"EasyConnect"、"aTrust"、"Sangfor"、"MotionPro"、"Array Networks" 等名称归其各自权利人所有。
+LabVPN 为非官方开源项目，与复旦大学、同济大学、深信服科技及 Array Networks 无隶属关系。

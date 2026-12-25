@@ -54,7 +54,7 @@ node scripts/fetch-sidecars.mjs --helper   # 同时编译并复制 labvpn-helper
 1. 若 `binaries/fdu-connect` 的构建标识已是脚本里的 `FDU_BUILD_ID` → 跳过（`--force` 可重建）；
 2. 否则取上游固定 commit（`FDU_COMMIT`），应用 [`scripts/fdu-connect.patch`](../scripts/fdu-connect.patch)，
    用 Go 1.25.6+ 编译，并核对 `--version` 输出的构建标识；
-3. 没有 Go 时保留 `binaries/` 里已有的文件，不会编译新版本。托管 aTrust 只接受带当前构建标识的内置版本；
+3. 没有 Go 时保留 `binaries/` 里已有的文件，不会编译新版本。托管 aTrust 与 MotionPro 只接受带当前构建标识的内置版本；
 4. 最后写入 `binaries/fdu-connect`（Windows 为 `.exe`），随 App 一起打包。
 
 ```bash

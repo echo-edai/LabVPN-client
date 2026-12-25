@@ -10,7 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-1f6feb)](#平台支持)
 
 LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌面客户端：
-**三项并行配置、一处融合、一套特调分流规则、一个网络看板**。校内 VPN 支持**复旦大学**与**同济大学**的 aTrust 登录。
+**三项并行配置、一处融合、一套特调分流规则、一个网络看板**。校内 VPN 支持**复旦大学**（aTrust 浏览器登录）与**同济大学**（MotionPro 账号密码登录）。
 基于 Tauri 2 与 mihomo（Clash.Meta），支持 macOS / Windows / Ubuntu / AlmaLinux，内置 fdu-connect，安装即用。
 
 > **声明（请先阅读）**：本项目仅供学习交流与技术研究使用，**不提供、不分享任何 VPN / 机场订阅、账号或代理服务**。
@@ -39,7 +39,7 @@ LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌�
 
 | 校内 VPN（同济） | 融合与规则 |
 |---|---|
-| ![校内 VPN](docs/screenshots/v0.3.0/campus-tongji-light.jpg) | ![融合与规则](docs/screenshots/v0.3.0/rules-light.jpg) |
+| ![校内 VPN](docs/screenshots/motionpro/campus-tongji-light.jpg) | ![融合与规则](docs/screenshots/v0.3.0/rules-light.jpg) |
 | **订阅** | **网络看板** |
 | ![订阅](docs/screenshots/v0.3.0/subscription-dark.jpg) | ![网络看板](docs/screenshots/v0.3.0/analytics-dark.jpg) |
 
@@ -50,7 +50,7 @@ LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌�
 - **自动分流（一套特调规则）**
   - 校内资源 → 校内 VPN（fdu-connect）
     - 复旦：`10.0.0.0/8` 与 `*.fudan.edu.cn`
-    - 同济：`10.0.0.0/8`、`*.tongji.edu.cn` 与学校为你的账号开放的其他资源
+    - 同济：`*.tongji.edu.cn` 与校内服务器使用的私网地址（`10.x`、`172.16–31.x`、`192.168.x`，本机所在子网除外）
   - 中国大陆域名/IP → 直连
   - 国外域名/IP → 订阅节点（自动择优 / 手动选择）
   - 自定义域名/IP → 公网 SSH 出站
@@ -60,7 +60,8 @@ LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌�
   Wi-Fi SSID。同济没有内置探测目标，默认始终连接 VPN，可自行填写。
 - **三项并行配置**（可任意组合启用，不是强制步骤）
   1. **订阅**：保存多条 Clash/mihomo 订阅并一键切换，自动拉取、显示节点数/流量/到期；
-  2. **校内 VPN**：选择学校后在弹出的窗口完成统一身份认证（aTrust），会话加密存本机，有效期内重连不再弹窗；
+  2. **校内 VPN**：复旦在弹出的窗口完成统一身份认证（aTrust），会话加密存本机，有效期内重连不再弹窗；
+     同济填写统一身份认证的账号和密码（MotionPro，学校官方 VPN 的登录方式）；
      也支持旧版 EasyConnect 账号密码，或复用本机已有的 SOCKS5 服务；
   3. **SSH 转发**：公网 IP + 端口 + 认证方式，绑定需要走 SSH 的域名/CIDR。
 - **节点选择策略**：手动固定节点（热切换）或自动选最低延迟；测速 URL / 间隔 / 容差可自定义，
@@ -164,7 +165,8 @@ cargo test -p labvpn-core
 - [x] CI 与三平台打包工作流
 - [x] 内置 fdu-connect、Ping 校内判定、并行配置、节点选择策略、网络看板、AI 平台出站记录
 - [x] 历史脱敏（个人环境数据已从全部 git 历史移除）
-- [x] aTrust 浏览器登录：复旦（v0.2.0）、同济（v0.3.0）
+- [x] aTrust 浏览器登录：复旦（v0.2.0）
+- [x] 同济大学 VPN：MotionPro 账号密码登录
 - [x] 文档截图与小红书图片更新
 - [ ] 正式签名与公证发布（需要证书）
 - [ ] 分享链接 / Base64 订阅转换
@@ -179,13 +181,13 @@ cargo test -p labvpn-core
 - 日志与诊断包对订阅 token、密码等字段自动脱敏。
 - App 内置 fdu-connect（AGPL-3.0）与 mihomo（GPL-3.0），独立进程运行。
   fdu-connect 在固定的上游版本上应用了 [`scripts/fdu-connect.patch`](scripts/fdu-connect.patch)
-  （桌面登录、慢握手宽限、资源下发），修改后的完整源码随每个 Release 提供；许可证随 App 提供。
+  （桌面登录、同济使用的 MotionPro 协议、慢握手宽限、资源下发），修改后的完整源码随每个 Release 提供；许可证随 App 提供。
 
 ## 合规与免责
 
 - 本项目仅供个人学习与校园网便利使用；请遵守所在学校的网络使用规定与当地法律法规。
 - fdu-connect（AGPL-3.0，含本地补丁）与 mihomo（GPL-3.0）以**独立进程**打包；详见 [`NOTICE`](NOTICE)。
-- 非官方项目，与复旦大学、同济大学、深信服科技无隶属关系。
+- 非官方项目，与复旦大学、同济大学、深信服科技、Array Networks 无隶属关系。
 
 ## License
 
