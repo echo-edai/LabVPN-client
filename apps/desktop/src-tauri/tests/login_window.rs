@@ -5,9 +5,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tauri::{AppHandle, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::Url;
 
 use login_window::{open, Visit};
 
@@ -76,28 +76,32 @@ fn classify(base: &Url, url: &Url) -> Visit {
     }
 }
 
-/// 运行真实窗口直到截留回调，再多等一会儿，让可能已并行发出的请求到达站点。
-fn capture(
-    site: &LoginSite,
-    open: impl FnOnce(&AppHandle, Url, mpsc::Sender<Option<String>>) -> tauri::Result<WebviewWindow>,
-) -> Option<String> {
+/// 打开真实登录窗口直到截留回调，再多等一会儿，让可能已并行发出的请求到达站点。
+fn capture(site: &LoginSite) -> Option<String> {
     let app = tauri::Builder::default()
         .any_thread()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))
         .unwrap();
     let (sender, receiver) = mpsc::channel();
-    open(app.handle(), site.base.join("login").unwrap(), sender).unwrap();
+    let base = site.base.clone();
+    open(
+        app.handle(),
+        "login".into(),
+        site.base.join("login").unwrap(),
+        move |url| classify(&base, url),
+        move |value| {
+            let _ = sender.send(value);
+        },
+    )
+    .unwrap();
     let handle = app.handle().clone();
     let result = Arc::new(Mutex::new(None));
     let captured = Arc::clone(&result);
-    let started = Instant::now();
     std::thread::spawn(move || {
-        let value = receiver
+        *captured.lock().unwrap() = receiver
             .recv_timeout(Duration::from_secs(60))
             .ok()
             .flatten();
-        eprintln!("[窗口] {:?} 截留 {value:?}", started.elapsed());
-        *captured.lock().unwrap() = value;
         std::thread::sleep(Duration::from_secs(3));
         handle.exit(0);
     });
@@ -110,50 +114,11 @@ fn capture(
 #[ignore = "需要图形会话与 WebView2；由 CI 在 Windows 上单独执行"]
 fn one_time_code_is_left_for_the_vpn_core() {
     let site = LoginSite::start();
-    let base = site.base.clone();
-    let callback = capture(&site, |app, login, sender| {
-        open(
-            app,
-            "login".into(),
-            login,
-            move |url| classify(&base, url),
-            move |value| {
-                let _ = sender.send(value);
-            },
-        )
-    });
-    assert_eq!(
-        callback,
-        Some(site.base.join("callback?code=once").unwrap().to_string())
-    );
+    let callback = site.base.join("callback?code=once").unwrap();
+    assert_eq!(capture(&site), Some(callback.to_string()));
     assert_eq!(
         site.redeemed.load(Ordering::SeqCst),
         0,
         "授权码被登录窗口提前兑换"
     );
-}
-
-/// 对照组（仅用于确认根因，验证后移除）：只取消导航，不拦截请求。
-#[test]
-#[ignore = "对照实验"]
-fn cancelling_navigation_alone_still_redeems_the_code() {
-    let site = LoginSite::start();
-    let base = site.base.clone();
-    let callback = capture(&site, |app, login, sender| {
-        WebviewWindowBuilder::new(app, "control", WebviewUrl::External(login))
-            .incognito(true)
-            .on_navigation(move |url| {
-                if classify(&base, url) == Visit::Callback {
-                    eprintln!("[窗口] NavigationStarting 取消 {url}");
-                    let _ = sender.send(Some(url.to_string()));
-                    return false;
-                }
-                true
-            })
-            .build()
-    });
-    assert!(callback.is_some());
-    let redeemed = site.redeemed.load(Ordering::SeqCst);
-    eprintln!("[对照] 授权码被登录窗口兑换 {redeemed} 次");
-    assert!(redeemed > 0);
 }

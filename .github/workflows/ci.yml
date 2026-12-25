@@ -45,6 +45,15 @@ jobs:
       - name: Workspace unit tests
         run: cargo test --workspace --all-targets --locked
 
+      # 依赖真实的 WebView2 与管理员会话，默认忽略，只在这里执行
+      - name: Windows integration tests
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          export LABVPN_HELPER_BIN="$(cygpath -w "$PWD/target/debug/labvpn-helper.exe")"
+          cargo test -p labvpn-desktop --test login_window --locked -- --ignored
+          cargo test -p labvpn-desktop --lib --locked -- --ignored real_helper
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
