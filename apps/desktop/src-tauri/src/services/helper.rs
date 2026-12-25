@@ -6,14 +6,69 @@ use std::time::Duration;
 use labvpn_core::ipc::{Command, Request, Response, DEFAULT_PORT};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 
-use crate::dto::OperationResult;
 use crate::error::{CmdResult, CommandError};
+use crate::platform;
+use crate::services::core_bin;
+use crate::state::AppState;
 
 /// 单次 IPC 超时（启动核心可能较慢，单独放宽）。
 const IPC_TIMEOUT: Duration = Duration::from_secs(90);
 /// ping 超时
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 授权后等待 helper 就绪；杀毒软件首次扫描可能拖慢启动。
+const READY_TIMEOUT: Duration = Duration::from_secs(if ON_DEMAND { 30 } else { 10 });
+
+/// Windows 不安装系统服务，需要 TUN 时才弹出授权启动 helper。
+pub const ON_DEMAND: bool = cfg!(windows);
+
+/// TUN 未启用时告诉用户怎么办。
+pub const TUN_FALLBACK: &str = if ON_DEMAND {
+    "TUN 未启用，当前使用系统代理模式，不遵循系统代理的程序不会分流。重新连接并在管理员授权窗口选择“是”即可启用；不需要 TUN 可在设置中关闭 / TUN is off: approve the administrator prompt on the next connection, or turn TUN off in Settings"
+} else {
+    "TUN 模式需要安装特权 helper（设置页可一键安装）。当前已回退系统代理模式"
+};
+
+/// 启动 helper 的固定参数，路径由主程序解析，不接受界面传入。
+#[derive(Clone)]
+pub struct HelperSpec {
+    helper: PathBuf,
+    core: PathBuf,
+    token_file: PathBuf,
+    workdir: PathBuf,
+    port: u16,
+}
+
+impl HelperSpec {
+    fn resolve(state: &AppState) -> CmdResult<Self> {
+        let helper = core_bin::resolve_helper(&state.app, &state.paths).ok_or_else(|| {
+            CommandError::new("helper", "找不到 labvpn-helper，请先运行 sidecars 脚本")
+        })?;
+        let core = core_bin::resolve_core(&state.app, &state.paths)
+            .path
+            .ok_or_else(|| CommandError::new("helper", "找不到 mihomo 核心"))?;
+        Ok(Self {
+            helper,
+            core,
+            token_file: state.paths.token_file.clone(),
+            workdir: state.paths.helper_workdir.clone(),
+            port: default_port(),
+        })
+    }
+
+    fn args(&self, command: &str) -> Vec<String> {
+        vec![
+            command.to_string(),
+            "--port".to_string(),
+            self.port.to_string(),
+            "--token-file".to_string(),
+            self.token_file.display().to_string(),
+            "--workdir".to_string(),
+            self.workdir.display().to_string(),
+            "--core".to_string(),
+            self.core.display().to_string(),
+        ]
+    }
+}
 
 /// 读取令牌文件（拒绝符号链接）。
 pub fn read_token(token_file: &Path) -> CmdResult<String> {
@@ -118,39 +173,116 @@ fn matches_app_version(response: &Response) -> bool {
         && labvpn_core::ipc::is_compatible(response.protocol_version)
 }
 
-/// 旧服务可能在替换期间仍能响应，必须读到与主程序匹配的版本及协议。
-pub async fn confirm_updated(port: u16, token: &str) -> CmdResult<()> {
+/// 等到 helper 以主程序的版本及协议应答；旧服务在替换期间仍可能响应。
+///
+/// `exited` 返回进程提前退出的原因，此时不必等到超时。
+async fn wait_ready(
+    port: u16,
+    token: &str,
+    exited: impl Fn() -> Option<String> + Sync,
+) -> CmdResult<()> {
     let mut previous = None;
-    let result = tokio::time::timeout(UPDATE_TIMEOUT, async {
+    let outcome = tokio::time::timeout(READY_TIMEOUT, async {
         loop {
             if let Some(response) = ping(port, token).await {
                 if matches_app_version(&response) {
-                    break;
+                    break None;
                 }
                 previous = Some(response);
+            }
+            if let Some(reason) = exited() {
+                break Some(reason);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
     .await;
-    result.map_err(|_| {
-        let version = env!("CARGO_PKG_VERSION");
-        let protocol = labvpn_core::ipc::PROTOCOL_VERSION;
-        if let Some(response) = previous {
-            CommandError::new(
+    let version = env!("CARGO_PKG_VERSION");
+    let message = match (outcome, previous) {
+        (Ok(None), _) => return Ok(()),
+        (Ok(Some(reason)), _) => format!("特权服务启动失败 / Helper failed to start: {reason}"),
+        (Err(_), Some(response)) => {
+            let protocol = labvpn_core::ipc::PROTOCOL_VERSION;
+            return Err(CommandError::new(
                 "helper_version",
                 format!(
                     "特权服务更新未确认：需要 {version}（协议 {protocol}），收到 {}（协议 {}）/ Helper version or protocol mismatch",
                     response.helper_version, response.protocol_version,
                 ),
-            )
-        } else {
-            CommandError::new(
-                "helper",
-                format!("未收到特权服务 {version} 的响应 / No response from the updated helper"),
-            )
+            ));
         }
+        (Err(_), None) => {
+            format!("未收到特权服务 {version} 的响应 / No response from the updated helper")
+        }
+    };
+    Err(CommandError::new("helper", message))
+}
+
+/// 已启动进程的退出码，仍在运行时为 `None`。
+#[cfg(any(windows, test))]
+type ExitCheck = Box<dyn Fn() -> Option<u32> + Send + Sync>;
+
+/// 按需启动：同版本已在运行就直接使用，旧版本先退出，再由 `launch` 请求授权。
+#[cfg(any(windows, test))]
+async fn start_on_demand(
+    spec: &HelperSpec,
+    token: &str,
+    launch: impl FnOnce() -> CmdResult<ExitCheck> + Send + 'static,
+) -> CmdResult<()> {
+    if platform::probe_local_listener(spec.port).is_err() {
+        match ping(spec.port, token).await {
+            Some(response) if matches_app_version(&response) => return Ok(()),
+            Some(_) => stop(spec.port, token).await?,
+            None => {}
+        }
+    }
+    let log = spec.workdir.join("helper.log");
+    let offset = std::fs::metadata(&log).map_or(0, |meta| meta.len());
+    let exit_code = tokio::task::spawn_blocking(launch)
+        .await
+        .map_err(|err| CommandError::new("helper", format!("启动任务失败: {err}")))??;
+    wait_ready(spec.port, token, || {
+        exit_code().map(|code| exit_reason(&log, offset, code))
     })
+    .await
+}
+
+/// 提权进程的窗口是隐藏的，失败原因只能从它本次写入的日志里取。
+#[cfg(any(windows, test))]
+fn exit_reason(log: &Path, offset: u64, code: u32) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut recent = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(log) {
+        if file.seek(SeekFrom::Start(offset)).is_ok() {
+            let _ = file.read_to_end(&mut recent);
+        }
+    }
+    String::from_utf8_lossy(&recent)
+        .lines()
+        .rev()
+        .find_map(|line| line.split_once("[ERROR] "))
+        .map(|(_, reason)| reason.to_string())
+        .unwrap_or_else(|| format!("进程已退出，退出码 {code}"))
+}
+
+/// 停止 helper 并等端口释放，新的 helper 才能监听同一端口。
+#[cfg(any(windows, test))]
+async fn stop(port: u16, token: &str) -> CmdResult<()> {
+    let stopped = shutdown(port, token).await
+        && tokio::time::timeout(Duration::from_secs(5), async {
+            while platform::probe_local_listener(port).is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .is_ok();
+    if !stopped {
+        return Err(CommandError::new(
+            "helper",
+            "正在运行的特权服务未能停止 / The running helper did not stop",
+        ));
+    }
+    Ok(())
 }
 
 /// 停止必须确认核心已退出，避免把 IPC 成功误当作清理成功。
@@ -203,67 +335,104 @@ pub fn is_installed() -> bool {
     }
 }
 
-/// 安装 helper：把 helper + mihomo 复制到系统目录并注册服务（需要管理员授权）。
-pub fn install(
-    helper: &Path,
-    core: &Path,
-    token_file: &Path,
-    workdir: &Path,
-    port: u16,
-) -> CmdResult<OperationResult> {
-    let mut args: Vec<String> = vec![
-        "install".to_string(),
-        "--port".to_string(),
-        port.to_string(),
-        "--token-file".to_string(),
-        token_file.display().to_string(),
-        "--workdir".to_string(),
-        workdir.display().to_string(),
-        "--core".to_string(),
-        core.display().to_string(),
-    ];
-    args.insert(0, helper.display().to_string());
-    elevate(&args)?;
-    Ok(OperationResult::ok(
-        "特权 helper 安装请求已提交（如弹出系统授权请确认）",
-    ))
+/// 让当前版本的 helper 就绪：安装并启动系统服务（弹出系统授权）。
+#[cfg(not(windows))]
+pub async fn install(state: &AppState) -> CmdResult<()> {
+    launch_elevated(state, "install").await
 }
 
-/// 卸载 helper。
-pub fn uninstall(helper: &Path) -> CmdResult<OperationResult> {
-    let args = vec![helper.display().to_string(), "uninstall".to_string()];
-    elevate(&args)?;
-    Ok(OperationResult::ok("helper 卸载请求已提交"))
+/// 让当前版本的 helper 就绪：未运行时弹出 UAC 启动，主程序退出后它随之退出。
+#[cfg(windows)]
+pub async fn install(state: &AppState) -> CmdResult<()> {
+    use tauri::Manager;
+    let spec = HelperSpec::resolve(state)?;
+    let token = ensure_token(&spec.token_file)?;
+    let owner = state
+        .app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map(|handle| handle.0 as isize);
+    let launch = elevated_launch(owner, &spec);
+    let logs = std::sync::Arc::clone(&state.logs);
+    start_on_demand(&spec, &token, move || {
+        logs.info("helper", "TUN 需要管理员权限，正在请求授权");
+        launch()
+    })
+    .await
 }
 
-/// 以管理员身份运行 helper（用于 Windows 等无服务场景）。
-pub fn start_elevated(
-    helper: &Path,
-    token_file: &Path,
-    workdir: &Path,
-    core: &Path,
-    port: u16,
-) -> CmdResult<OperationResult> {
-    let args: Vec<String> = vec![
-        helper.display().to_string(),
-        "serve".to_string(),
-        "--port".to_string(),
-        port.to_string(),
-        "--token-file".to_string(),
-        token_file.display().to_string(),
-        "--workdir".to_string(),
-        workdir.display().to_string(),
-        "--core".to_string(),
-        core.display().to_string(),
-    ];
-    elevate(&args)?;
-    Ok(OperationResult::ok(
-        "已请求以管理员身份启动 helper，请在弹出的系统授权窗口中确认",
-    ))
+/// 弹出 UAC 启动 helper，并让它跟随当前进程退出。
+#[cfg(windows)]
+fn elevated_launch(
+    owner: Option<isize>,
+    spec: &HelperSpec,
+) -> impl FnOnce() -> CmdResult<ExitCheck> + Send + 'static {
+    let helper = spec.helper.clone();
+    let mut args = spec.args("serve");
+    args.extend(["--parent-pid".to_string(), std::process::id().to_string()]);
+    move || {
+        let process = platform::run_as_admin(owner, &helper, &args)
+            .map_err(|err| CommandError::new("helper", err))?
+            .ok_or_else(|| {
+                CommandError::new(
+                    "helper_declined",
+                    "未获得管理员授权 / Administrator approval was declined",
+                )
+            })?;
+        Ok(Box::new(move || process.exit_code()) as ExitCheck)
+    }
 }
 
-/// 以管理员权限执行命令（macOS: osascript；Linux: pkexec；Windows: PowerShell UAC）。
-pub fn elevate(args: &[String]) -> CmdResult<()> {
+/// 卸载系统服务（弹出系统授权）。
+#[cfg(not(windows))]
+pub async fn uninstall(state: &AppState) -> CmdResult<()> {
+    let helper = core_bin::resolve_helper(&state.app, &state.paths)
+        .ok_or_else(|| CommandError::new("helper", "找不到 labvpn-helper"))?;
+    run_elevated(vec![helper.display().to_string(), "uninstall".to_string()]).await
+}
+
+/// 停止按需启动的 helper。
+#[cfg(windows)]
+pub async fn uninstall(state: &AppState) -> CmdResult<()> {
+    let port = default_port();
+    if platform::probe_local_listener(port).is_ok() {
+        return Ok(());
+    }
+    stop(port, &read_token(&state.paths.token_file)?).await
+}
+
+/// 不安装服务，临时以管理员身份运行。
+#[cfg(not(windows))]
+pub async fn start_elevated(state: &AppState) -> CmdResult<()> {
+    launch_elevated(state, "serve").await
+}
+
+/// Windows 本来就是按需启动。
+#[cfg(windows)]
+pub async fn start_elevated(state: &AppState) -> CmdResult<()> {
+    install(state).await
+}
+
+#[cfg(not(windows))]
+async fn launch_elevated(state: &AppState, command: &str) -> CmdResult<()> {
+    let spec = HelperSpec::resolve(state)?;
+    let token = ensure_token(&spec.token_file)?;
+    let mut args = vec![spec.helper.display().to_string()];
+    args.extend(spec.args(command));
+    run_elevated(args).await?;
+    wait_ready(spec.port, &token, || None).await
+}
+
+#[cfg(not(windows))]
+async fn run_elevated(args: Vec<String>) -> CmdResult<()> {
+    tokio::task::spawn_blocking(move || elevate(&args))
+        .await
+        .map_err(|err| CommandError::new("helper", format!("提权任务失败: {err}")))?
+}
+
+/// 以管理员权限执行命令（macOS: osascript；Linux: pkexec）。
+#[cfg(not(windows))]
+fn elevate(args: &[String]) -> CmdResult<()> {
     if args.is_empty() {
         return Err(CommandError::new("helper", "空命令"));
     }
@@ -274,7 +443,7 @@ pub fn elevate(args: &[String]) -> CmdResult<()> {
         let apple_script = format!(
             "do shell script \"{escaped}\" with prompt \"LabVPN 需要管理员权限来启用 TUN 模式\" with administrator privileges"
         );
-        let output = crate::platform::hidden_command("osascript")
+        let output = platform::hidden_command("osascript")
             .args(["-e", &apple_script])
             .output()
             .map_err(|err| CommandError::new("helper", format!("调用 osascript 失败: {err}")))?;
@@ -296,13 +465,13 @@ pub fn elevate(args: &[String]) -> CmdResult<()> {
         let output = if pkexec_available {
             let mut command_args = vec!["--disable-internal-agent".to_string()];
             command_args.extend(args.iter().cloned());
-            crate::platform::hidden_command("pkexec")
+            platform::hidden_command("pkexec")
                 .args(&command_args)
                 .output()
         } else {
             let mut command_args = args.to_vec();
             command_args.insert(0, "-n".to_string());
-            crate::platform::hidden_command("sudo")
+            platform::hidden_command("sudo")
                 .args(&command_args)
                 .output()
         }
@@ -318,40 +487,7 @@ pub fn elevate(args: &[String]) -> CmdResult<()> {
         }
         Ok(())
     }
-    #[cfg(windows)]
-    {
-        // PowerShell Start-Process -Verb RunAs，参数逐项转义
-        let mut escaped_args: Vec<String> = Vec::new();
-        let program = args[0].clone();
-        for arg in &args[1..] {
-            escaped_args.push(format!("'{}'", arg.replace('\'', "''")));
-        }
-        let command_line = if escaped_args.is_empty() {
-            String::new()
-        } else {
-            format!("-ArgumentList {}", escaped_args.join(","))
-        };
-        let script = format!(
-            "Start-Process -FilePath '{}' {} -Verb RunAs",
-            program.replace('\'', "''"),
-            command_line
-        );
-        let output = crate::platform::hidden_command("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .map_err(|err| CommandError::new("helper", format!("调用 PowerShell 失败: {err}")))?;
-        if !output.status.success() {
-            return Err(CommandError::new(
-                "helper",
-                format!(
-                    "提权启动失败：{}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = args;
         Err(CommandError::new("helper", "当前平台不支持提权"))
@@ -398,6 +534,139 @@ mod tests {
             protocol_version: 0,
             ..expected
         }));
+    }
+
+    /// 占用一个空闲端口，返回后立即释放。
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn spec(name: &str) -> HelperSpec {
+        let workdir = std::env::temp_dir().join(format!("labvpn {name} {}", std::process::id()));
+        std::fs::create_dir_all(&workdir).unwrap();
+        HelperSpec {
+            helper: "labvpn-helper".into(),
+            core: "mihomo".into(),
+            token_file: workdir.join("helper.token"),
+            workdir,
+            port: free_port(),
+        }
+    }
+
+    /// 按给定版本应答的 helper，收到停止命令后释放端口。
+    fn serve_version(port: u16, version: &str) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let version = version.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let Ok(request) = serde_json::from_str::<Request>(&line) else {
+                    continue;
+                };
+                let response = Response {
+                    helper_version: version.clone(),
+                    ..Response::success()
+                };
+                let payload = serde_json::to_string(&response).unwrap() + "\n";
+                stream.write_all(payload.as_bytes()).unwrap();
+                if request.command == Command::Shutdown {
+                    break;
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn running_helper_of_the_same_version_is_reused() {
+        let spec = spec("reuse");
+        serve_version(spec.port, env!("CARGO_PKG_VERSION"));
+        let launch = || panic!("已经就绪时不应再请求授权");
+        start_on_demand(&spec, "test-token", launch).await.unwrap();
+        std::fs::remove_dir_all(&spec.workdir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outdated_helper_leaves_before_the_new_one_starts() {
+        let spec = spec("replace");
+        let port = spec.port;
+        serve_version(port, "0.1.0");
+        let launch = move || {
+            // 端口还被旧进程占用时，这里会直接失败。
+            serve_version(port, env!("CARGO_PKG_VERSION"));
+            Ok(Box::new(|| None) as ExitCheck)
+        };
+        start_on_demand(&spec, "test-token", launch).await.unwrap();
+        std::fs::remove_dir_all(&spec.workdir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_exit_reports_the_reason_from_this_launch() {
+        let spec = spec("exit");
+        let log = spec.workdir.join("helper.log");
+        std::fs::write(&log, "[t] [ERROR] 上一次的错误\n").unwrap();
+        let launch = move || {
+            let mut text = std::fs::read_to_string(&log).unwrap();
+            text.push_str("[t] [INFO] 启动\n[t] [ERROR] 监听失败：端口被占用\n");
+            std::fs::write(&log, text).unwrap();
+            Ok(Box::new(|| Some(1u32)) as ExitCheck)
+        };
+        let started = std::time::Instant::now();
+        let message = start_on_demand(&spec, "test-token", launch)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("监听失败：端口被占用"), "{message}");
+        assert!(!message.contains("上一次"), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let message = start_on_demand(&spec, "test-token", || {
+            Ok(Box::new(|| Some(7u32)) as ExitCheck)
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains('7'), "没有日志时给出退出码：{message}");
+        std::fs::remove_dir_all(&spec.workdir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn declined_elevation_is_returned_as_is() {
+        let spec = spec("declined");
+        let launch = || Err(CommandError::new("helper_declined", "未获得管理员授权"));
+        let error = start_on_demand(&spec, "test-token", launch)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "helper_declined");
+        std::fs::remove_dir_all(&spec.workdir).unwrap();
+    }
+
+    /// 真实 helper 提权启动；本机运行会弹出授权窗口。
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "需要管理员授权，并用 LABVPN_HELPER_BIN 指定 labvpn-helper.exe"]
+    async fn real_helper_starts_elevated_from_a_path_with_spaces() {
+        let token = "0123456789abcdef";
+        let mut spec = spec("安装 目录");
+        spec.helper = spec.workdir.join("labvpn-helper.exe");
+        spec.core = spec.helper.clone();
+        std::fs::copy(std::env::var("LABVPN_HELPER_BIN").unwrap(), &spec.helper).unwrap();
+        std::fs::write(&spec.token_file, token).unwrap();
+
+        let start = || start_on_demand(&spec, token, elevated_launch(None, &spec));
+        start().await.unwrap();
+        let reuse = || panic!("已经就绪时不应再请求授权");
+        start_on_demand(&spec, token, reuse).await.unwrap();
+        stop(spec.port, token).await.unwrap();
+
+        let _occupied = std::net::TcpListener::bind(("127.0.0.1", spec.port)).unwrap();
+        let message = start().await.unwrap_err().to_string();
+        assert!(message.contains("监听失败"), "{message}");
     }
 
     // 独立回环端口模拟协议，不访问本机特权服务。

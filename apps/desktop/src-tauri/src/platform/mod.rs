@@ -2,6 +2,8 @@
 //!
 //! 约定：业务层只调用本模块的跨平台函数，平台细节收敛在各自子模块。
 
+#[cfg(windows)]
+mod elevation;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -11,6 +13,8 @@ mod webview2;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use elevation::run_as_admin;
 #[cfg(windows)]
 pub use webview2::capture_page_requests;
 

@@ -196,6 +196,33 @@ pub fn outbound_display(outbound: &str) -> String {
     }
 }
 
+/// 把参数数组拼成一条 Windows 命令行，按 C 运行库的解析规则加引号。
+///
+/// 仅用于只接受整条字符串的系统接口；普通子进程直接传参数数组。
+pub fn windows_command_line<S: AsRef<str>>(args: &[S]) -> String {
+    let quoted: Vec<String> = args.iter().map(|arg| quote_windows(arg.as_ref())).collect();
+    quoted.join(" ")
+}
+
+fn quote_windows(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '"']) {
+        return arg.to_string();
+    }
+    let mut quoted = String::from('"');
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        // 引号前的反斜杠要加倍，引号自身再加一个
+        if ch == '"' {
+            quoted.push_str(&"\\".repeat(backslashes + 1));
+        }
+        backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
+        quoted.push(ch);
+    }
+    quoted.push_str(&"\\".repeat(backslashes));
+    quoted.push('"');
+    quoted
+}
+
 /// 截断长字符串用于日志。
 pub fn truncate(input: &str, max: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
@@ -208,6 +235,29 @@ pub fn truncate(input: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_command_line_keeps_arguments_apart() {
+        for (arg, expected) in [
+            ("serve", "serve"),
+            (r"C:\LabVPN\mihomo.exe", r"C:\LabVPN\mihomo.exe"),
+            (
+                r"C:\Users\张 三\AppData\helper.token",
+                r#""C:\Users\张 三\AppData\helper.token""#,
+            ),
+            // 结尾的反斜杠不能吃掉右引号
+            (r"D:\Lab VPN\", r#""D:\Lab VPN\\""#),
+            (r#"a"b"#, r#""a\"b""#),
+            (r#"a\"b c"#, r#""a\\\"b c""#),
+            ("", r#""""#),
+        ] {
+            assert_eq!(windows_command_line(&[arg]), expected, "{arg}");
+        }
+        assert_eq!(
+            windows_command_line(&["serve", "--workdir", r"C:\Program Files\LabVPN"]),
+            r#"serve --workdir "C:\Program Files\LabVPN""#
+        );
+    }
 
     #[test]
     fn redact_token_query() {

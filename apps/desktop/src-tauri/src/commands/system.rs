@@ -8,7 +8,7 @@ use tauri::State;
 use crate::dto::{AppSnapshot, LogEntry, OperationResult, SystemInfo};
 use crate::error::{CmdResult, CommandError};
 use crate::platform;
-use crate::services::{campus, core_bin, helper, orchestrator, subscription, vpn};
+use crate::services::{campus, helper, orchestrator, subscription, vpn};
 use crate::state::AppState;
 
 /// 应用快照（首屏一次拉取）。
@@ -108,7 +108,7 @@ async fn system_info(state: &AppState) -> SystemInfo {
     }
 }
 
-/// 安装特权 helper（弹出系统授权）。
+/// 安装特权 helper（弹出系统授权）；Windows 为按需启动。
 #[tauri::command]
 pub async fn install_helper(state: State<'_, AppState>) -> CmdResult<OperationResult> {
     let _operation = state.connection_operation.lock().await;
@@ -118,22 +118,7 @@ pub async fn install_helper(state: State<'_, AppState>) -> CmdResult<OperationRe
             "请先安全断开，再更新特权服务 / Disconnect before updating the helper",
         ));
     }
-    let helper_path = core_bin::resolve_helper(&state.app, &state.paths).ok_or_else(|| {
-        CommandError::new("helper", "找不到 labvpn-helper，请先运行 sidecars 脚本")
-    })?;
-    let core = core_bin::resolve_core(&state.app, &state.paths)
-        .path
-        .ok_or_else(|| CommandError::new("helper", "找不到 mihomo 核心"))?;
-    let token = helper::ensure_token(&state.paths.token_file)?;
-    let port = helper::default_port();
-    let workdir = state.paths.helper_workdir.clone();
-    let token_file = state.paths.token_file.clone();
-    tokio::task::spawn_blocking(move || {
-        helper::install(&helper_path, &core, &token_file, &workdir, port)
-    })
-    .await
-    .map_err(|err| CommandError::new("helper", format!("安装任务失败: {err}")))??;
-    helper::confirm_updated(port, &token).await?;
+    helper::install(state.inner()).await?;
     let version = env!("CARGO_PKG_VERSION");
     state
         .logs
@@ -143,7 +128,7 @@ pub async fn install_helper(state: State<'_, AppState>) -> CmdResult<OperationRe
     )))
 }
 
-/// 卸载特权 helper。
+/// 卸载特权 helper；Windows 为停止。
 #[tauri::command]
 pub async fn uninstall_helper(state: State<'_, AppState>) -> CmdResult<OperationResult> {
     let _operation = state.connection_operation.lock().await;
@@ -153,12 +138,12 @@ pub async fn uninstall_helper(state: State<'_, AppState>) -> CmdResult<Operation
             "请先断开连接再卸载特权服务 / Disconnect before uninstalling helper",
         ));
     }
-    let helper_path = core_bin::resolve_helper(&state.app, &state.paths)
-        .ok_or_else(|| CommandError::new("helper", "找不到 labvpn-helper"))?;
-    let result = tokio::task::spawn_blocking(move || helper::uninstall(&helper_path))
-        .await
-        .map_err(|err| CommandError::new("helper", format!("卸载任务失败: {err}")))??;
-    Ok(result)
+    helper::uninstall(state.inner()).await?;
+    Ok(OperationResult::ok(if helper::ON_DEMAND {
+        "特权服务已停止 / Helper stopped"
+    } else {
+        "helper 卸载请求已提交"
+    }))
 }
 
 /// 以管理员权限临时启动 helper（Windows / 未安装服务时）。
@@ -171,21 +156,7 @@ pub async fn start_helper_elevated(state: State<'_, AppState>) -> CmdResult<Oper
             "请先断开连接再启动特权服务 / Disconnect before starting helper",
         ));
     }
-    let helper_path = core_bin::resolve_helper(&state.app, &state.paths)
-        .ok_or_else(|| CommandError::new("helper", "找不到 labvpn-helper"))?;
-    let core = core_bin::resolve_core(&state.app, &state.paths)
-        .path
-        .ok_or_else(|| CommandError::new("helper", "找不到 mihomo 核心"))?;
-    let token = helper::ensure_token(&state.paths.token_file)?;
-    let port = helper::default_port();
-    let workdir = state.paths.helper_workdir.clone();
-    let token_file = state.paths.token_file.clone();
-    tokio::task::spawn_blocking(move || {
-        helper::start_elevated(&helper_path, &token_file, &workdir, &core, port)
-    })
-    .await
-    .map_err(|err| CommandError::new("helper", format!("启动任务失败: {err}")))??;
-    helper::confirm_updated(port, &token).await?;
+    helper::start_elevated(state.inner()).await?;
     let version = env!("CARGO_PKG_VERSION");
     Ok(OperationResult::ok(format!(
         "特权服务 {version} 已就绪 / Helper {version} is ready"

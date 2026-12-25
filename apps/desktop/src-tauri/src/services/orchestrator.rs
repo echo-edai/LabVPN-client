@@ -158,17 +158,16 @@ async fn connect_locked(
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
 
     // 2) 先核验固定入口，端口冲突时不要发起新的校内 VPN 登录。
-    let (helper_port, helper_token, helper_ready) = helper_readiness(state, &mut warnings).await;
     let want_tun = config.engine.tun.enabled;
-    let mode = if want_tun && helper_ready {
+    let (helper_port, helper_token, helper_ready) =
+        helper_readiness(state, want_tun, interactive, &mut warnings).await;
+    let mode = if helper_ready {
         EngineMode::Tun
     } else {
         EngineMode::SystemProxy
     };
     if want_tun && !helper_ready {
-        warnings.push(
-            "TUN 模式需要安装特权 helper（设置页可一键安装）。当前已回退系统代理模式".to_string(),
-        );
+        warnings.push(helper::TUN_FALLBACK.to_string());
     }
 
     // 先确认自己的旧核心退出，再按实际运行权限探测端口。
@@ -830,8 +829,17 @@ pub(super) fn detect_outbound_interface() -> Option<String> {
     })
 }
 
-async fn helper_readiness(state: &AppState, warnings: &mut Vec<String>) -> (u16, String, bool) {
+/// 只有 TUN 需要 helper；按需启动的平台在用户发起连接时才请求授权。
+async fn helper_readiness(
+    state: &AppState,
+    want_tun: bool,
+    interactive: bool,
+    warnings: &mut Vec<String>,
+) -> (u16, String, bool) {
     let port = helper::default_port();
+    if !want_tun {
+        return (port, String::new(), false);
+    }
     let token = match helper::ensure_token(&state.paths.token_file) {
         Ok(token) => token,
         Err(err) => {
@@ -841,6 +849,14 @@ async fn helper_readiness(state: &AppState, warnings: &mut Vec<String>) -> (u16,
             return (port, String::new(), false);
         }
     };
+    if helper::ON_DEMAND && interactive {
+        let started = helper::install(state).await;
+        if let Err(err) = &started {
+            state.logs.warn("helper", err.to_string());
+            warnings.push(err.to_string());
+        }
+        return (port, token, started.is_ok());
+    }
     for _ in 0..3 {
         if let Some(response) = helper::ping(port, &token).await {
             if labvpn_core::ipc::is_compatible(response.protocol_version) {

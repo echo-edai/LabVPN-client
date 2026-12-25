@@ -10,6 +10,7 @@
 //! - `labvpn-helper version`
 
 mod logging;
+mod parent;
 mod server;
 mod service;
 mod supervisor;
@@ -30,12 +31,15 @@ pub struct Options {
     pub workdir: PathBuf,
     /// 核心二进制路径（默认 helper 同目录）
     pub core: Option<PathBuf>,
+    /// 主程序进程号，它退出后 helper 一并退出
+    pub parent_pid: Option<u32>,
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("serve") | None => serve(&args[1..]),
+        // 提权启动时窗口是隐藏的，失败原因要留在日志里供主程序读取。
+        Some("serve") | None => serve(&args[1..]).inspect_err(|err| logging::error(err)),
         Some("install") => install(&args[1..]),
         Some("uninstall") => uninstall(&args[1..]),
         Some("version") | Some("--version") | Some("-V") => {
@@ -56,6 +60,8 @@ fn main() {
 
 fn serve(args: &[String]) -> Result<(), String> {
     let options = parse_options(args)?;
+    std::fs::create_dir_all(&options.workdir).map_err(|err| format!("创建工作目录失败：{err}"))?;
+    logging::init(options.workdir.join("helper.log"));
     let token_meta = std::fs::symlink_metadata(&options.token_file).map_err(|err| {
         format!(
             "读取令牌文件元信息失败（{}）：{err}",
@@ -80,8 +86,6 @@ fn serve(args: &[String]) -> Result<(), String> {
     if token.len() < 16 {
         return Err("令牌无效（长度不足）".to_string());
     }
-    std::fs::create_dir_all(&options.workdir).map_err(|err| format!("创建工作目录失败：{err}"))?;
-    logging::init(options.workdir.join("helper.log"));
     let core_path = match &options.core {
         Some(path) => path.clone(),
         None => service::default_core_path()?,
@@ -96,6 +100,9 @@ fn serve(args: &[String]) -> Result<(), String> {
         options.workdir.display()
     ));
     let supervisor = Arc::new(supervisor::Supervisor::new(core_path, options.workdir));
+    if let Some(pid) = options.parent_pid {
+        parent::exit_with(pid, Arc::clone(&supervisor))?;
+    }
     // TUN 路由自愈：mihomo auto-route 偶发丢失 0.0.0.0/1 时自动补回
     tun_guard::spawn(Arc::clone(&supervisor));
     server::run(options.port, token, supervisor).map_err(|err| format!("监听失败：{err}"))
@@ -116,6 +123,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut token_file: Option<PathBuf> = None;
     let mut workdir: Option<PathBuf> = None;
     let mut core: Option<PathBuf> = None;
+    let mut parent_pid = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -142,6 +150,11 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 core = Some(PathBuf::from(next(index)?));
                 index += 2;
             }
+            "--parent-pid" => {
+                let pid = next(index)?.parse();
+                parent_pid = Some(pid.map_err(|_| "进程号必须是数字".to_string())?);
+                index += 2;
+            }
             other => return Err(format!("未知参数：{other}")),
         }
     }
@@ -152,6 +165,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         token_file,
         workdir,
         core,
+        parent_pid,
     })
 }
 
@@ -182,6 +196,7 @@ fn print_help() {
   --token-file <path>    令牌文件路径（必填）
   --workdir <dir>        工作目录（默认 /var/lib/labvpn 或 C:\ProgramData\LabVPN）
   --core <path>          mihomo 核心路径（默认 helper 同目录）
+  --parent-pid <pid>     主程序进程号，它退出后 helper 一并退出（仅 Windows）
 
 安全说明：
   - 只监听 127.0.0.1，所有请求必须携带令牌；

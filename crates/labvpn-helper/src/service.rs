@@ -198,13 +198,10 @@ fn platform_uninstall(_options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// 什么都没装就不能报成功，否则调用方会一直等一个不存在的服务。
 #[cfg(windows)]
 fn platform_install(_options: &Options) -> Result<(), String> {
-    println!("Windows 不安装系统服务。");
-    println!("LabVPN 会在启用 TUN 模式时以管理员身份（UAC）启动 helper：");
-    println!("  labvpn-helper.exe serve --port <port> --token-file <path> --workdir <path> --core <path>");
-    println!("此方式下无需安装任何服务，退出 App 时 helper 自动关闭。");
-    Ok(())
+    Err("Windows 不安装系统服务：LabVPN 启用 TUN 时会以管理员身份运行 serve，退出时自动关闭".into())
 }
 
 #[cfg(windows)]
