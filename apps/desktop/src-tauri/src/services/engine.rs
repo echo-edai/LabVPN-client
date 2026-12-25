@@ -443,7 +443,7 @@ impl EngineManager {
                 &api,
                 &core_log_path,
                 core_log_offset,
-                Duration::from_secs(8),
+                TUN_READY_TIMEOUT,
             )
             .await
             {
@@ -788,6 +788,9 @@ impl EngineManager {
         events::emit(&self.app, events::ENGINE_STATUS, status.clone());
     }
 }
+
+/// TUN 就绪上限：Windows 首次创建网卡要装驱动，Wintun 自身最长等 15 秒。
+const TUN_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 轮询 TUN 是否生效；若 core.log 已报 TUN 监听或路由冲突错误，立即快速失败而非干等超时。
 async fn wait_tun_ready_or_fail_fast(

@@ -11,7 +11,7 @@
 
 pub mod socket;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -232,6 +232,24 @@ pub fn pick_primary_interface(ifaces: &[InterfaceInfo]) -> Option<&InterfaceInfo
             None => false,
         })
         .max_by_key(|iface| iface.prefix.unwrap_or(0) as u32)
+}
+
+/// 出口物理网卡：跟随系统默认路由；默认路由在 TUN 上或查不到时按 [`pick_primary_interface`] 挑选。
+pub fn outbound_interface(
+    ifaces: &[InterfaceInfo],
+    route_ip: Option<IpAddr>,
+) -> Option<&InterfaceInfo> {
+    ifaces
+        .iter()
+        .find(|iface| !iface.is_virtual && iface.ip.is_some() && iface.ip == route_ip)
+        .or_else(|| pick_primary_interface(ifaces))
+}
+
+/// 系统默认路由使用的本机地址；UDP `connect` 只查路由表，不发送数据。
+pub fn default_route_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(223, 5, 5, 5), 53)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 /// 本机直连子网（仅 IPv4，非虚拟网卡），用于生成 `DIRECT` 规则。
@@ -644,6 +662,46 @@ mod tests {
                 prefix,
                 is_virtual,
             }
+        }
+    }
+
+    #[test]
+    fn outbound_interface_follows_the_default_route() {
+        let iface = |name: &str, ip: &str, prefix, is_virtual| {
+            InterfaceInfo::wifi(
+                name,
+                None,
+                Some(ip.parse().unwrap()),
+                Some(prefix),
+                is_virtual,
+            )
+        };
+        // Windows 装有 VMware 时，虚拟网卡的 /24 比校园网的 /16 更长
+        let ifaces = [
+            iface("VMware Network Adapter VMnet8", "192.168.126.1", 24, false),
+            iface("WLAN", "100.80.12.34", 16, false),
+            iface("Meta", "198.18.0.1", 30, true),
+        ];
+        let name = |route_ip: Option<&str>| {
+            outbound_interface(&ifaces, route_ip.map(|ip| ip.parse().unwrap()))
+                .map(|iface| iface.name.as_str())
+        };
+        assert_eq!(name(Some("100.80.12.34")), Some("WLAN"));
+        // 默认路由在第三方 TUN 上或查不到时，仍按原规则挑选物理网卡
+        let fallback = pick_primary_interface(&ifaces).map(|iface| iface.name.as_str());
+        assert_eq!(name(Some("198.18.0.1")), fallback);
+        assert_eq!(name(None), fallback);
+    }
+
+    #[test]
+    fn default_route_ip_belongs_to_this_machine() {
+        // 无网络的环境查不到路由，此时允许为空
+        if let Some(ip) = default_route_ip() {
+            let ips: Vec<_> = collect_interfaces()
+                .into_iter()
+                .map(|iface| iface.ip)
+                .collect();
+            assert!(ips.contains(&Some(ip)), "{ip} 不在 {ips:?}");
         }
     }
 

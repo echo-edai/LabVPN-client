@@ -816,8 +816,10 @@ fn should_recover_core(running: bool, alive: bool, attempts: usize, in_progress:
 
 /// 探测物理出口网卡（跳过 utun/tun/tap 等虚拟网卡）。
 pub(super) fn detect_outbound_interface() -> Option<String> {
-    let interfaces = labvpn_core::probe::collect_interfaces();
-    let candidate = labvpn_core::probe::pick_primary_interface(&interfaces)
+    use labvpn_core::probe;
+
+    let interfaces = probe::collect_interfaces();
+    let candidate = probe::outbound_interface(&interfaces, probe::default_route_ip())
         .map(|iface| iface.name.clone())
         .or_else(platform::default_interface);
     candidate.filter(|name| {
