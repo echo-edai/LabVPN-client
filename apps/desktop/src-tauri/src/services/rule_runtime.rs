@@ -134,9 +134,15 @@ impl ExpectedImport {
             .iter()
             .map(|line| ExpectedRule::parse(line))
             .collect();
+        // 校内网关等内联规则集不属于档案，只核验档案引用的部分。
         let sets = plan
             .providers
             .iter()
+            .filter(|provider| {
+                rules
+                    .iter()
+                    .any(|rule| rule.kind == "ruleset" && rule.payload == provider.name)
+            })
             .filter_map(|provider| {
                 if let ProviderSource::Inline { payload } = &provider.source {
                     Some((provider.name.clone(), (payload.len(), digest(payload))))
@@ -296,6 +302,32 @@ mod tests {
             })
             .collect();
         (profile, expected, live, sets)
+    }
+
+    #[test]
+    fn campus_gateway_rules_do_not_count_as_imported() {
+        let (profile, ..) = fixture();
+        let mut config = AppConfig::default();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        config.routing.imported_rules = Some(profile.clone());
+        let plan = rules::build(
+            &config,
+            &RuleContext {
+                vpn_configured: true,
+                vpn_running: true,
+                campus_routes: labvpn_core::campus::CampusRoutes {
+                    domains: vec!["lib.example.org".into()],
+                    cidrs: Vec::new(),
+                },
+                ..Default::default()
+            },
+        );
+        assert!(plan
+            .providers
+            .iter()
+            .any(|provider| provider.name == labvpn_core::rules::providers::CAMPUS_GATEWAY));
+        let expected = ExpectedImport::new(profile, &plan).unwrap();
+        assert_eq!(expected.sets.keys().collect::<Vec<_>>(), ["LabVPNImport0"]);
     }
 
     #[test]

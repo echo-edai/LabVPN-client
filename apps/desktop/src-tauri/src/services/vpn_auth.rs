@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use labvpn_core::config::CampusVpnConfig;
+use labvpn_core::util;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, Url, WebviewWindow};
 use tokio::sync::oneshot;
@@ -14,7 +15,7 @@ use crate::events;
 use super::login_window::{self, Visit};
 
 pub(super) const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
-pub(super) const BRIDGE_VERSION: &str = "-labvpn-a1";
+pub(super) const BRIDGE_VERSION: &str = "-labvpn-a2";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,25 +202,54 @@ impl Drop for PromptCleanup<'_> {
     }
 }
 
-fn is_allowed_auth_host(host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    host == "fudan.edu.cn"
-        || host.ends_with(".fudan.edu.cn")
-        || matches!(
-            host.as_str(),
-            "open.weixin.qq.com" | "wx.qq.com" | "res.wx.qq.com" | "long.open.weixin.qq.com"
-        )
+/// 统一认证页面可能跳转的扫码和第三方登录站点（微信、企业微信、QQ）。
+const SIGN_IN_PROVIDERS: [&str; 7] = [
+    "open.weixin.qq.com",
+    "long.open.weixin.qq.com",
+    "wx.qq.com",
+    "res.wx.qq.com",
+    "open.work.weixin.qq.com",
+    "login.work.weixin.qq.com",
+    "graph.qq.com",
+];
+/// QQ 登录按业务使用不同子域。
+const SIGN_IN_PROVIDER_SUFFIXES: [&str; 2] = [".ptlogin2.qq.com", ".ptlogin2.graph.qq.com"];
+
+/// 登录窗口可以访问的站点：网关、登录页、两者所属学校的其他站点，以及第三方登录。
+struct SignInSites {
+    origins: [String; 2],
+    schools: Vec<String>,
 }
 
-fn is_allowed_auth_url(url: &Url, gateway_origin: &str, login_origin: &str) -> bool {
-    if !is_https(url) {
-        return false;
+impl SignInSites {
+    fn new(gateway: &Url, login: &Url) -> Self {
+        let sites = [gateway, login];
+        Self {
+            origins: sites.map(|url| url.origin().ascii_serialization()),
+            schools: sites
+                .into_iter()
+                .filter_map(|url| url.host_str().and_then(util::registrable_domain))
+                .collect(),
+        }
     }
-    let origin = url.origin().ascii_serialization();
-    if origin == gateway_origin || origin == login_origin {
-        return true;
+
+    fn allows(&self, url: &Url) -> bool {
+        if !is_https(url) {
+            return false;
+        }
+        if self.origins.contains(&url.origin().ascii_serialization()) {
+            return true;
+        }
+        url.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            SIGN_IN_PROVIDERS.contains(&host)
+                || SIGN_IN_PROVIDER_SUFFIXES
+                    .iter()
+                    .any(|suffix| host.ends_with(suffix))
+                || util::registrable_domain(host)
+                    .is_some_and(|domain| self.schools.contains(&domain))
+        })
     }
-    url.host_str().is_some_and(is_allowed_auth_host)
 }
 
 fn open_login(
@@ -240,8 +270,7 @@ fn open_login(
         .and_then(|value| Url::parse(value).ok())
         .filter(is_https)
         .ok_or_else(|| error("网关未返回有效的 HTTPS 登录页面 / The gateway did not provide a valid HTTPS login page"))?;
-    let gateway_origin = gateway.origin().ascii_serialization();
-    let login_origin = login.origin().ascii_serialization();
+    let sites = SignInSites::new(&gateway, &login);
     let slot = Arc::clone(slot);
     login_window::open(
         app,
@@ -250,7 +279,7 @@ fn open_login(
         move |url| {
             if valid_callback(url, &gateway, kind) {
                 Visit::Callback
-            } else if is_allowed_auth_url(url, &gateway_origin, &login_origin) {
+            } else if sites.allows(url) {
                 Visit::Allow
             } else {
                 Visit::Deny
@@ -368,17 +397,15 @@ mod tests {
         assert!(sms_json.get("message").is_none());
     }
 
+    fn allowed(gateway: &str, login: &str, target: &str) -> bool {
+        let gateway = Url::parse(gateway).unwrap();
+        let login = Url::parse(login).unwrap();
+        SignInSites::new(&gateway, &login).allows(&Url::parse(target).unwrap())
+    }
+
     #[test]
-    fn allowed_auth_urls_cover_fudan_sso_and_wechat_and_reject_http_or_unknown() {
-        let gateway = Url::parse("https://vpn.fudan.edu.cn/")
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        let login = Url::parse("https://auth.example.test/login")
-            .unwrap()
-            .origin()
-            .ascii_serialization();
-        for (raw, expected) in [
+    fn sign_in_covers_fudan_sso_and_wechat_and_rejects_http_or_unknown() {
+        for (url, expected) in [
             (
                 "https://vpn.fudan.edu.cn/passport/v1/public/authConfig",
                 true,
@@ -405,12 +432,66 @@ mod tests {
             ("https://evil.example.org/phish", false),
             ("https://user@uis.fudan.edu.cn/login", false),
         ] {
-            let url = Url::parse(raw).unwrap();
             assert_eq!(
-                is_allowed_auth_url(&url, &gateway, &login),
+                allowed(
+                    "https://vpn.fudan.edu.cn/",
+                    "https://auth.example.test/login",
+                    url
+                ),
                 expected,
-                "{raw}"
+                "{url}"
             );
         }
+    }
+
+    #[test]
+    fn sign_in_covers_tongji_unified_identity_and_its_third_party_options() {
+        for (url, expected) in [
+            (
+                "https://iam.tongji.edu.cn/idp/authcenter/ActionAuthChain",
+                true,
+            ),
+            ("https://ids.tongji.edu.cn/", true),
+            // 登录页提供 QQ、微信与企业微信入口
+            ("https://graph.qq.com/oauth2.0/show?which=Login", true),
+            ("https://xui.ptlogin2.qq.com/cgi-bin/xlogin", true),
+            ("https://ssl.ptlogin2.graph.qq.com/check_sig", true),
+            ("https://open.work.weixin.qq.com/wwopen/sso/qrConnect", true),
+            ("https://open.weixin.qq.com/connect/qrconnect", true),
+            ("https://qzone.qq.com/", false),
+            ("https://ptlogin2.qq.com.example.org/", false),
+            ("https://tongji.edu.cn.example.org/", false),
+            ("https://uis.fudan.edu.cn/login", false),
+            ("http://iam.tongji.edu.cn/idp/", false),
+        ] {
+            assert_eq!(
+                allowed(
+                    "https://vpn2.tongji.edu.cn/",
+                    "https://iam.tongji.edu.cn/idp/oauth2/authorize",
+                    url
+                ),
+                expected,
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_suffix_is_never_treated_as_a_school() {
+        assert!(!allowed(
+            "https://edu.cn/",
+            "https://login.example.co.uk/",
+            "https://other.edu.cn/"
+        ));
+        assert!(allowed(
+            "https://edu.cn/",
+            "https://login.example.co.uk/",
+            "https://sso.example.co.uk/"
+        ));
+        assert!(!allowed(
+            "https://edu.cn/",
+            "https://login.example.co.uk/",
+            "https://other.co.uk/"
+        ));
     }
 }

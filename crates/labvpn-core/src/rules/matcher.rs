@@ -238,6 +238,7 @@ mod tests {
             ssh_configured: true,
             local_subnets: vec!["192.168.1.0/24".into()],
             subscription_available: true,
+            campus_routes: Default::default(),
         };
         build(&config, &ctx)
     }

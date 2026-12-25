@@ -141,6 +141,36 @@ pub fn is_domain(input: &str) -> bool {
     })
 }
 
+/// 各国家和地区通用的二级后缀，如 `edu.cn`、`co.uk`。
+const SECOND_LEVEL_SUFFIXES: [&str; 8] = ["ac", "co", "com", "edu", "gov", "mil", "net", "org"];
+
+/// `.cn` 按省级行政区开放的二级后缀，如 `sh.cn`。
+const CN_REGION_SUFFIXES: [&str; 34] = [
+    "ah", "bj", "cq", "fj", "gd", "gs", "gx", "gz", "ha", "hb", "he", "hi", "hk", "hl", "hn", "jl",
+    "js", "jx", "ln", "mo", "nm", "nx", "qh", "sc", "sd", "sh", "sn", "sx", "tj", "tw", "xj", "xz",
+    "yn", "zj",
+];
+
+/// 取可注册域名，如 `vpn2.tongji.edu.cn` 得到 `tongji.edu.cn`。
+///
+/// 公共后缀、单个标签和 IP 返回 `None`。只内置常见二级后缀，足够判断校园网关和登录站点，
+/// 不为此引入完整的公共后缀表。
+pub fn registrable_domain(host: &str) -> Option<String> {
+    let host = normalize_domain(host);
+    let host = host.trim_start_matches("*.").trim_start_matches('.');
+    if !is_domain(host) || parse_ip(host).is_some() {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let suffix = match labels.as_slice() {
+        [.., second, "cn"] if CN_REGION_SUFFIXES.contains(second) => 2,
+        [.., second, top] if top.len() == 2 && SECOND_LEVEL_SUFFIXES.contains(second) => 2,
+        _ => 1,
+    };
+    let start = labels.len().checked_sub(suffix + 1)?;
+    Some(labels[start..].join("."))
+}
+
 /// 从可执行文件路径中提取进程名（去目录、去 `.exe`）。
 pub fn process_name(binary: &str) -> String {
     let file = binary.rsplit(['/', '\\']).next().unwrap_or(binary).trim();
@@ -211,6 +241,28 @@ mod tests {
         assert!(is_domain("*.fudan.edu.cn"));
         assert!(!is_domain("no-dot"));
         assert!(!is_domain("-bad.com"));
+    }
+
+    #[test]
+    fn finds_the_registrable_domain() {
+        for (host, expected) in [
+            ("vpn2.tongji.edu.cn", Some("tongji.edu.cn")),
+            ("tongji.edu.cn", Some("tongji.edu.cn")),
+            ("IAM.Tongji.edu.cn.", Some("tongji.edu.cn")),
+            ("fudan.sh.cn", Some("fudan.sh.cn")),
+            ("a.b.example.com", Some("example.com")),
+            ("lib.example.co.uk", Some("example.co.uk")),
+            ("oa.example.cn", Some("example.cn")),
+            ("edu.cn", None),
+            ("co.uk", None),
+            ("cn", None),
+            ("localhost", None),
+            ("", None),
+            ("202.120.188.205", None),
+            ("bad host.example.com", None),
+        ] {
+            assert_eq!(registrable_domain(host).as_deref(), expected, "{host:?}");
+        }
     }
 
     #[test]

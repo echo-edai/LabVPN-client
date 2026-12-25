@@ -1,5 +1,5 @@
 diff --git a/client/atrust/auth/auth.go b/client/atrust/auth/auth.go
-index 3778e0f..4325609 100644
+index 3778e0f..e1c0799 100644
 --- a/client/atrust/auth/auth.go
 +++ b/client/atrust/auth/auth.go
 @@ -5,9 +5,11 @@ import (
@@ -14,7 +14,15 @@ index 3778e0f..4325609 100644
  	"net/http"
  	"net/http/cookiejar"
  	"net/url"
-@@ -124,7 +126,7 @@ func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.
+@@ -112,6 +114,7 @@ type Session struct {
+ 	antiReplayRand string
+ 	ticket         string
+ 	nextService    string
++	portal         *portalRedirect
+ 
+ 	response         map[string]json.RawMessage
+ 	challengeHandler authchallenge.Handler
+@@ -124,7 +127,7 @@ func NewSession(server string, tlsKeyLogWriter io.Writer, dialContext ...client.
  func NewSessionContext(ctx context.Context, server string, tlsKeyLogWriter io.Writer, dialContext ...client.DialContextFunc) *Session {
  	tr := &http.Transport{
  		TLSClientConfig: &tls.Config{
@@ -23,7 +31,7 @@ index 3778e0f..4325609 100644
  			KeyLogWriter:       tlsKeyLogWriter,
  		},
  	}
-@@ -364,6 +366,15 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
+@@ -364,6 +367,15 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
  	s.env = base64.StdEncoding.EncodeToString([]byte(`{"deviceId":"` + opts.DeviceID + `"}`))
  
  	isLogin, authInfoList, err := s.authConfig(false, true)
@@ -39,7 +47,7 @@ index 3778e0f..4325609 100644
  	if err != nil {
  		return LoginResult{}, err
  	}
-@@ -384,9 +395,19 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
+@@ -384,9 +396,19 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
  	if method == nil {
  		return LoginResult{}, fmt.Errorf("login method is nil, but user is not logged in")
  	}
@@ -59,15 +67,92 @@ index 3778e0f..4325609 100644
  			foundAuthInfo = &authInfo
  			break
  		}
+@@ -402,16 +424,11 @@ func (s *Session) Login(method LoginMethod, opts LoginOptions) (LoginResult, err
+ 		return LoginResult{}, err
+ 	}
+ 
+-	err = s.reportEnv()
++	step, err := s.finishPrimaryAuth()
+ 	if err != nil {
+ 		return LoginResult{}, err
+ 	}
+-
+-	nextService := s.nextService
+-	if nextService == "" {
+-		nextService = "auth/authCheck"
+-	}
+-	err = s.continueAuth(authStep{Service: nextService})
++	err = s.continueAuth(step)
+ 	if err != nil {
+ 		return LoginResult{}, err
+ 	}
+diff --git a/client/atrust/auth/cas.go b/client/atrust/auth/cas.go
+index 343f887..4fcf969 100644
+--- a/client/atrust/auth/cas.go
++++ b/client/atrust/auth/cas.go
+@@ -107,13 +107,13 @@ func (s *Session) cas(callback string) error {
+ 	if resp.StatusCode != 302 {
+ 		return fmt.Errorf("invalid status code: %d", resp.StatusCode)
+ 	}
+-	ticket, err := parsePortalTicketFromRedirect(resp.Header.Get("Location"), s.baseHost)
++	portal, err := parsePortalRedirect(resp.Header.Get("Location"), s.baseHost)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+ 	body, _ := io.ReadAll(resp.Body)
+ 	log.DebugPrintf("Received cas data: %s", string(body))
+-	s.ticket = ticket
++	s.applyPortalRedirect(portal)
+ 	return nil
+ }
+diff --git a/client/atrust/auth/https_oauth2.go b/client/atrust/auth/https_oauth2.go
+index c39876e..2e7dea9 100644
+--- a/client/atrust/auth/https_oauth2.go
++++ b/client/atrust/auth/https_oauth2.go
+@@ -40,7 +40,7 @@ func (s *Session) loginAuthHttpsOauth2(loginURL, loginDomain, code, callback str
+ 		}
+ 	}
+ 
+-	if err := s.httpsOauth2(callback); err != nil {
++	if err := s.redeemHTTPSOauth2(callback, loginDomain); err != nil {
+ 		return err
+ 	}
+ 
+@@ -115,7 +115,7 @@ func (s *Session) httpsOauth2(callback string) error {
+ 		return fmt.Errorf("invalid status code: %d", resp.StatusCode)
+ 	}
+ 
+-	ticket, err := parsePortalTicketFromRedirect(resp.Header.Get("Location"), s.baseHost)
++	portal, err := parsePortalRedirect(resp.Header.Get("Location"), s.baseHost)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -123,6 +123,6 @@ func (s *Session) httpsOauth2(callback string) error {
+ 	body, _ := io.ReadAll(resp.Body)
+ 	log.DebugPrintf("Received httpsOauth2 data: %s", string(body))
+ 
+-	s.ticket = ticket
++	s.applyPortalRedirect(portal)
+ 	return nil
+ }
 diff --git a/client/atrust/auth/labvpn.go b/client/atrust/auth/labvpn.go
 new file mode 100644
-index 0000000..48b1ba2
+index 0000000..5fc10cf
 --- /dev/null
 +++ b/client/atrust/auth/labvpn.go
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,151 @@
 +package auth
 +
-+import "fmt"
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/url"
++	"strings"
++
++	"github.com/akirasalvare/fdu-connect/log"
++)
 +
 +type browserLogin struct {
 +	domain string
@@ -90,6 +175,320 @@ index 0000000..48b1ba2
 +		}
 +	}
 +	return nil, fmt.Errorf("gateway has no supported browser authentication method")
++}
++
++// gatewayRejection 是网关在落地页里明确给出的拒绝原因。
++type gatewayRejection struct {
++	Code    int    `json:"errorCode"`
++	Message string `json:"errorMessage"`
++}
++
++func (r *gatewayRejection) Error() string {
++	return fmt.Sprintf("gateway rejected the login: code=%d message=%s", r.Code, r.Message)
++}
++
++// portalRedirect 是登录回调后落地页携带的结果。票据只在网关要求上报环境时出现。
++type portalRedirect struct {
++	ticket string
++	next   authStep
++}
++
++// 判定规则与网关自带的 shortcut.html 一致：source 为 auth_* 即登录成功，
++// 携带 err_info 或 source 为 logout_* 即被拒绝。
++func parsePortalRedirect(location, baseHost string) (portalRedirect, error) {
++	redirect, err := url.Parse(location)
++	if err != nil {
++		return portalRedirect{}, errors.New("invalid redirect url")
++	}
++	log.DebugPrintf("Received redirect: %s", redirect.String())
++	if redirect.Scheme != "https" {
++		return portalRedirect{}, errors.New("invalid redirect url: scheme not https")
++	}
++	if redirect.Host != baseHost {
++		return portalRedirect{}, errors.New("invalid redirect url: host not match")
++	}
++	if redirect.Path != "/portal/shortcut.html" {
++		return portalRedirect{}, errors.New("invalid redirect url: path not match")
++	}
++
++	query := redirect.Query()
++	source := query.Get("source")
++	if info := query.Get("err_info"); info != "" || strings.HasPrefix(source, "logout_") {
++		rejection := &gatewayRejection{}
++		if json.Unmarshal([]byte(info), rejection) != nil || rejection.Message == "" {
++			rejection.Message = "no reason given"
++		}
++		return portalRedirect{}, rejection
++	}
++
++	var data struct {
++		Ticket string `json:"ticket"`
++	}
++	if raw := query.Get("data"); raw != "" {
++		if err := json.Unmarshal([]byte(raw), &data); err != nil {
++			return portalRedirect{}, errors.New("invalid portal data: not valid JSON")
++		}
++	}
++	if data.Ticket != "" {
++		return portalRedirect{ticket: data.Ticket}, nil
++	}
++	if source != "auth" && !strings.HasPrefix(source, "auth_") {
++		return portalRedirect{}, fmt.Errorf("invalid redirect url: login result not recognized (type=%q source=%q)", query.Get("type"), source)
++	}
++
++	step := authStepData{NextService: query.Get("nextService")}
++	if list := query.Get("nextServiceList"); list != "" {
++		if err := json.Unmarshal([]byte(list), &step.NextServiceList); err != nil {
++			return portalRedirect{}, errors.New("invalid redirect url: next service list not valid JSON")
++		}
++	}
++	return portalRedirect{next: authStepFromData(step)}, nil
++}
++
++func (s *Session) applyPortalRedirect(portal portalRedirect) {
++	s.ticket = portal.ticket
++	s.portal = &portal
++}
++
++// finishPrimaryAuth 上报环境并给出下一步认证；落地页没有票据时网关不要求上报。
++func (s *Session) finishPrimaryAuth() (authStep, error) {
++	step := authStep{Service: s.nextService}
++	if s.portal != nil && s.portal.ticket == "" {
++		step = s.portal.next
++	} else if err := s.reportEnv(); err != nil {
++		return authStep{}, err
++	}
++	if step.Service == "" {
++		step.Service = "auth/authCheck"
++	}
++	return step, nil
++}
++
++// redeemHTTPSOauth2 先按浏览器收到的回调原样提交。部分网关登记的回调地址没有写认证源，
++// 被拒绝时补上 sfDomain 再试一次；仍失败则返回最初的原因。
++func (s *Session) redeemHTTPSOauth2(callback, loginDomain string) error {
++	err := s.httpsOauth2(callback)
++	var rejection *gatewayRejection
++	if !errors.As(err, &rejection) {
++		return err
++	}
++	retry, ok := callbackWithLoginDomain(callback, loginDomain)
++	if !ok {
++		return err
++	}
++	log.Println("Login callback was rejected, retrying once with the login domain")
++	if s.httpsOauth2(retry) != nil {
++		return err
++	}
++	return nil
++}
++
++func callbackWithLoginDomain(callback, loginDomain string) (string, bool) {
++	target, err := url.Parse(callback)
++	if err != nil || loginDomain == "" || target.Query().Has("sfDomain") {
++		return "", false
++	}
++	query := target.Query()
++	query.Set("sfDomain", loginDomain)
++	target.RawQuery = query.Encode()
++	return target.String(), true
++}
+diff --git a/client/atrust/auth/labvpn_portal_test.go b/client/atrust/auth/labvpn_portal_test.go
+new file mode 100644
+index 0000000..95670a3
+--- /dev/null
++++ b/client/atrust/auth/labvpn_portal_test.go
+@@ -0,0 +1,191 @@
++package auth
++
++import (
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++
++	"github.com/akirasalvare/fdu-connect/client/authchallenge"
++)
++
++const (
++	portalPage = "https://vpn.example.edu/portal/shortcut.html"
++	// 同济网关拒绝授权码时的真实落地页参数（已去掉跳转地址）。
++	rejectedQuery = "dest=%23!%2Fcommon_info&type=common_error&source=logout_httpsOauth2" +
++		"&err_info=%7B%22errorCode%22%3A75500005%2C%22errorMessage%22%3A%22The%20username%20or%20password%20is%20incorrect%22%2C%22errorTitle%22%3A%22Authentication%20failed%22%7D"
++)
++
++func TestParsePortalRedirect(t *testing.T) {
++	list := url.QueryEscape(`[{"authId":"sms-1","authType":"auth/sms"}]`)
++	for _, tc := range []struct {
++		name, query, ticket string
++		next                authStep
++	}{
++		{"ticket", "data=" + url.QueryEscape(`{"ticket":"t1"}`), "t1", authStep{}},
++		{"success without data", "source=auth_httpsOauth2&nextService=auth%2FauthCheck", "", authStep{Service: "auth/authCheck"}},
++		{"success without data or next step", "source=auth_httpsOauth2", "", authStep{}},
++		{"success with data but no ticket", "source=auth_cas&nextService=auth%2FaccessCheck&data=" + url.QueryEscape(`{"env":{"need":false}}`), "", authStep{Service: "auth/accessCheck"}},
++		{"secondary step", "source=auth&nextService=auth%2Fsms&nextServiceList=" + list, "", authStep{Service: "auth/sms", AuthID: "sms-1", SMSMode: smsWithAuthID}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := parsePortalRedirect(portalPage+"?"+tc.query, "vpn.example.edu")
++			if err != nil {
++				t.Fatalf("parsePortalRedirect() error = %v", err)
++			}
++			if got.ticket != tc.ticket || got.next != tc.next {
++				t.Fatalf("parsePortalRedirect() = %+v, want ticket %q, next %+v", got, tc.ticket, tc.next)
++			}
++		})
++	}
++}
++
++func TestParsePortalRedirectReportsGatewayRejection(t *testing.T) {
++	_, err := parsePortalRedirect(portalPage+"?"+rejectedQuery, "vpn.example.edu")
++	var rejected *gatewayRejection
++	if !errors.As(err, &rejected) {
++		t.Fatalf("error = %v, want gatewayRejection", err)
++	}
++	if rejected.Code != 75500005 || rejected.Message != "The username or password is incorrect" {
++		t.Fatalf("rejection = %+v", rejected)
++	}
++	if got := err.Error(); !strings.Contains(got, "75500005") || !strings.Contains(got, "The username or password is incorrect") {
++		t.Fatalf("error text %q does not tell the user why", got)
++	}
++}
++
++func TestParsePortalRedirectRejectsUnexpectedPages(t *testing.T) {
++	for name, location := range map[string]string{
++		"scheme":       "http://vpn.example.edu/portal/shortcut.html?source=auth_cas",
++		"host":         "https://evil.example.com/portal/shortcut.html?source=auth_cas",
++		"path":         "https://vpn.example.edu/portal/other.html?source=auth_cas",
++		"unknown":      portalPage + "?type=notice&secret=do-not-log",
++		"invalid data": portalPage + "?data=" + url.QueryEscape(`{"ticket":`),
++		"no ticket":    portalPage + "?data=" + url.QueryEscape(`{"env":{}}`),
++	} {
++		t.Run(name, func(t *testing.T) {
++			_, err := parsePortalRedirect(location, "vpn.example.edu")
++			if err == nil {
++				t.Fatal("unexpected landing page was accepted")
++			}
++			if strings.Contains(err.Error(), "do-not-log") {
++				t.Fatalf("error leaks query values: %v", err)
++			}
++		})
++	}
++}
++
++// oauthGateway 模拟只开放统一身份认证的网关，callback 决定授权码是否被接受。
++type oauthGateway struct {
++	host      string
++	callbacks []url.Values
++	envCalls  int
++	authCheck int
++}
++
++func newOAuthGateway(t *testing.T, callback func(gateway *oauthGateway, query url.Values) string) *oauthGateway {
++	t.Helper()
++	gateway := &oauthGateway{}
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/passport/v1/public/authConfig":
++			fmt.Fprint(w, `{"code":0,"data":{"isLogin":0,"csrfToken":"csrf","authServerInfoList":[{"loginDomain":"ids.com.cn","authId":"1","authType":"auth/httpsOauth2","loginUrl":"https://iam.example.edu/authorize"}]}}`)
++		case "/passport/v1/auth/httpsOauth2":
++			gateway.callbacks = append(gateway.callbacks, r.URL.Query())
++			http.Redirect(w, r, "https://"+gateway.host+"/portal/shortcut.html?"+callback(gateway, r.URL.Query()), http.StatusFound)
++		case "/controller/v1/public/reportEnv":
++			gateway.envCalls++
++			fmt.Fprint(w, `{"code":0}`)
++		case "/passport/v1/auth/authCheck":
++			gateway.authCheck++
++			fmt.Fprint(w, `{"code":0,"data":{"nextService":""}}`)
++		case "/passport/v1/user/onlineInfo":
++			fmt.Fprint(w, `{"code":0,"data":{"username":"student"}}`)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(server.Close)
++	gateway.host = strings.TrimPrefix(server.URL, "https://")
++	return gateway
++}
++
++func (g *oauthGateway) login(t *testing.T, callbackQuery string) (LoginResult, error) {
++	t.Helper()
++	method, err := NewLoginMethod(LoginMethodOptions{AuthType: "labvpn/browser"})
++	if err != nil {
++		t.Fatalf("NewLoginMethod() error = %v", err)
++	}
++	return NewSession(g.host, nil).Login(method, LoginOptions{
++		DeviceID: "0123456789abcdef0123456789abcdef",
++		ChallengeHandler: authchallenge.HandlerFuncs{
++			ExternalLogin: func(authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
++				return authchallenge.ExternalLoginResponse{
++					CallbackURL: "https://" + g.host + "/passport/v1/auth/httpsOauth2?" + callbackQuery,
++				}, nil
++			},
++		},
++	})
++}
++
++func TestBrowserLoginSucceedsWithoutPortalData(t *testing.T) {
++	gateway := newOAuthGateway(t, func(*oauthGateway, url.Values) string {
++		return "source=auth_httpsOauth2&nextService=auth%2FauthCheck"
++	})
++	result, err := gateway.login(t, "code=once")
++	if err != nil {
++		t.Fatalf("Login() error = %v", err)
++	}
++	if result.Username != "student" || gateway.envCalls != 0 || gateway.authCheck != 1 {
++		t.Fatalf("result = %+v, reportEnv calls = %d, authCheck calls = %d", result, gateway.envCalls, gateway.authCheck)
++	}
++}
++
++func TestBrowserLoginRetriesOnceWithTheLoginDomain(t *testing.T) {
++	gateway := newOAuthGateway(t, func(_ *oauthGateway, query url.Values) string {
++		if query.Get("sfDomain") != "ids.com.cn" {
++			return rejectedQuery
++		}
++		return "data=" + url.QueryEscape(`{"ticket":"t1"}`)
++	})
++	if _, err := gateway.login(t, "code=once&state=x"); err != nil {
++		t.Fatalf("Login() error = %v", err)
++	}
++	if len(gateway.callbacks) != 2 {
++		t.Fatalf("callback requests = %d, want 2", len(gateway.callbacks))
++	}
++	if first := gateway.callbacks[0]; first.Has("sfDomain") {
++		t.Fatalf("first request must match the browser callback, got %v", first)
++	}
++	if second := gateway.callbacks[1]; second.Get("code") != "once" || second.Get("state") != "x" {
++		t.Fatalf("retry lost callback parameters: %v", second)
++	}
++	if gateway.envCalls != 1 {
++		t.Fatalf("reportEnv calls = %d, want 1", gateway.envCalls)
++	}
++}
++
++func TestBrowserLoginReportsRejectedCode(t *testing.T) {
++	for name, tc := range map[string]struct {
++		query    string
++		requests int
++	}{
++		"callback without login domain": {"code=used", 2},
++		"callback with login domain":    {"code=used&sfDomain=ids.com.cn", 1},
++	} {
++		t.Run(name, func(t *testing.T) {
++			gateway := newOAuthGateway(t, func(*oauthGateway, url.Values) string { return rejectedQuery })
++			_, err := gateway.login(t, tc.query)
++			var rejected *gatewayRejection
++			if !errors.As(err, &rejected) || rejected.Code != 75500005 {
++				t.Fatalf("Login() error = %v, want gateway rejection 75500005", err)
++			}
++			if len(gateway.callbacks) != tc.requests {
++				t.Fatalf("callback requests = %d, want %d", len(gateway.callbacks), tc.requests)
++			}
++		})
++	}
 +}
 diff --git a/client/atrust/auth/labvpn_test.go b/client/atrust/auth/labvpn_test.go
 new file mode 100644
@@ -238,6 +637,131 @@ index dd361b2..dc96de8 100644
  	case "auth/cas":
  		return CASLogin{
  			Domain: options.Domain,
+diff --git a/client/atrust/auth/request.go b/client/atrust/auth/request.go
+index 9d1e23c..5d26df4 100644
+--- a/client/atrust/auth/request.go
++++ b/client/atrust/auth/request.go
+@@ -726,36 +726,3 @@ func (s *Session) checkCode() ([]byte, error) {
+ 
+ 	return body, nil
+ }
+-
+-func parsePortalTicketFromRedirect(redirectLocation, baseHost string) (string, error) {
+-	redirectURL, err := url.Parse(redirectLocation)
+-	if err != nil {
+-		return "", err
+-	}
+-	log.DebugPrintf("Received redirect: %s", redirectURL.String())
+-	if redirectURL.Scheme != "https" {
+-		return "", fmt.Errorf("invalid redirect url: scheme not https")
+-	}
+-	if redirectURL.Host != baseHost {
+-		return "", fmt.Errorf("invalid redirect url: host not match")
+-	}
+-	if redirectURL.Path != "/portal/shortcut.html" {
+-		return "", fmt.Errorf("invalid redirect url: path not match")
+-	}
+-	queries := redirectURL.Query()
+-	if queries.Get("data") == "" {
+-		return "", fmt.Errorf("invalid redirect url: data not found")
+-	}
+-
+-	var tk struct {
+-		Ticket string `json:"ticket"`
+-	}
+-	if err := json.Unmarshal([]byte(queries.Get("data")), &tk); err != nil {
+-		return "", err
+-	}
+-	log.DebugPrintf("Parsed portal data: %+v", tk)
+-	if tk.Ticket == "" {
+-		return "", fmt.Errorf("invalid portal data: ticket not found")
+-	}
+-	return tk.Ticket, nil
+-}
+diff --git a/client/atrust/labvpn.go b/client/atrust/labvpn.go
+new file mode 100644
+index 0000000..40ac761
+--- /dev/null
++++ b/client/atrust/labvpn.go
+@@ -0,0 +1,21 @@
++package atrust
++
++import "slices"
++
++// Routes 返回网关下发的域名和网段，供桌面端决定哪些流量进入隧道。
++// 网段已排除隧道节点自身的地址，避免隧道连接再次进入隧道。
++func (c *Client) Routes() (domains, cidrs []string) {
++	domains = make([]string, 0, len(c.domainResources))
++	for domain := range c.domainResources {
++		domains = append(domains, domain)
++	}
++	slices.Sort(domains)
++
++	cidrs = []string{}
++	if c.ipSet != nil {
++		for _, prefix := range c.ipSet.Prefixes() {
++			cidrs = append(cidrs, prefix.String())
++		}
++	}
++	return domains, cidrs
++}
+diff --git a/client/atrust/labvpn_test.go b/client/atrust/labvpn_test.go
+new file mode 100644
+index 0000000..8729384
+--- /dev/null
++++ b/client/atrust/labvpn_test.go
+@@ -0,0 +1,51 @@
++package atrust
++
++import (
++	"net/netip"
++	"slices"
++	"testing"
++)
++
++func TestRoutesExposeGatewayResources(t *testing.T) {
++	c := &Client{}
++	if err := c.parseResource([]byte(`{"data":{"appList":{"data":{
++		"appInfo":[{"apps":[
++			{"id":"web","nodeGroupId":"g","accessModel":"L3VPN","addressList":[
++				{"protocol":"all","port":"1-65535","host":"*.tongji.edu.cn"},
++				{"protocol":"tcp","port":"443","host":"lib.example.com"}]},
++			{"id":"lab","nodeGroupId":"g","accessModel":"L3VPN","addressList":[
++				{"protocol":"tcp","port":"22","host":"192.168.30.0/24"},
++				{"protocol":"tcp","port":"22","host":"10.9.0.10-10.9.0.11"}]},
++			{"id":"portal","nodeGroupId":"g","accessModel":"WEB","addressList":[
++				{"protocol":"tcp","port":"443","host":"portal.example.com"}]}]}],
++		"config":{"nodeGroupConf":{"majorNodeGroup":{"id":"g"},"nodeGroupList":[
++			{"id":"g","addressInfo":[{"address":"192.168.30.1:441","type":"wan"}]}]}}}}}}`)); err != nil {
++		t.Fatalf("parseResource() error = %v", err)
++	}
++
++	domains, cidrs := c.Routes()
++	if want := []string{".tongji.edu.cn", "lib.example.com"}; !slices.Equal(domains, want) {
++		t.Fatalf("domains = %v, want %v", domains, want)
++	}
++	for address, want := range map[string]bool{
++		"192.168.30.20": true,
++		"10.9.0.11":     true,
++		"10.9.0.12":     false,
++		"192.168.30.1":  false, // 隧道节点自身不能再进隧道
++	} {
++		ip := netip.MustParseAddr(address)
++		got := slices.ContainsFunc(cidrs, func(cidr string) bool {
++			return netip.MustParsePrefix(cidr).Contains(ip)
++		})
++		if got != want {
++			t.Errorf("%s routed = %v, want %v (cidrs = %v)", address, got, want, cidrs)
++		}
++	}
++}
++
++func TestRoutesAreEmptyWithoutResources(t *testing.T) {
++	domains, cidrs := (&Client{}).Routes()
++	if domains == nil || cidrs == nil || len(domains)+len(cidrs) != 0 {
++		t.Fatalf("Routes() = %#v, %#v, want empty non-nil lists", domains, cidrs)
++	}
++}
 diff --git a/client/atrust/session.go b/client/atrust/session.go
 index 33181fb..7becdfc 100644
 --- a/client/atrust/session.go
@@ -266,10 +790,10 @@ index cdab4f6..8882ed4 100644
  				t.Fatalf("missing diagnostic %q: %s", want, output)
 diff --git a/client/authchallenge/labvpn.go b/client/authchallenge/labvpn.go
 new file mode 100644
-index 0000000..afc3931
+index 0000000..6ca4dad
 --- /dev/null
 +++ b/client/authchallenge/labvpn.go
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,114 @@
 +package authchallenge
 +
 +import (
@@ -371,12 +895,25 @@ index 0000000..afc3931
 +	_, err := fmt.Fprintf(h.writer(), "LABVPN_SESSION %s\n", base64.StdEncoding.EncodeToString(data))
 +	return err
 +}
++
++// SendRoutes 把网关资源交给桌面端生成分流规则，必须在代理端口就绪前发送。
++func (h *managedHandler) SendRoutes(domains, cidrs []string) error {
++	payload, err := json.Marshal(struct {
++		Domains []string `json:"domains"`
++		CIDRs   []string `json:"cidrs"`
++	}{domains, cidrs})
++	if err != nil {
++		return err
++	}
++	_, err = fmt.Fprintf(h.writer(), "LABVPN_ROUTES %s\n", payload)
++	return err
++}
 diff --git a/client/authchallenge/labvpn_test.go b/client/authchallenge/labvpn_test.go
 new file mode 100644
-index 0000000..3bf4dc6
+index 0000000..f02e875
 --- /dev/null
 +++ b/client/authchallenge/labvpn_test.go
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,125 @@
 +package authchallenge
 +
 +import (
@@ -489,6 +1026,17 @@ index 0000000..3bf4dc6
 +	data, err := sessionHandler.ReadSession()
 +	if err != nil || string(data) != "hello" {
 +		t.Fatalf("ReadSession = %q, %v", data, err)
++	}
++}
++
++func TestManagedHandlerSendsRoutesOnOneLine(t *testing.T) {
++	var out bytes.Buffer
++	h := newManagedHandlerWithIO(strings.NewReader(""), &out)
++	if err := h.SendRoutes([]string{".example.edu"}, []string{"10.0.0.0/8"}); err != nil {
++		t.Fatalf("SendRoutes() error = %v", err)
++	}
++	if got, want := out.String(), "LABVPN_ROUTES {\"domains\":[\".example.edu\"],\"cidrs\":[\"10.0.0.0/8\"]}\n"; got != want {
++		t.Fatalf("output = %q, want %q", got, want)
 +	}
 +}
 diff --git a/client/easyconnect/request.go b/client/easyconnect/request.go
@@ -632,7 +1180,7 @@ index 0000000..6dec437
 +	}
 +}
 diff --git a/main.go b/main.go
-index ab6b8e9..84f476c 100644
+index ab6b8e9..73eda27 100644
 --- a/main.go
 +++ b/main.go
 @@ -17,6 +17,7 @@ import (
@@ -674,7 +1222,19 @@ index ab6b8e9..84f476c 100644
  			ClientData:               clientData,
  			ResourceData:             resourceData,
  			BestNodesRefreshInterval: time.Duration(conf.UpdateBestNodesInterval) * time.Second,
-@@ -393,7 +405,7 @@ func main() {
+@@ -205,6 +217,11 @@ func main() {
+ 			}
+ 			log.Fatalf("VPN client setup error: %s", err)
+ 		}
++		if handler != nil {
++			if err := handler.SendRoutes(vpnClient.(*atrustclient.Client).Routes()); err != nil {
++				log.Printf("Send routes to desktop: %v", err)
++			}
++		}
+ 	}
+ 
+ 	log.Printf("VPN client started")
+@@ -393,7 +410,7 @@ func main() {
  	}
  
  	if conf.SocksBind != "" {

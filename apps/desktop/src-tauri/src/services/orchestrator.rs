@@ -552,6 +552,27 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
     result
 }
 
+/// 保留校内 VPN，用最新的分流规则重建核心。
+async fn rebuild_core(state: &AppState, expected_epoch: u64) {
+    let stopped = stop_core(state).await;
+    let result = if stopped.state == "error" {
+        Err(stopped
+            .last_error
+            .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()))
+    } else {
+        connect_locked(state, false, expected_epoch)
+            .await
+            .map(drop)
+            .map_err(|err| err.to_string())
+    };
+    if let Err(err) = result {
+        state.logs.warn(
+            "orchestrator",
+            format!("更新校内分流规则失败 / Could not refresh campus routes: {err}"),
+        );
+    }
+}
+
 /// 清除当前配置对应的本地 aTrust 会话并在托管模式下停止当前会话进程。
 pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::ConfigEnvelope> {
     let _operation = state.connection_operation.lock().await;
@@ -610,6 +631,7 @@ pub async fn stop_vpn(state: &AppState) -> VpnStatus {
 /// 校园网状态变化后的联动（由轮询任务调用）。
 pub async fn on_campus_changed(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
     let config = state.config_snapshot();
     if !config.campus_vpn.auto_detect_campus {
@@ -662,6 +684,11 @@ pub async fn on_campus_changed(app: &AppHandle) {
                 let _ = state.engine.apply_campus_target(true).await;
                 return;
             }
+        }
+        // 网关资源登录后才下发，运行中的核心没有这些规则，需要重建。
+        if config.campus_vpn.uses_gateway_routes() {
+            rebuild_core(&state, epoch_before).await;
+            return;
         }
     }
     let use_direct = !matches!(current.state.as_str(), "running" | "reusing");
@@ -974,6 +1001,7 @@ async fn build_runtime(
         extra_route_exclude: Vec::new(),
         warnings_in: Vec::new(),
         interface_name,
+        campus_routes: state.vpn.campus_routes().await,
     };
     Ok(BuiltRuntime {
         context,

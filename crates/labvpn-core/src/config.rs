@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::net::{SocketAddr, SocketAddrV4};
 
+use crate::campus::School;
 use crate::error::{CoreError, CoreResult};
 use crate::util;
 
@@ -31,7 +32,11 @@ pub mod defaults {
     pub const ATRUST_IDP: &str = "id.fudan.edu.cn";
     /// 复旦 UIS 登录入口。
     pub const FUDAN_UIS: &str = "uis.fudan.edu.cn";
-    /// 复旦 aTrust 公网网关使用的直连解析器。
+    /// 同济 aTrust VPN 服务器
+    pub const TONGJI_ATRUST_SERVER: &str = "vpn2.tongji.edu.cn";
+    /// 同济统一身份认证。
+    pub const TONGJI_IDP: &str = "iam.tongji.edu.cn";
+    /// 已知 aTrust 公网网关使用的直连解析器。
     pub const ATRUST_PUBLIC_DNS: &str = "223.5.5.5";
     /// 校内 VPN 端口
     pub const VPN_PORT: u16 = 443;
@@ -1212,13 +1217,13 @@ impl AppConfig {
             if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.username.trim().is_empty() {
                 issues.push(ValidationIssue::error(
                     "campusVpn.username",
-                    "请填写复旦上网账号",
+                    "请填写上网账号",
                 ));
             }
             if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.password_ref.is_none() {
                 issues.push(ValidationIssue::error(
                     "campusVpn.password",
-                    "请填写复旦上网密码",
+                    "请填写上网密码",
                 ));
             }
             if vpn.protocol == CampusVpnProtocol::EasyConnect && vpn.server.trim().is_empty() {
@@ -1504,15 +1509,50 @@ impl CampusVpnConfig {
             && util::is_domain(host)
     }
 
-    /// 判断托管的网关是否采用复旦新版 VPN 入口。
-    pub fn uses_fudan_atrust(&self) -> bool {
-        self.enabled
-            && self.managed
-            && self.protocol == CampusVpnProtocol::ATrust
-            && self
-                .server
-                .trim()
-                .eq_ignore_ascii_case(defaults::ATRUST_SERVER)
+    /// 由服务器地址识别学校。
+    pub fn school(&self) -> School {
+        School::from_server(&self.server)
+    }
+
+    fn managed_atrust(&self) -> bool {
+        self.enabled && self.managed && self.protocol == CampusVpnProtocol::ATrust
+    }
+
+    /// 是否按网关下发的资源分流。复旦使用内置规则集；复用模式拿不到网关资源。
+    pub fn uses_gateway_routes(&self) -> bool {
+        self.managed_atrust() && self.school() != School::Fudan
+    }
+
+    /// 解析托管网关时使用的公共 DNS，`None` 表示沿用系统解析。
+    pub fn gateway_dns(&self) -> Option<&'static str> {
+        let server = self.server.trim();
+        let known = [defaults::ATRUST_SERVER, defaults::TONGJI_ATRUST_SERVER]
+            .iter()
+            .any(|host| server.eq_ignore_ascii_case(host));
+        (self.managed_atrust() && known).then_some(defaults::ATRUST_PUBLIC_DNS)
+    }
+
+    /// 适用于当前学校的探测目标。
+    ///
+    /// 内置目标都在复旦校内。同济与复旦的出口同在 202.120.0.0/16，
+    /// 沿用它们会误判网络位置，因此同济只使用用户自己填写的目标。
+    pub fn active_probe_targets(&self) -> Vec<ProbeTarget> {
+        let mut targets = self.probe_targets.clone();
+        if self.school() == School::Tongji {
+            let fudan = default_probe_targets();
+            targets.retain(|target| !fudan.iter().any(|item| item.host == target.host));
+        }
+        targets
+    }
+
+    /// 适用于当前学校的校内网段，取舍同 [`Self::active_probe_targets`]。
+    pub fn active_campus_cidrs(&self) -> Vec<String> {
+        let mut cidrs = self.campus_cidrs.clone();
+        if self.school() == School::Tongji {
+            let fudan = default_campus_cidrs();
+            cidrs.retain(|cidr| !fudan.contains(cidr));
+        }
+        cidrs
     }
 
     /// 返回必须直连并绕过 Fake-IP / 校内 DNS 的校内 VPN 控制面与认证域名。
@@ -1525,21 +1565,17 @@ impl CampusVpnConfig {
         if !server.is_empty() && util::parse_ip(&server).is_none() {
             hosts.push(server.clone());
         }
-        let is_fudan_gateway = server.is_empty()
-            || server == "fudan.edu.cn"
-            || server.ends_with(".fudan.edu.cn")
-            || server.eq_ignore_ascii_case(defaults::ATRUST_SERVER)
-            || server.eq_ignore_ascii_case(defaults::VPN_SERVER);
-        if is_fudan_gateway {
-            for host in [
+        let sign_in: &[&str] = match self.school() {
+            School::Fudan => &[
                 defaults::ATRUST_IDP,
                 defaults::FUDAN_UIS,
                 defaults::VPN_SERVER,
                 defaults::ATRUST_SERVER,
-            ] {
-                hosts.push(host.to_string());
-            }
-        }
+            ],
+            School::Tongji => &[defaults::TONGJI_IDP],
+            School::Other => &[],
+        };
+        hosts.extend(sign_in.iter().map(|host| host.to_string()));
         hosts.sort();
         hosts.dedup();
         hosts
@@ -1663,6 +1699,71 @@ mod tests {
         assert_eq!(vpn.control_hosts(), vec!["vpn.example.test"]);
         vpn.enabled = false;
         assert!(vpn.control_hosts().is_empty());
+    }
+
+    fn tongji_vpn() -> CampusVpnConfig {
+        CampusVpnConfig {
+            server: "vpn2.tongji.edu.cn".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tongji_gateway_keeps_its_own_sign_in_hosts_direct() {
+        let vpn = tongji_vpn();
+        assert_eq!(vpn.school(), School::Tongji);
+        assert_eq!(
+            vpn.control_hosts(),
+            vec!["iam.tongji.edu.cn", "vpn2.tongji.edu.cn"]
+        );
+        let config = AppConfig {
+            campus_vpn: vpn,
+            ..Default::default()
+        };
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+    }
+
+    #[test]
+    fn gateway_routes_apply_to_managed_atrust_outside_fudan() {
+        assert!(!CampusVpnConfig::default().uses_gateway_routes());
+        let mut vpn = tongji_vpn();
+        assert!(vpn.uses_gateway_routes());
+        vpn.server = "atrust.shu.edu.cn".into();
+        assert!(vpn.uses_gateway_routes());
+        vpn.managed = false;
+        assert!(!vpn.uses_gateway_routes());
+        vpn.managed = true;
+        vpn.protocol = CampusVpnProtocol::EasyConnect;
+        assert!(!vpn.uses_gateway_routes());
+        vpn = tongji_vpn();
+        vpn.enabled = false;
+        assert!(!vpn.uses_gateway_routes());
+    }
+
+    #[test]
+    fn known_atrust_gateways_are_resolved_with_public_dns() {
+        let mut vpn = CampusVpnConfig::default();
+        assert_eq!(vpn.gateway_dns(), Some(defaults::ATRUST_PUBLIC_DNS));
+        vpn.server = "vpn2.tongji.edu.cn".into();
+        assert_eq!(vpn.gateway_dns(), Some(defaults::ATRUST_PUBLIC_DNS));
+        // 未单独核对过的网关沿用系统解析，其域名可能只在内网可见。
+        for server in ["vpn.example.test", "other.fudan.edu.cn"] {
+            vpn.server = server.into();
+            assert_eq!(vpn.gateway_dns(), None, "{server}");
+        }
+        vpn.server = defaults::ATRUST_SERVER.into();
+        vpn.managed = false;
+        assert_eq!(vpn.gateway_dns(), None);
+    }
+
+    #[test]
+    fn missing_credentials_message_does_not_name_a_school() {
+        let mut config = AppConfig::default();
+        config.campus_vpn.protocol = CampusVpnProtocol::EasyConnect;
+        config.campus_vpn.password_ref = None;
+        for issue in config.errors() {
+            assert!(!issue.message.contains("复旦"), "{}", issue.message);
+        }
     }
 
     #[test]

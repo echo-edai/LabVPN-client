@@ -319,7 +319,7 @@ export const zhCN = {
   "setupCampus.sessionCleared": "已清除保存的 aTrust 登录态，下次连接将重新登录",
   "setupCampus.atrustBuiltinSidecar": "已启用内置 AkiraSalvare/fdu-connect (aTrust)",
   "setupCampus.atrustBuiltinSidecarHint":
-    "托管 aTrust 模式必须使用随应用打包的 -labvpn-a1 专用 sidecar，无需手动配置路径。",
+    "托管 aTrust 模式必须使用随应用打包的 -labvpn-a2 专用 sidecar，无需手动配置路径。",
   "setupCampus.usernameRequired": "请填写复旦上网账号",
   "setupCampus.passwordRequired": "请填写上网密码",
   "setupCampus.serverRequired": "请填写 VPN 服务器地址",

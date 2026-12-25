@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use labvpn_core::campus::CampusRoutes;
 use labvpn_core::config::{
     defaults, AppConfig, CampusPortForward, CampusVpnConfig, CampusVpnProtocol, PortForwardProtocol,
 };
@@ -410,19 +411,25 @@ async fn probe_tcp_via_socks(socks_port: u16, host: &str, port: u16) -> Result<u
     Ok(started.elapsed().as_millis() as u64)
 }
 
-/// 用配置中的校园 TCP DNS 验证真实数据往返，不发送凭据。
-pub async fn probe_campus_dns(config: &CampusVpnConfig) -> Result<u64, String> {
-    let target = config
-        .probe_targets
-        .iter()
+/// 可用来验证隧道往返的校园 DNS 地址。
+fn campus_dns_target(config: &CampusVpnConfig) -> Option<String> {
+    config
+        .active_probe_targets()
+        .into_iter()
         .find(|target| target.port == 53 && target.host != config.keepalive_host)
-        .ok_or_else(|| "未配置独立校园 DNS 探测目标".to_string())?;
-    tokio::time::timeout(
+        .map(|target| target.host)
+}
+
+/// 用配置中的校园 TCP DNS 验证真实数据往返，不发送凭据；没有适用目标时返回 `None`。
+pub async fn probe_campus_dns(config: &CampusVpnConfig) -> Option<Result<u64, String>> {
+    let host = campus_dns_target(config)?;
+    let result = tokio::time::timeout(
         Duration::from_secs(15),
-        probe_tcp_via_socks(config.socks_port, &target.host, 53),
+        probe_tcp_via_socks(config.socks_port, &host, 53),
     )
     .await
-    .unwrap_or_else(|_| Err("校园 DNS 探测总超时".into()))
+    .unwrap_or_else(|_| Err("校园 DNS 探测总超时".into()));
+    Some(result)
 }
 
 /// 自动重启的并发保护与频率记录。
@@ -706,14 +713,14 @@ impl VpnManager {
         // 单个公共 DNS 被封锁不能作为拆除校园隧道的依据。
         let result = if primary.is_err() {
             match probe_campus_dns(&config).await {
-                Ok(ms) => {
+                Some(Ok(ms)) => {
                     self.logs.warn(
                         "vpn",
                         format!("主探测 {target} 失败，但校园 DNS 数据往返正常，保留当前隧道"),
                     );
                     Ok(ms)
                 }
-                Err(_) => primary,
+                _ => primary,
             }
         } else {
             primary
@@ -993,6 +1000,16 @@ impl VpnManager {
         Ok(self.snapshot(config, &inner))
     }
 
+    /// 当前托管会话由网关下发的资源；复用模式或未连接时为空。
+    pub async fn campus_routes(&self) -> CampusRoutes {
+        let inner = self.inner.lock().await;
+        inner
+            .child
+            .as_ref()
+            .and_then(|child| child.routes.lock().ok().map(|routes| routes.clone()))
+            .unwrap_or_default()
+    }
+
     /// 停止校内 VPN。
     pub async fn stop(&self, config: &CampusVpnConfig) -> VpnStatus {
         self.cancel_inflight();
@@ -1123,7 +1140,7 @@ impl VpnManager {
                 .or_else(|| secrets.get(labvpn_core::config::secret_keys::CAMPUS_PASSWORD))
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| {
-                    CommandError::new("vpn", "请填写复旦上网密码 / Enter your campus VPN password")
+                    CommandError::new("vpn", "请填写上网密码 / Enter your campus VPN password")
                 })?
         };
         let totp = config
@@ -1452,7 +1469,7 @@ pub fn resolve_binary(
 
 /// 按协议解析可用的 fdu-connect 可执行文件。
 ///
-/// aTrust 模式要求内置 `-labvpn-a1` 桥接：若用户自定义 `binary_path` 为空或不支持 aTrust，
+/// aTrust 模式要求内置 `-labvpn-a2` 桥接：若用户自定义 `binary_path` 为空或不支持 aTrust，
 /// 自动优先选用随 App 打包或开发目录中支持 aTrust 的 sidecar。
 pub(crate) async fn resolve_effective_binary(
     app: &AppHandle,
@@ -1593,12 +1610,49 @@ struct LaunchRequest<'a> {
 
 type VpnLines = Arc<Mutex<Vec<String>>>;
 
+/// 网关资源清单的长度上限，正常情况只有几十 KB。
+const MAX_ROUTES_LINE: usize = 1024 * 1024;
+
+fn parse_routes(body: &str) -> Option<CampusRoutes> {
+    if body.len() > MAX_ROUTES_LINE {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+/// 保存网关资源。日志只记数量，不记录内网地址。
+fn store_routes(body: &str, slot: &std::sync::Mutex<CampusRoutes>, logs: Option<&LogStore>) {
+    let Some(routes) = parse_routes(body) else {
+        if let Some(logs) = logs {
+            logs.warn(
+                "vpn",
+                "无法识别网关下发的校内资源 / Could not read the campus resources from the gateway",
+            );
+        }
+        return;
+    };
+    if let Some(logs) = logs {
+        logs.info(
+            "vpn",
+            format!(
+                "网关下发校内资源：域名 {} 条，网段 {} 条 / Campus resources received: {} domains, {} networks",
+                routes.domains.len(),
+                routes.cidrs.len(),
+                routes.domains.len(),
+                routes.cidrs.len()
+            ),
+        );
+    }
+    *slot.lock().unwrap_or_else(|err| err.into_inner()) = routes;
+}
+
 struct ManagedProcess {
     binary: PathBuf,
     process: Child,
     pid_file: Option<PathBuf>,
     session_expired: Arc<AtomicBool>,
     buffered_session: Arc<std::sync::Mutex<Option<String>>>,
+    routes: Arc<std::sync::Mutex<CampusRoutes>>,
     lines: VpnLines,
     health: Arc<std::sync::Mutex<VpnHealth>>,
     readers: tokio::task::JoinHandle<()>,
@@ -1620,6 +1674,8 @@ impl ManagedProcess {
         let health = Arc::new(std::sync::Mutex::new(VpnHealth::default()));
         let session_expired = Arc::new(AtomicBool::new(false));
         let buffered_session = Arc::new(std::sync::Mutex::new(None));
+        let routes = Arc::new(std::sync::Mutex::new(CampusRoutes::default()));
+        let stream_routes = Arc::clone(&routes);
         let stream_lines = Arc::clone(&lines);
         let stream_health = Arc::clone(&health);
         let stream_expired = Arc::clone(&session_expired);
@@ -1658,6 +1714,8 @@ impl ManagedProcess {
                                     *slot = Some(value.to_string());
                                 }
                             }
+                        } else if let Some(body) = line.strip_prefix("LABVPN_ROUTES ") {
+                            store_routes(body, &stream_routes, logs.as_deref());
                         } else {
                             record_vpn_line(
                                 &line,
@@ -1698,6 +1756,7 @@ impl ManagedProcess {
             pid_file,
             session_expired,
             buffered_session,
+            routes,
             lines,
             health,
             readers,
@@ -1809,7 +1868,7 @@ fn redact_kv_token(line: &str, key_lower: &str) -> String {
 /// 脱敏 fdu-connect 输出中的敏感凭据、URL query 参数和会话标识。
 pub(crate) fn redact_sensitive_vpn_line(line: &str) -> String {
     let mut out = redact_url_queries(line);
-    for marker in ["LABVPN_SESSION ", "LABVPN_AUTH "] {
+    for marker in ["LABVPN_SESSION ", "LABVPN_AUTH ", "LABVPN_ROUTES "] {
         if let Some(pos) = out.find(marker) {
             out.truncate(pos + marker.len());
             out.push_str("***");
@@ -1841,7 +1900,9 @@ pub(crate) fn redact_sensitive_vpn_line(line: &str) -> String {
 fn format_atrust_setup_error(detail: &str) -> String {
     let sanitized = redact_sensitive_vpn_line(detail.trim());
     let lower = sanitized.to_ascii_lowercase();
-    if lower.contains("x509:") {
+    if lower.contains("gateway rejected the login") {
+        format!("aTrust 网关拒绝了这次登录，请重新连接；多次出现时请向学校确认账号的 VPN 权限 / aTrust gateway rejected this sign-in. Reconnect, or check your VPN access with your school if it keeps happening: {sanitized}")
+    } else if lower.contains("x509:") {
         format!(
             "aTrust 网关或节点证书校验失败 / aTrust certificate verification failed: {sanitized}"
         )
@@ -2138,11 +2199,7 @@ custom_proxy_domain = [
         disable_remote_dns = config.disable_fdu_dns,
         disable_keep_alive = !atrust,
         remote_dns = if atrust { "auto" } else { defaults::CAMPUS_DNS },
-        local_dns = if config.uses_fudan_atrust() {
-            defaults::ATRUST_PUBLIC_DNS
-        } else {
-            ""
-        },
+        local_dns = config.gateway_dns().unwrap_or_default(),
         socks_port = socks_port,
         custom_domains = custom_domains,
         port_forwarding = port_forwarding,
@@ -2551,6 +2608,71 @@ mod tests {
 
         let sess = redact_sensitive_vpn_line("LABVPN_SESSION eyJhIjoxfQ==");
         assert_eq!(sess, "LABVPN_SESSION ***");
+    }
+
+    #[test]
+    fn a_rejected_login_is_explained_instead_of_reported_as_missing_data() {
+        // 同济网关拒绝授权码时的真实响应，旧版只显示「data not found」。
+        let message = format_atrust_setup_error(
+            " gateway rejected the login: code=75500005 message=The username or password is incorrect",
+        );
+        assert!(message.starts_with("aTrust "), "{message}");
+        assert!(message.contains("网关拒绝"), "{message}");
+        assert!(message.contains("rejected"), "{message}");
+        assert!(message.contains("75500005"), "{message}");
+        assert!(!message.contains("会话无效"), "{message}");
+    }
+
+    #[test]
+    fn gateway_routes_are_read_but_never_logged() {
+        let line = r#"{"domains":[".tongji.edu.cn"],"cidrs":["10.0.0.0/8"]}"#;
+        let routes = parse_routes(line).expect("routes");
+        assert_eq!(routes.domains, [".tongji.edu.cn"]);
+        assert_eq!(routes.cidrs, ["10.0.0.0/8"]);
+        assert!(parse_routes("not json").is_none());
+        assert!(parse_routes(&format!(
+            r#"{{"domains":["{}"]}}"#,
+            "a".repeat(MAX_ROUTES_LINE)
+        ))
+        .is_none());
+
+        assert_eq!(
+            redact_sensitive_vpn_line(&format!("LABVPN_ROUTES {line}")),
+            "LABVPN_ROUTES ***"
+        );
+    }
+
+    #[test]
+    fn known_gateways_are_resolved_outside_the_system_resolver() {
+        for (server, expected) in [
+            ("vpn.fudan.edu.cn", defaults::ATRUST_PUBLIC_DNS),
+            ("vpn2.tongji.edu.cn", defaults::ATRUST_PUBLIC_DNS),
+            ("vpn.example.test", ""),
+        ] {
+            let config = CampusVpnConfig {
+                server: server.into(),
+                ..Default::default()
+            };
+            let parsed: toml::Table =
+                build_config_toml(&config, "", None, server, 11080, None, None)
+                    .parse()
+                    .unwrap();
+            assert_eq!(parsed["local_dns_server"].as_str(), Some(expected));
+            assert_eq!(parsed["server_address"].as_str(), Some(server));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fudan_resolver_is_not_a_health_check_for_other_schools() {
+        let config = CampusVpnConfig {
+            server: "vpn2.tongji.edu.cn".into(),
+            ..Default::default()
+        };
+        assert!(campus_dns_target(&config).is_none());
+        assert_eq!(
+            campus_dns_target(&CampusVpnConfig::default()).as_deref(),
+            Some(defaults::CAMPUS_DNS)
+        );
     }
 
     #[test]

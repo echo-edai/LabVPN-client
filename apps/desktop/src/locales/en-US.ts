@@ -326,7 +326,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "setupCampus.sessionCleared": "Saved aTrust session cleared; next connection will sign in fresh",
   "setupCampus.atrustBuiltinSidecar": "Built-in AkiraSalvare/fdu-connect (aTrust) active",
   "setupCampus.atrustBuiltinSidecarHint":
-    "Managed aTrust mode uses the bundled -labvpn-a1 sidecar automatically; no custom binary path is needed.",
+    "Managed aTrust mode uses the bundled -labvpn-a2 sidecar automatically; no custom binary path is needed.",
   "setupCampus.usernameRequired": "Please enter your Fudan campus account",
   "setupCampus.passwordRequired": "Please enter your campus password",
   "setupCampus.serverRequired": "Please enter the VPN server address",

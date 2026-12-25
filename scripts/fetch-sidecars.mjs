@@ -38,7 +38,7 @@ const RELEASE_BASE = `https://github.com/MetaCubeX/mihomo/releases/download/${MI
 /** fdu-connect 构建基准（AGPL-3.0） */
 const FDU_REPO = "AkiraSalvare/fdu-connect";
 const FDU_COMMIT = "1cc606fb7a7655328a65eae678f9f9b6e22637bf";
-const FDU_BUILD_ID = `${FDU_COMMIT.slice(0, 12)}-labvpn-a1`;
+const FDU_BUILD_ID = `${FDU_COMMIT.slice(0, 12)}-labvpn-a2`;
 const FDU_PATCH = join(ROOT, "scripts", "fdu-connect.patch");
 const FDU_WORK = join(ROOT, "work", "sidecars");
 const FDU_ARCHIVE = join(FDU_WORK, `fdu-connect-source-${FDU_BUILD_ID}.tar.gz`);

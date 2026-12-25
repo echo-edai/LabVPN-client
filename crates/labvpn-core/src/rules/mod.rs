@@ -11,11 +11,12 @@ pub mod providers;
 
 use serde::{Deserialize, Serialize};
 
+use crate::campus::{CampusRoutes, School, TONGJI_DOMAIN};
 use crate::config::{defaults, AppConfig, NodeSelectionMode, RoutingPreset};
 use crate::util;
 use providers::enhanced_providers;
 use providers::{
-    comprehensive_providers, ProviderSource, ProviderSpec, AD_BLOCK, CHINA_DOMAIN_FALLBACK,
+    comprehensive_providers, ProviderSpec, AD_BLOCK, CAMPUS_GATEWAY, CHINA_DOMAIN_FALLBACK,
     FDU_DOMAIN, FDU_IP, LAN, META_ADS, META_AI, META_ANTHROPIC, META_CN, META_CN_IP, META_NOT_CN,
     META_OPENAI, PROXY_SERVICES,
 };
@@ -179,6 +180,8 @@ pub struct RuleContext {
     pub local_subnets: Vec<String>,
     /// 订阅是否可用
     pub subscription_available: bool,
+    /// 校内网关下发的资源
+    pub campus_routes: CampusRoutes,
 }
 
 impl Default for RuleContext {
@@ -194,6 +197,7 @@ impl Default for RuleContext {
             ssh_configured: false,
             local_subnets: Vec::new(),
             subscription_available: false,
+            campus_routes: CampusRoutes::default(),
         }
     }
 }
@@ -264,6 +268,7 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
 
     push_prelude(&mut rules, config, ctx);
     push_custom(&mut rules, &mut warnings, config, &known_targets, true);
+    push_gateway(&mut rules, &mut providers, &mut warnings, config, ctx);
     push_unique(&mut rules, format!("RULE-SET,{LAN},{}", names::DIRECT));
     push_local_subnets(&mut rules, ctx);
     push_campus(&mut rules, config, ctx);
@@ -359,16 +364,7 @@ fn push_imported(
             let name = format!("LabVPNImport{index}");
             rules.push(format!("RULE-SET,{name},{target}"));
             condition_count += entry.matchers.len();
-            providers.push(ProviderSpec {
-                name,
-                source: ProviderSource::Inline {
-                    payload: entry.matchers.clone(),
-                },
-                behavior: "classical".into(),
-                format: "yaml".into(),
-                interval: 0,
-                proxy: None,
-            });
+            providers.push(ProviderSpec::inline(name, entry.matchers.clone()));
         }
     }
     let fallback = profile.fallback.filter(|outlet| {
@@ -393,16 +389,18 @@ pub fn adblock_enabled(config: &AppConfig) -> bool {
 
 fn build_providers(config: &AppConfig) -> Vec<ProviderSpec> {
     let mut providers = vec![ProviderSpec::local(LAN, "classical", "./rules/lan.yaml")];
-    providers.push(ProviderSpec::local(
-        FDU_IP,
-        "classical",
-        "./rules/fdu-ip.yaml",
-    ));
-    providers.push(ProviderSpec::local(
-        FDU_DOMAIN,
-        "classical",
-        "./rules/fdu-domain.yaml",
-    ));
+    if config.campus_vpn.school() != School::Tongji {
+        providers.push(ProviderSpec::local(
+            FDU_IP,
+            "classical",
+            "./rules/fdu-ip.yaml",
+        ));
+        providers.push(ProviderSpec::local(
+            FDU_DOMAIN,
+            "classical",
+            "./rules/fdu-domain.yaml",
+        ));
+    }
     if adblock_enabled(config) {
         providers.push(ProviderSpec::local(
             AD_BLOCK,
@@ -588,14 +586,49 @@ fn push_local_subnets(rules: &mut Vec<String>, ctx: &RuleContext) {
     }
 }
 
+/// 网关下发的内网资源。校内服务器也会用 192.168、172.16 等私网地址，所以要先于局域网直连；
+/// 本机所在子网仍然最先直连。
+fn push_gateway(
+    rules: &mut Vec<String>,
+    providers: &mut Vec<ProviderSpec>,
+    warnings: &mut Vec<String>,
+    config: &AppConfig,
+    ctx: &RuleContext,
+) {
+    if !ctx.vpn_configured || !config.campus_vpn.uses_gateway_routes() {
+        return;
+    }
+    let payload = ctx.campus_routes.matchers();
+    if payload.is_empty() {
+        if ctx.vpn_running {
+            warnings.push(
+                "校内网关没有下发可分流的资源，请确认账号权限，或在高级设置补充校内域名 / The campus gateway returned no routable resources"
+                    .to_string(),
+            );
+        }
+        return;
+    }
+    push_local_subnets(rules, ctx);
+    push_unique(
+        rules,
+        format!("RULE-SET,{CAMPUS_GATEWAY},{}", names::GROUP_CAMPUS),
+    );
+    providers.push(ProviderSpec::inline(CAMPUS_GATEWAY, payload));
+}
+
 fn push_campus(rules: &mut Vec<String>, config: &AppConfig, ctx: &RuleContext) {
     let target = if ctx.vpn_configured {
         names::GROUP_CAMPUS
     } else {
         names::DIRECT
     };
-    push_unique(rules, format!("RULE-SET,{FDU_IP},{target}"));
-    push_unique(rules, format!("RULE-SET,{FDU_DOMAIN},{target}"));
+    if config.campus_vpn.school() == School::Tongji {
+        push_unique(rules, format!("DOMAIN-SUFFIX,{TONGJI_DOMAIN},{target}"));
+        push_unique(rules, format!("IP-CIDR,10.0.0.0/8,{target}"));
+    } else {
+        push_unique(rules, format!("RULE-SET,{FDU_IP},{target}"));
+        push_unique(rules, format!("RULE-SET,{FDU_DOMAIN},{target}"));
+    }
 
     // 额外校内域名：路由配置 + VPN 配置里的强制 RVPN 域名
     let mut domains: Vec<String> = config
@@ -742,6 +775,7 @@ fn push_unique(rules: &mut Vec<String>, rule: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::campus::CampusRoutes;
     use crate::config::{defaults, AppConfig};
 
     fn base_config() -> AppConfig {
@@ -770,7 +804,134 @@ mod tests {
             ssh_configured: true,
             local_subnets: vec!["192.168.1.0/24".into()],
             subscription_available: true,
+            campus_routes: CampusRoutes::default(),
         }
+    }
+
+    fn position(plan: &RulePlan, needle: &str) -> usize {
+        plan.rules
+            .iter()
+            .position(|rule| rule.starts_with(needle))
+            .unwrap_or_else(|| panic!("缺少规则 {needle}: {:#?}", plan.rules))
+    }
+
+    fn gateway_routes() -> CampusRoutes {
+        CampusRoutes {
+            domains: vec!["lib.example.org".into()],
+            cidrs: vec!["192.168.30.0/24".into(), "202.120.188.9/32".into()],
+        }
+    }
+
+    #[test]
+    fn tongji_uses_its_own_campus_rules_instead_of_fudan_sets() {
+        let mut config = base_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        config.campus_vpn.custom_proxy_domains = vec!["lab.example.net".into()];
+        let mut ctx = context();
+        ctx.vpn_server_host = "vpn2.tongji.edu.cn".into();
+        let plan = build(&config, &ctx);
+        for name in [FDU_IP, FDU_DOMAIN] {
+            assert!(!plan.rules.iter().any(|rule| rule.contains(name)));
+            assert!(!plan.providers.iter().any(|provider| provider.name == name));
+        }
+        let campus = names::GROUP_CAMPUS;
+        for rule in [
+            format!("DOMAIN-SUFFIX,tongji.edu.cn,{campus}"),
+            format!("IP-CIDR,10.0.0.0/8,{campus}"),
+            format!("DOMAIN-SUFFIX,lab.example.net,{campus}"),
+        ] {
+            // 必须早于国内直连规则，否则 .cn 会先被判为直连。
+            assert!(position(&plan, &rule) < position(&plan, "DOMAIN-SUFFIX,cn,"));
+        }
+        // 网关与统一认证始终直连，重连时不会绕回尚未建立的隧道。
+        for host in ["vpn2.tongji.edu.cn", "iam.tongji.edu.cn"] {
+            assert!(
+                position(&plan, &format!("DOMAIN,{host},DIRECT"))
+                    < position(&plan, "DOMAIN-SUFFIX,tongji.edu.cn,")
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_routes_beat_private_ranges_but_not_the_local_network() {
+        for server in ["vpn2.tongji.edu.cn", "atrust.example.edu"] {
+            let mut config = base_config();
+            config.campus_vpn.server = server.into();
+            let mut ctx = context();
+            ctx.vpn_server_host = server.into();
+            ctx.campus_routes = gateway_routes();
+            let plan = build(&config, &ctx);
+            let gateway = position(
+                &plan,
+                &format!("RULE-SET,{CAMPUS_GATEWAY},{}", names::GROUP_CAMPUS),
+            );
+            assert!(position(&plan, &format!("DOMAIN,{server},DIRECT")) < gateway);
+            assert!(position(&plan, "IP-CIDR,192.168.1.0/24,DIRECT") < gateway);
+            assert!(gateway < position(&plan, "RULE-SET,LAN,DIRECT"));
+            let subnet_rules = plan
+                .rules
+                .iter()
+                .filter(|rule| rule.starts_with("IP-CIDR,192.168.1.0/24"))
+                .count();
+            assert_eq!(subnet_rules, 1);
+            let provider = plan
+                .providers
+                .iter()
+                .find(|provider| provider.name == CAMPUS_GATEWAY)
+                .and_then(ProviderSpec::inline_payload)
+                .expect("gateway provider");
+            assert_eq!(provider.rules, gateway_routes().matchers());
+        }
+    }
+
+    #[test]
+    fn high_priority_custom_rules_still_win_over_gateway_routes() {
+        let mut config = base_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        config.routing.custom_rules_high_priority = true;
+        config.routing.custom_rules = vec!["DOMAIN,lib.example.org,DIRECT".into()];
+        let mut ctx = context();
+        ctx.campus_routes = gateway_routes();
+        let plan = build(&config, &ctx);
+        assert!(
+            position(&plan, "DOMAIN,lib.example.org,DIRECT")
+                < position(&plan, &format!("RULE-SET,{CAMPUS_GATEWAY}"))
+        );
+    }
+
+    #[test]
+    fn fudan_and_disabled_vpn_ignore_gateway_routes() {
+        let mut ctx = context();
+        let expected = build(&base_config(), &ctx);
+        ctx.campus_routes = gateway_routes();
+        assert_eq!(build(&base_config(), &ctx), expected);
+
+        let mut config = base_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        config.campus_vpn.enabled = false;
+        ctx.vpn_configured = false;
+        let plan = build(&config, &ctx);
+        assert!(!plan.rules.iter().any(|rule| rule.contains(CAMPUS_GATEWAY)));
+        assert!(plan
+            .rules
+            .contains(&"DOMAIN-SUFFIX,tongji.edu.cn,DIRECT".to_string()));
+    }
+
+    #[test]
+    fn warns_when_the_gateway_grants_nothing() {
+        let mut config = base_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        let mut ctx = context();
+        let warned = |plan: &RulePlan| plan.warnings.iter().any(|line| line.contains("没有下发"));
+        assert!(warned(&build(&config, &ctx)));
+        ctx.campus_routes = gateway_routes();
+        assert!(!warned(&build(&config, &ctx)));
+        // 尚未登录时谈不上「没有下发」。
+        ctx.campus_routes = CampusRoutes::default();
+        ctx.vpn_running = false;
+        assert!(!warned(&build(&config, &ctx)));
+        ctx.vpn_running = true;
+        assert!(!warned(&build(&base_config(), &ctx)));
     }
 
     #[test]

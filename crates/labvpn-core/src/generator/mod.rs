@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, RoutingPreset};
+use crate::campus::{CampusRoutes, School, TONGJI_DOMAIN};
+use crate::config::{defaults, AppConfig, RoutingPreset};
 use crate::error::CoreResult;
 use crate::generator::model::{
     DnsSection, GroupSection, HealthCheck, MihomoConfig, ProfileSection, ProxyEntry, ProxyProvider,
@@ -76,6 +77,8 @@ pub struct RuntimeContext {
     pub warnings_in: Vec<String>,
     /// 显式出口网卡（物理默认网卡；None 时由 mihomo 自动探测）
     pub interface_name: Option<String>,
+    /// 校内网关下发的资源
+    pub campus_routes: CampusRoutes,
 }
 
 impl Default for RuntimeContext {
@@ -95,6 +98,7 @@ impl Default for RuntimeContext {
             extra_route_exclude: Vec::new(),
             warnings_in: Vec::new(),
             interface_name: None,
+            campus_routes: CampusRoutes::default(),
         }
     }
 }
@@ -217,6 +221,7 @@ fn build_rule_context(config: &AppConfig, ctx: &RuntimeContext) -> RuleContext {
         ssh_configured: ctx.ssh_runtime.is_some() && ssh_routes_configured(config),
         local_subnets: ctx.local_subnets.clone(),
         subscription_available: ctx.profile != ProfileSource::None,
+        campus_routes: ctx.campus_routes.clone(),
     }
 }
 
@@ -242,7 +247,11 @@ fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
     let mut nameserver_policy = BTreeMap::new();
     // 仅在处于校园网或校内 VPN 隧道已运行时，才把复旦域名交给校内 DNS（202.120.224.26），
     // 避免离校且未连 VPN 时所有复旦域名 DNS 查询被不可达的内网 DNS 黑洞。
-    if (ctx.on_campus || ctx.vpn_running) && !dns.campus_dns.trim().is_empty() {
+    // 同济没有内置校内 DNS：仍是复旦默认值时不指定，域名由 VPN 网关在隧道内解析。
+    let campus_dns = dns.campus_dns.trim();
+    let has_campus_dns = !campus_dns.is_empty()
+        && (config.campus_vpn.school() != School::Tongji || campus_dns != defaults::CAMPUS_DNS);
+    if (ctx.on_campus || ctx.vpn_running) && has_campus_dns {
         for domain in campus_domains(config) {
             nameserver_policy.insert(format!("+.{domain}"), vec![dns.campus_dns.clone()]);
         }
@@ -268,10 +277,12 @@ fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
     }
 }
 
-/// 需要校内 DNS 的域名（内置复旦规则集 + 用户例外）。
+/// 需要校内 DNS 的域名（所属学校的内置域名 + 用户例外）。
 fn campus_domains(config: &AppConfig) -> Vec<String> {
     let mut domains: Vec<String> = Vec::new();
-    if let Ok(payloads) = providers::builtin_payloads() {
+    if config.campus_vpn.school() == School::Tongji {
+        domains.push(TONGJI_DOMAIN.to_string());
+    } else if let Ok(payloads) = providers::builtin_payloads() {
         if let Some(payload) = payloads.iter().find(|p| p.name == providers::FDU_DOMAIN) {
             for rule in &payload.rules {
                 if let Some(value) = rule.strip_prefix("DOMAIN-SUFFIX,") {
@@ -548,7 +559,61 @@ mod tests {
             extra_route_exclude: Vec::new(),
             warnings_in: Vec::new(),
             interface_name: None,
+            campus_routes: Default::default(),
         }
+    }
+
+    #[test]
+    fn tongji_names_never_use_the_fudan_resolver() {
+        let mut config = demo_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        config.campus_vpn.custom_proxy_domains = vec!["lab.example.net".into()];
+        let policy = |config: &AppConfig| {
+            let generated = generate(config, &demo_context()).expect("generate");
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+            yaml["dns"]["nameserver-policy"].clone()
+        };
+        let dns = policy(&config);
+        let hosts: Vec<&str> = dns
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .filter_map(|key| key.as_str())
+            .collect();
+        assert_eq!(hosts, ["iam.tongji.edu.cn", "vpn2.tongji.edu.cn"]);
+        assert_eq!(dns["vpn2.tongji.edu.cn"][0].as_str(), Some("223.5.5.5"));
+
+        // 用户填写了自己学校的 DNS 后才对校内域名生效，且不牵涉复旦域名。
+        config.routing.dns.campus_dns = "192.0.2.53".into();
+        let dns = policy(&config);
+        for host in ["+.tongji.edu.cn", "+.lab.example.net"] {
+            assert_eq!(dns[host][0].as_str(), Some("192.0.2.53"), "{host}");
+        }
+        assert!(dns.get("+.fudan.edu.cn").is_none());
+    }
+
+    #[test]
+    fn gateway_routes_reach_the_generated_config() {
+        let mut config = demo_config();
+        config.campus_vpn.server = "vpn2.tongji.edu.cn".into();
+        let mut ctx = demo_context();
+        ctx.campus_routes = crate::campus::CampusRoutes {
+            domains: vec![".tongji.edu.cn".into()],
+            cidrs: vec!["192.168.30.0/24".into()],
+        };
+        let generated = generate(&config, &ctx).expect("generate");
+        let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+        let provider = &yaml["rule-providers"][providers::CAMPUS_GATEWAY];
+        assert_eq!(provider["type"].as_str(), Some("inline"));
+        assert_eq!(provider["behavior"].as_str(), Some("classical"));
+        assert_eq!(
+            provider["payload"][0].as_str(),
+            Some("DOMAIN-SUFFIX,tongji.edu.cn")
+        );
+        assert_eq!(
+            provider["payload"][1].as_str(),
+            Some("IP-CIDR,192.168.30.0/24")
+        );
     }
 
     #[test]
@@ -631,16 +696,13 @@ mod tests {
         assert!(generated.yaml.contains("mode: direct"));
     }
 
-    #[test]
-    fn golden_snapshot() {
-        let config = demo_config();
-        let generated = generate(&config, &demo_context()).expect("generate");
+    fn assert_snapshot(file: &str, config: &AppConfig, ctx: &RuntimeContext) {
+        let generated = generate(config, ctx).expect("generate");
         // Windows 上 serde_yaml_ng 可能输出 CRLF，快照比较前统一为 LF
         let actual = generated.yaml.replace("\r\n", "\n");
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/mihomo-smart.yaml"
-        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(file);
         if std::env::var("UPDATE_FIXTURES").is_ok() {
             std::fs::write(path, &actual).expect("write fixture");
             return;
@@ -650,7 +712,25 @@ mod tests {
                 panic!("缺少快照文件，请运行 UPDATE_FIXTURES=1 cargo test -p labvpn-core 生成")
             })
             .replace("\r\n", "\n");
-        assert_eq!(expected, actual, "生成结果与快照不一致");
+        assert_eq!(expected, actual, "{file} 生成结果与快照不一致");
+    }
+
+    #[test]
+    fn golden_snapshot() {
+        assert_snapshot("mihomo-smart.yaml", &demo_config(), &demo_context());
+    }
+
+    #[test]
+    fn golden_snapshot_for_tongji() {
+        let mut config = demo_config();
+        config.campus_vpn.server = defaults::TONGJI_ATRUST_SERVER.into();
+        let mut ctx = demo_context();
+        ctx.vpn_server_ips = vec!["202.120.188.205".into()];
+        ctx.campus_routes = CampusRoutes {
+            domains: vec![".tongji.edu.cn".into(), "lib.example.org".into()],
+            cidrs: vec!["192.168.30.0/24".into(), "202.120.188.9/32".into()],
+        };
+        assert_snapshot("mihomo-tongji.yaml", &config, &ctx);
     }
 
     #[test]

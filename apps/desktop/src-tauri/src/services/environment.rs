@@ -107,11 +107,15 @@ pub async fn inspect(state: &AppState, test_network: bool) -> CmdResult<Environm
                     super::vpn::probe_campus_dns(&state.config_snapshot().campus_vpn).await;
                 NetworkCheck {
                     name: "campusDns".into(),
-                    ok: Some(result.is_ok()),
+                    ok: result.as_ref().map(Result::is_ok),
                     elapsed_ms: started.elapsed().as_millis() as u64,
-                    detail: result
-                        .map(|ms| format!("校园 DNS 数据往返成功 / Campus DNS response: {ms} ms"))
-                        .unwrap_or_else(|err| err),
+                    detail: match result {
+                        Some(Ok(ms)) => {
+                            format!("校园 DNS 数据往返成功 / Campus DNS response: {ms} ms")
+                        }
+                        Some(Err(err)) => err,
+                        None => "没有适用于当前学校的校园 DNS 探测目标，跳过 / No campus DNS target for this school".into(),
+                    },
                 }
             } else {
                 NetworkCheck {

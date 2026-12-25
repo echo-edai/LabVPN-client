@@ -12,12 +12,11 @@ use crate::state::AppState;
 /// 异步执行一次检测。
 pub async fn detect(state: &AppState) -> CampusStatus {
     let config = state.config_snapshot();
-    let input = ProbeInput {
-        targets: config.campus_vpn.probe_targets.clone(),
-        campus_cidrs: config.campus_vpn.campus_cidrs.clone(),
-        interface: platform::default_interface(),
-        ssid: platform::wifi_ssid(),
-    };
+    let input = ProbeInput::for_campus(
+        &config.campus_vpn,
+        platform::default_interface(),
+        platform::wifi_ssid(),
+    );
     let status = tokio::task::spawn_blocking(move || probe::detect(&input))
         .await
         .unwrap_or_else(|err| {

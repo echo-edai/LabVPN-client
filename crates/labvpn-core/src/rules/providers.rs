@@ -13,6 +13,8 @@ pub const LAN: &str = "LAN";
 pub const FDU_DOMAIN: &str = "FDUDomain";
 /// 复旦内网 IP
 pub const FDU_IP: &str = "FDUIP";
+/// 校内网关下发的资源（运行时生成）
+pub const CAMPUS_GATEWAY: &str = "CampusGateway";
 /// 广告拦截
 pub const AD_BLOCK: &str = "AdBlock";
 /// 中国大陆域名离线兜底
@@ -148,7 +150,7 @@ pub enum ProviderSource {
         /// 相对工作目录的缓存路径
         path: String,
     },
-    /// 导入时冻结的离线规则集。
+    /// 直接写入配置的规则集：导入档案与网关资源。
     Inline {
         /// 不含出口策略的匹配条件。
         payload: Vec<String>,
@@ -185,6 +187,18 @@ impl ProviderSpec {
             name: name.into(),
             source: ProviderSource::File { path: path.into() },
             behavior: behavior.into(),
+            format: "yaml".to_string(),
+            interval: 0,
+            proxy: None,
+        }
+    }
+
+    /// 内联 classical provider。
+    pub fn inline(name: impl Into<String>, payload: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            source: ProviderSource::Inline { payload },
+            behavior: "classical".to_string(),
             format: "yaml".to_string(),
             interval: 0,
             proxy: None,

@@ -5,6 +5,7 @@
 //!
 //! 模块划分：
 //! - [`config`]：应用配置模型、默认值、校验与迁移
+//! - [`campus`]：校内 VPN 所属学校与网关下发的分流资源
 //! - [`rules`]：分流规则模型、代理组拓扑、规则预设、自定义规则校验、命中模拟
 //! - [`generator`]：`AppConfig + RuntimeContext -> mihomo YAML`（纯函数）
 //! - [`ipc`]：特权 helper 通信协议（App 与 helper 共用）
@@ -18,6 +19,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![warn(missing_docs)]
 
+pub mod campus;
 pub mod config;
 pub mod conn_log;
 pub mod error;

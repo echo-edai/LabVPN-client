@@ -16,7 +16,8 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::ProbeTarget;
+use crate::campus::School;
+use crate::config::{CampusVpnConfig, ProbeTarget};
 use crate::util;
 
 /// 单次探测结果。
@@ -342,6 +343,23 @@ pub struct ProbeInput {
     pub interface: Option<String>,
     /// Wi-Fi SSID（可选，由平台层采集）
     pub ssid: Option<String>,
+}
+
+impl ProbeInput {
+    /// 按校内 VPN 配置组装探测输入，不采用其他学校的内置信号。
+    pub fn for_campus(
+        vpn: &CampusVpnConfig,
+        interface: Option<String>,
+        ssid: Option<String>,
+    ) -> Self {
+        Self {
+            targets: vpn.active_probe_targets(),
+            campus_cidrs: vpn.active_campus_cidrs(),
+            interface,
+            // 目前只认识复旦的无线网名称。
+            ssid: ssid.filter(|_| vpn.school() != School::Tongji),
+        }
+    }
 }
 
 /// 探测执行器（便于测试注入 mock）。
@@ -831,6 +849,43 @@ mod tests {
         };
         let status = detect_with(&runner, &[], &other);
         assert!(!status.on_campus);
+    }
+
+    #[test]
+    fn probe_input_keeps_every_signal_for_fudan() {
+        let vpn = CampusVpnConfig::default();
+        let input = ProbeInput::for_campus(&vpn, Some("en0".into()), Some("fduwireless".into()));
+        assert_eq!(input.targets, vpn.probe_targets);
+        assert_eq!(input.campus_cidrs, vpn.campus_cidrs);
+        assert_eq!(input.interface.as_deref(), Some("en0"));
+        assert_eq!(input.ssid.as_deref(), Some("fduwireless"));
+    }
+
+    #[test]
+    fn probe_input_ignores_fudan_signals_for_tongji() {
+        let mut vpn = CampusVpnConfig {
+            server: "vpn2.tongji.edu.cn".into(),
+            ..Default::default()
+        };
+        // 同济出口与复旦同在 202.120.0.0/16，沿用默认值会把同济校内误判为「已在校内」而跳过 VPN。
+        let input = ProbeInput::for_campus(&vpn, None, Some("fduwireless".into()));
+        assert!(input.targets.is_empty(), "{:?}", input.targets);
+        assert!(input.campus_cidrs.is_empty(), "{:?}", input.campus_cidrs);
+        assert!(input.ssid.is_none());
+
+        // 用户自己填写的目标与网段继续生效，改过超时的复旦目标仍然忽略。
+        vpn.probe_targets[0].timeout_ms = 500;
+        let own = ProbeTarget {
+            name: "own".into(),
+            host: "192.0.2.10".into(),
+            port: 443,
+            ..vpn.probe_targets[1].clone()
+        };
+        vpn.probe_targets.push(own.clone());
+        vpn.campus_cidrs.push("192.0.2.0/24".into());
+        let input = ProbeInput::for_campus(&vpn, None, None);
+        assert_eq!(input.targets, [own]);
+        assert_eq!(input.campus_cidrs, ["192.0.2.0/24"]);
     }
 
     #[test]
