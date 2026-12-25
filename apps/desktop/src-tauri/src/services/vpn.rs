@@ -2415,8 +2415,21 @@ mod tests {
             std::io::ErrorKind::AddrInUse
         );
         drop(udp);
-        assert!(!forward.listener_ready(&marker));
-        assert!(forward.probe_bind().is_ok());
+        // 其他测试启动的子进程会在执行前短暂继承这个端口，等它真正释放再判断。
+        let eventually = |condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if condition() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert!(eventually(&|| !forward.listener_ready(&marker)));
+        assert!(eventually(&|| forward.probe_bind().is_ok()));
 
         forward.protocol = PortForwardProtocol::Tcp;
         assert!(!forward.listener_ready(&marker));
