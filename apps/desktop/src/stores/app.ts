@@ -852,6 +852,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const subscription = await api.refreshSubscription();
       set({ subscription, busy: null });
+      await get().refresh();
       get().pushToast("success", get().t("toast.subscriptionRefreshed"));
     } catch (error) {
       set({ busy: null });

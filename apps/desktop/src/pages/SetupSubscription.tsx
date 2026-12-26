@@ -41,6 +41,7 @@ export function SetupSubscription() {
   const [usage, setUsage] = useState<ReturnType<typeof trafficUsage>>(null);
 
   const activeUrl = config?.subscription.url ?? "";
+  const localOnly = url.trim().startsWith("file://") || (url.trim() === activeUrl && Boolean(subscription?.localOnly));
   const activeId = config?.subscription.activeId ?? null;
   const profiles: SavedSubscription[] = config?.subscription.profiles ?? [];
 
@@ -68,7 +69,6 @@ export function SetupSubscription() {
       fetchMode: SubscriptionFetchMode;
       fetchProxy: string;
     }>,
-    options?: { preserveRemoteDecision?: boolean },
   ) => {
     const nextAutoUpdate = overrides?.autoUpdate ?? autoUpdate;
     const nextRemote = overrides?.remoteProvider ?? remoteProvider;
@@ -81,9 +81,7 @@ export function SetupSubscription() {
         ...latest.subscription,
         enabled: nextEnabled && latest.subscription.url.trim().length > 0,
         updateIntervalHours: Number.isFinite(nextAutoUpdate) ? nextAutoUpdate : latest.subscription.updateIntervalHours,
-        useRemoteProvider: options?.preserveRemoteDecision
-          ? latest.subscription.useRemoteProvider
-          : nextRemote,
+        useRemoteProvider: nextRemote && !latest.subscription.url.startsWith("file://") && !subscription?.localOnly,
         fetchMode: nextFetchMode,
         fetchProxy: nextFetchProxy ? nextFetchProxy : null,
       },
@@ -98,7 +96,6 @@ export function SetupSubscription() {
         title={t("setupSubscription.title")}
         subtitle={t("setupSubscription.subtitle")}
         showSaveState
-        actions={<Badge tone="brand" icon={<CloudDownload size={11} />}>Clash / mihomo</Badge>}
       />
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
@@ -246,7 +243,8 @@ export function SetupSubscription() {
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="flex items-end pb-2 sm:col-span-1">
                   <Switch
-                    checked={remoteProvider}
+                    checked={remoteProvider && !localOnly}
+                    disabled={localOnly}
                     onChange={(next) => {
                       setRemoteProvider(next);
                       void persistSubscriptionPrefs({ remoteProvider: next });
@@ -256,7 +254,7 @@ export function SetupSubscription() {
                 </div>
                 <div className="sm:col-span-2" />
               </div>
-              <div className="hint">{t("setupSubscription.remoteProviderHint")}</div>
+              <div className="hint">{t(localOnly ? "setupSubscription.localHint" : "setupSubscription.remoteProviderHint")}</div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <Field label={t("setupSubscription.fetchMode")} hint={t("setupSubscription.fetchModeHint")}>
@@ -298,10 +296,7 @@ export function SetupSubscription() {
                   variant="primary"
                   icon={<CloudDownload size={15} />}
                   loading={busy === "subscription"}
-                  onClick={async () => {
-                    const ok = await importSubscription(url.trim(), name.trim() || undefined);
-                    if (ok) await persistSubscriptionPrefs(undefined, { preserveRemoteDecision: true });
-                  }}
+                  onClick={() => void importSubscription(url.trim(), name.trim() || undefined)}
                   disabled={!url.trim() || Boolean(busy)}
                 >
                   {t("setupSubscription.importAndActivate")}

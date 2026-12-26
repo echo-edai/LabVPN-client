@@ -391,6 +391,7 @@ const subscriptionInfo = (): SubscriptionInfo => ({
   traffic: config.subscription.traffic,
   warnings: [],
   format: "Clash / mihomo 配置",
+  localOnly: false,
   proxyNames: ["🇭🇰 香港 01", "🇯🇵 日本 01", "🇸🇬 新加坡 01", "🇺🇸 美国 01", "🇹🇼 台湾 01"],
 });
 

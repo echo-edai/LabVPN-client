@@ -42,6 +42,8 @@ pub struct AppState {
     pub vpn: VpnManager,
     /// 串行执行连接事务，防止监控与用户操作互相拆除隧道。
     pub connection_operation: tokio::sync::Mutex<()>,
+    /// 串行提交订阅缓存与配置，重载核心前释放。
+    pub subscription_operation: tokio::sync::Mutex<()>,
     /// 校园凭据变化后，下次应用配置需要重新登录。
     pub vpn_credentials_changed: AtomicBool,
     /// 启动恢复完成前禁止连接。
@@ -109,6 +111,7 @@ impl AppState {
             engine,
             vpn,
             connection_operation: tokio::sync::Mutex::new(()),
+            subscription_operation: tokio::sync::Mutex::new(()),
             vpn_credentials_changed: AtomicBool::new(false),
             startup_ready: AtomicBool::new(false),
             startup_error: RwLock::new(None),

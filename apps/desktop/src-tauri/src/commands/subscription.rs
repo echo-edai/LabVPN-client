@@ -24,12 +24,12 @@ pub async fn import_subscription(
 
 /// 仅添加一条订阅地址到已保存列表（不立即拉取）。
 #[tauri::command]
-pub fn add_subscription(
+pub async fn add_subscription(
     state: State<'_, AppState>,
     url: String,
     name: Option<String>,
 ) -> CmdResult<ConfigEnvelope> {
-    subscription::add_saved(state.inner(), &url, name.as_deref())
+    subscription::add_saved(state.inner(), &url, name.as_deref()).await
 }
 
 /// 切换至已保存的订阅档案。

@@ -165,6 +165,8 @@ pub struct SubscriptionInfo {
     pub warnings: Vec<String>,
     /// 识别到的格式
     pub format: Option<String>,
+    /// 本地文件和分享链接由应用管理缓存。
+    pub local_only: bool,
     /// 节点名称预览
     pub proxy_names: Vec<String>,
 }

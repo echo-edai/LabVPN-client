@@ -146,17 +146,7 @@ pub async fn refresh_campus(state: State<'_, AppState>) -> CmdResult<CampusStatu
 /// 订阅节点候选列表（读取本地缓存解析，用于手动固定节点）。
 #[tauri::command]
 pub fn get_node_candidates(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
-    let path = &state.paths.profile_file;
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Ok(Vec::new());
-    };
-    match labvpn_core::subscription::parse_clash(&content) {
-        Ok(profile) => Ok(profile.proxy_names),
-        Err(_) => Ok(Vec::new()),
-    }
+    crate::services::subscription::node_candidates(&state.paths)
 }
 
 /// 手动固定节点：持久化到配置并立即热切换（无需重启核心）。

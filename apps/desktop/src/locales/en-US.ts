@@ -251,7 +251,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
 
   // Subscription
   "setupSubscription.title": "Subscription",
-  "setupSubscription.subtitle": "Paste a Clash / mihomo subscription URL; LabVPN imports nodes and traffic usage",
+  "setupSubscription.subtitle": "Import Clash / mihomo YAML, one share link per line, or a Base64 subscription",
   "setupSubscription.urlLabel": "Subscription URL",
   "setupSubscription.urlPlaceholder": "https://example.com/api/v1/client/subscribe?token=…",
   "setupSubscription.nameLabel": "Name",
@@ -261,8 +261,8 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "setupSubscription.current": "Current subscription",
   "setupSubscription.autoUpdate": "Auto update (hours)",
   "setupSubscription.remoteProvider": "Use remote Proxy-Provider",
-  "setupSubscription.remoteProviderHint":
-    "Recommended: mihomo updates nodes periodically on its own without app intervention",
+  "setupSubscription.remoteProviderHint": "Let mihomo refresh remote YAML subscriptions on a schedule. LabVPN converts share links locally.",
+  "setupSubscription.localHint": "This subscription uses a local cache. Click Refresh to reload its nodes.",
   "setupSubscription.savedTitle": "Saved subscriptions ({count})",
   "setupSubscription.savedEmpty": "No saved subscription URLs yet. Add one below.",
   "setupSubscription.addTitle": "Add or update subscription",
@@ -274,7 +274,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "setupSubscription.switchedToast": "Switched active subscription",
   "setupSubscription.tipsTitle": "Tips",
   "setupSubscription.tip1": "Save multiple subscription URLs and switch or delete anytime; imported profiles are cached separately.",
-  "setupSubscription.tip2": "Providers usually offer a Clash / mihomo YAML subscription URL (http(s):// and file:// supported).",
+  "setupSubscription.tip2": "Save SS, SSR, VMess, VLESS, Trojan or Hysteria 2 links in a text file, one per line, to import them.",
   "setupSubscription.tip3": "Query tokens in subscription URLs are automatically redacted in exports and diagnostics.",
   "setupSubscription.format": "Format",
   "setupSubscription.nodeCount": "Nodes",
@@ -283,7 +283,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "setupSubscription.usage": "Traffic",
   "setupSubscription.importOk": "Subscription imported",
   "setupSubscription.testOk": "Subscription URL reachable",
-  "setupSubscription.initHint": "No subscription yet? Paste an existing Clash subscription URL or configure it later in Settings.",
+  "setupSubscription.initHint": "Enter an HTTP, HTTPS or local file URL such as file:///Users/you/nodes.txt.",
   "setupSubscription.fetchMode": "Subscription fetch mode",
   "setupSubscription.fetchModeHint": "Some providers whitelist source IPs and return 403 on direct fetch.",
   "setupSubscription.fetchModeAuto": "Auto (direct → local proxy → system proxy)",

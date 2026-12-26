@@ -411,6 +411,7 @@ export interface SubscriptionInfo {
   traffic: TrafficInfo | null;
   warnings: string[];
   format: string | null;
+  localOnly: boolean;
   proxyNames: string[];
 }
 

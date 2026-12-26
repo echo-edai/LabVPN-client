@@ -289,7 +289,7 @@ async fn connect_steps(
         }
     }
     if !config.ui.setup_completed {
-        let mut updated = config.clone();
+        let mut updated = state.config_snapshot();
         updated.ui.setup_completed = true;
         if let Err(err) = state.save_config(updated) {
             state
@@ -929,37 +929,14 @@ async fn build_runtime(
     // 订阅来源
     let profile_source =
         if config.subscription.enabled && !config.subscription.url.trim().is_empty() {
-            let remote_possible = config.subscription.use_remote_provider
-                && (config.subscription.url.starts_with("http://")
-                    || config.subscription.url.starts_with("https://"));
-            if remote_possible {
-                // mihomo 的 http proxy-provider 启动时会先读 ./providers/sub.yaml 缓存，
-                // 只有 interval 到期后才联网更新。切换订阅后如果缓存还是旧订阅内容，
-                // 就会继续使用旧节点（看起来像“两个订阅串在一起”）。
-                // 这里把本地最新导入的订阅缓存作为资产写入工作目录，启动时覆盖旧缓存，
-                // 保证当前使用的就是最近一次导入的订阅；远端更新仍按 interval 进行。
-                if let Ok(content) = std::fs::read_to_string(&state.paths.profile_file) {
-                    assets.push(("providers/sub.yaml".to_string(), content));
+            match subscription::runtime_profile(state, &config.subscription).await {
+                Ok((source, yaml)) => {
+                    assets.push(("providers/sub.yaml".to_string(), yaml));
+                    source
                 }
-                ProfileSource::Remote
-            } else if state.paths.profile_file.exists() {
-                if let Ok(content) = std::fs::read_to_string(&state.paths.profile_file) {
-                    assets.push(("providers/sub.yaml".to_string(), content));
-                }
-                ProfileSource::Local
-            } else {
-                // 首次使用本地缓存：同步拉取一次
-                match subscription::refresh(state).await {
-                    Ok(_) => {
-                        if let Ok(content) = std::fs::read_to_string(&state.paths.profile_file) {
-                            assets.push(("providers/sub.yaml".to_string(), content));
-                        }
-                        ProfileSource::Local
-                    }
-                    Err(err) => {
-                        warnings.push(format!("订阅内容不可用：{err}"));
-                        ProfileSource::None
-                    }
+                Err(err) => {
+                    warnings.push(format!("订阅内容不可用：{err}"));
+                    ProfileSource::None
                 }
             }
         } else {
@@ -1139,6 +1116,12 @@ pub async fn preview(state: &AppState) -> CmdResult<crate::dto::PreviewResult> {
     let mut yaml = generated.yaml.clone();
     if !built.context.controller_secret.is_empty() {
         yaml = yaml.replace(&built.context.controller_secret, "***REDACTED***");
+    }
+    if built.context.profile == ProfileSource::Remote {
+        let url = config.subscription.url.trim();
+        if !url.is_empty() {
+            yaml = yaml.replace(url, "***REDACTED***");
+        }
     }
     if let Some(ssh) = &built.context.ssh_runtime {
         if let Some(password) = &ssh.password {
