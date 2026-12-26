@@ -61,6 +61,7 @@
 | | 复旦（`fudan.edu.cn` 或留空） | 同济（`tongji.edu.cn`、`tongji.cn`） | 其他网关 |
 |---|---|---|---|
 | 网关下发的资源 | 不使用 | `RULE-SET,CampusGateway,🎓 校内` | 同左 |
+| 共享地址例外 | 无 | `IP-CIDR,100.64.128.0/17,🎓 校内,no-resolve` | 无 |
 | 局域网 | `RULE-SET,LAN,DIRECT` | 同左 | 同左 |
 | 内置校内规则 | `FDUIP`、`FDUDomain` | `DOMAIN-SUFFIX,tongji.edu.cn`、`IP-CIDR,10.0.0.0/8` | 沿用复旦规则 |
 | 登录域名直连 | 复旦统一身份认证等 | MotionPro 仅网关自身；备用的 aTrust 另加 `iam.tongji.edu.cn` | 仅网关自身 |
@@ -72,20 +73,24 @@
   同济的 MotionPro 网关就是这样，实际采用 `tongji.edu.cn` 与 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`。
 - 最多采用 4096 条。复用模式和 EasyConnect 拿不到这份资源，只用内置规则。缺少的域名在「高级 → 额外走校内的域名」补充；缺少的网段用自定义规则，如 `IP-CIDR,192.168.30.0/24,🎓 校内,no-resolve`，私有网段需勾选「自定义规则最高优先级」才能排到 `LAN` 之前。
 
-用随包的 mihomo v1.19.32 加载同济快照配置（`tests/fixtures/mihomo-tongji.yaml`）核对的命中结果（MotionPro，网关下发全部流量，本机在 `192.168.1.0/24`）：
+同济服务器的接口前缀和内核直连路由均确认 `100.64.128.0/17`。该段位于 LAN 默认直连的 `100.64.0.0/10` 内，网关全量路由过滤后也不会保留它。因此智能、极简和严格预设在启用同济 VPN 时单独补充这条规则。高优先级手写规则、本机直连子网和网关下发的资源排在它前面。未收到网关资源时，这条内置规则仍然生效。
+
+用随包的 mihomo v1.19.32 加载同济快照配置（`tests/fixtures/mihomo-tongji.yaml`）核对出口，采用 MotionPro 全量路由，本机在 `192.168.1.0/24`。边界样本使用回环模拟出口。
 
 | 目标 | 命中规则 | 出口 |
 |---|---|---|
 | `vpn.tongji.cn` / `202.120.189.34`（网关） | 防环直连 | DIRECT |
 | `www.tongji.edu.cn`、`iam.tongji.edu.cn`、公网 DNS 查不到的 `*.tongji.edu.cn` | `CampusGateway` | 🎓 校内 |
 | `10.67.0.251`、`172.16.5.5`、`192.168.216.1` | `CampusGateway` | 🎓 校内 |
+| `100.64.128.0`、`100.64.135.42`、`100.64.255.255` | `100.64.128.0/17` | 🎓 校内 |
+| `100.64.127.255`、`100.65.0.0` | `LAN` | DIRECT |
 | `partner.example.net`（解析到 `192.168.30.77`） | `CampusGateway` | 🎓 校内 |
 | `192.168.1.50`（本机子网） | 本机子网 | DIRECT |
 | `202.120.188.9`（学校的公网地址） | `MetaCnIp` | DIRECT |
 | `www.fudan.edu.cn` | 国内域名 | DIRECT |
 | `www.example.com` | 兜底 | 🚀 代理 |
 
-同一次核对中，除网关外，没有同济域名被发往公网 DNS。
+18 个样本全部符合预期，除网关外，没有同济域名被发往公网 DNS。另用同一组规则通过同济隧道连接实机的 22 端口，核心日志确认命中 `100.64.128.0/17` 并收到 SSH 协议标识。配置中没有单机 /32 覆盖规则。
 
 ## 4. 预设（Routing Preset）
 
@@ -143,6 +148,7 @@ Clash YAML 规则引用 `school`（不区分大小写）时，映射到 LabVPN �
 | `fdu-domain.yaml` | `DOMAIN-SUFFIX,fudan.edu.cn` / `fducslg.com` / `fduhole.com` / `fudan.sh.cn` 等 | [fdu-netrules](https://github.com/AkiraSalvare/fdu-netrules) + 官方域名核对 | `npm run sync:rules` 同步 |
 | `fdu-ip.yaml` | `IP-CIDR,10.0.0.0/8` | fdu-netrules | 同上 |
 | `CampusGateway`（内联，无文件） | 网关下发的域名与 IPv4 网段 | 非复旦网关的托管 aTrust / MotionPro 登录结果 | 每次登录 |
+| 同济共享地址（内置单条） | `100.64.128.0/17` | 校内主机的 IPv4 接口与路由表实测 | 在 `rules/mod.rs` 维护，变更时复核子网边界与配置快照 |
 | `lan.yaml` | 私有/保留网段 | 内置 | 手工 |
 | `china-domain-fallback.yaml` | 常见国内域名（离线兜底） | 手工维护 | 随版本 |
 | `proxy-services.yaml` | 必须走订阅的 AI / 开发 / 通讯后缀 | 按 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 的 AI 与国外服务归并 | 随版本 |
@@ -251,7 +257,9 @@ tun:
 | `agi.tongji.edu.cn` | 🚀 代理 | MATCH → 🚀 代理 → 本地测试 |
 | `www.example.com` | 🚀 代理 | MATCH → 🚀 代理 → 本地测试 |
 
-切回智能分流并连接模拟同济网关后，`agi.tongji.edu.cn:80` 命中 `CampusGateway`，走向为 🎓 校内 → 🏫 校内 VPN。第 3 节的 13 个同济快照样本也已复核通过。
+切回智能分流并连接模拟同济网关后，`agi.tongji.edu.cn:80` 命中 `CampusGateway`，走向为 🎓 校内 → 🏫 校内 VPN。
+
+在同济测试实例的「分流诊断」中离线核对共享地址规则。网关 `vpn.tongji.cn` 和 `www.baidu.com` 直连，`agi.tongji.edu.cn` 走校内。`100.64.135.42` 命中校内 /17，两侧的 `100.64.127.255` 与 `100.65.0.0` 均命中 LAN 直连。
 
 ## 10. 可扩展性约定
 

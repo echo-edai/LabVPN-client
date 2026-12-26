@@ -185,6 +185,7 @@ rules:
 - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
 - IP-CIDR,192.168.1.0/24,DIRECT,no-resolve
 - RULE-SET,CampusGateway,🎓 校内
+- IP-CIDR,100.64.128.0/17,🎓 校内,no-resolve
 - RULE-SET,LAN,DIRECT
 - DOMAIN-SUFFIX,tongji.edu.cn,🎓 校内
 - IP-CIDR,10.0.0.0/8,🎓 校内

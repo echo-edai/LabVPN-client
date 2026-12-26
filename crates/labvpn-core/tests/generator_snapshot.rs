@@ -1,13 +1,85 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use labvpn_core::config::{AppConfig, RoutingPreset};
+use labvpn_core::config::{defaults, AppConfig, CampusVpnProtocol, RoutingPreset};
 use labvpn_core::generator::{generate, ProfileSource, RuntimeContext};
 use labvpn_core::rules::import::{self, ImportError, Issue, Outlet};
 use labvpn_core::rules::matcher::match_target;
-use labvpn_core::rules::names;
+use labvpn_core::rules::{names, providers};
 
 const RULE_SET: &str = "https://example.org/source.list";
+
+#[test]
+fn tongji_shared_subnet_beats_lan_but_respects_local_and_manual_routes() {
+    let mut config = AppConfig::default();
+    config.campus_vpn.enabled = true;
+    config.campus_vpn.server = defaults::TONGJI_VPN_SERVER.into();
+    config.campus_vpn.protocol = CampusVpnProtocol::MotionPro;
+    config.routing.custom_rules_high_priority = true;
+    config.routing.custom_rules = vec!["IP-CIDR,100.64.150.10/32,REJECT,no-resolve".into()];
+    let mut ctx = RuntimeContext {
+        vpn_configured: true,
+        vpn_running: true,
+        local_subnets: vec!["100.64.140.0/24".into()],
+        ..Default::default()
+    };
+    let payloads = providers::builtin_payloads().unwrap();
+    // 校内服务器使用共享地址空间。校内、局域网、手写规则的优先级不能颠倒。
+    for preset in [
+        RoutingPreset::Smart,
+        RoutingPreset::Minimal,
+        RoutingPreset::Strict,
+    ] {
+        config.routing.preset = preset;
+        for routes in [vec![], vec!["0.0.0.0/0".to_string()]] {
+            ctx.campus_routes.cidrs = routes;
+            let plan = generate(&config, &ctx).unwrap().plan;
+            for (ip, expected) in [
+                ("100.64.127.255", names::DIRECT),
+                ("100.64.128.0", names::GROUP_CAMPUS),
+                ("100.64.135.42", names::GROUP_CAMPUS),
+                ("100.64.140.10", names::DIRECT),
+                ("100.64.150.10", names::REJECT),
+                ("100.64.255.255", names::GROUP_CAMPUS),
+                ("100.65.0.0", names::DIRECT),
+            ] {
+                assert_eq!(
+                    match_target(ip, &plan, &payloads).outbound,
+                    expected,
+                    "{preset:?} {ip}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_subnet_exception_only_applies_to_tongji_split_routing() {
+    let mut config = AppConfig::default();
+    let payloads = providers::builtin_payloads().unwrap();
+    for (server, enabled, preset) in [
+        (defaults::VPN_SERVER, true, RoutingPreset::Smart),
+        ("vpn.example.edu", true, RoutingPreset::Smart),
+        (defaults::TONGJI_VPN_SERVER, false, RoutingPreset::Smart),
+        (defaults::TONGJI_VPN_SERVER, true, RoutingPreset::Global),
+        (defaults::TONGJI_VPN_SERVER, true, RoutingPreset::Direct),
+    ] {
+        config.campus_vpn.server = server.into();
+        config.campus_vpn.enabled = enabled;
+        config.routing.preset = preset;
+        let ctx = RuntimeContext {
+            vpn_configured: enabled,
+            vpn_running: enabled,
+            ..Default::default()
+        };
+        let plan = generate(&config, &ctx).unwrap().plan;
+        assert_eq!(
+            match_target("100.64.135.42", &plan, &payloads).outbound,
+            names::DIRECT,
+            "{server} {enabled} {preset:?}"
+        );
+    }
+}
 
 /// 全局代理用规则指定出口，避免 mihomo 内置 GLOBAL 组默认直连。
 #[test]

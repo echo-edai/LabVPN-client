@@ -273,7 +273,7 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
 
     push_prelude(&mut rules, config, ctx);
     push_custom(&mut rules, &mut warnings, config, &known_targets, true);
-    push_gateway(&mut rules, &mut providers, &mut warnings, config, ctx);
+    push_campus_before_lan(&mut rules, &mut providers, &mut warnings, config, ctx);
     push_unique(&mut rules, format!("RULE-SET,{LAN},{}", names::DIRECT));
     push_local_subnets(&mut rules, ctx);
     push_campus(&mut rules, config, ctx);
@@ -616,34 +616,48 @@ fn push_local_subnets(rules: &mut Vec<String>, ctx: &RuleContext) {
     }
 }
 
-/// 网关下发的内网资源。校内服务器也会用 192.168、172.16 等私网地址，所以要先于局域网直连；
-/// 本机所在子网仍然最先直连。
-fn push_gateway(
+/// 校内网段可能与 LAN 重叠。优先直连本机子网，再匹配校内资源。
+fn push_campus_before_lan(
     rules: &mut Vec<String>,
     providers: &mut Vec<ProviderSpec>,
     warnings: &mut Vec<String>,
     config: &AppConfig,
     ctx: &RuleContext,
 ) {
-    if !ctx.vpn_configured || !config.campus_vpn.uses_gateway_routes() {
+    if !ctx.vpn_configured {
         return;
     }
-    let payload = ctx.campus_routes.matchers();
-    if payload.is_empty() {
-        if ctx.vpn_running {
+    let tongji = config.campus_vpn.school() == School::Tongji;
+    let payload = if config.campus_vpn.uses_gateway_routes() {
+        let payload = ctx.campus_routes.matchers();
+        if payload.is_empty() && ctx.vpn_running {
             warnings.push(
                 "校内网关没有下发可分流的资源，请确认账号权限，或在高级设置补充校内域名 / The campus gateway returned no routable resources"
                     .to_string(),
             );
         }
+        payload
+    } else {
+        Vec::new()
+    };
+    if !tongji && payload.is_empty() {
         return;
     }
     push_local_subnets(rules, ctx);
-    push_unique(
-        rules,
-        format!("RULE-SET,{CAMPUS_GATEWAY},{}", names::GROUP_CAMPUS),
-    );
-    providers.push(ProviderSpec::inline(CAMPUS_GATEWAY, payload));
+    if !payload.is_empty() {
+        push_unique(
+            rules,
+            format!("RULE-SET,{CAMPUS_GATEWAY},{}", names::GROUP_CAMPUS),
+        );
+        providers.push(ProviderSpec::inline(CAMPUS_GATEWAY, payload));
+    }
+    if tongji {
+        // 同济实测的共享地址子网，须先于 LAN 的 100.64.0.0/10。
+        push_unique(
+            rules,
+            format!("IP-CIDR,100.64.128.0/17,{},no-resolve", names::GROUP_CAMPUS),
+        );
+    }
 }
 
 fn push_campus(rules: &mut Vec<String>, config: &AppConfig, ctx: &RuleContext) {

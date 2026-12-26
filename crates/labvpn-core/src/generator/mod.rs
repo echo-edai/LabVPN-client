@@ -733,7 +733,7 @@ mod tests {
     fn golden_snapshot_for_tongji() {
         let mut ctx = demo_context();
         ctx.vpn_server_ips = vec!["202.120.189.34".into()];
-        // 真实网关要求代理全部流量，这里只应留下校内域名与私网。
+        // 网关全量路由只保留校内域名与私网，共享地址由同济内置规则补充。
         ctx.campus_routes = CampusRoutes {
             domains: vec!["tongji.edu.cn".into()],
             cidrs: vec!["0.0.0.0/0".into()],
