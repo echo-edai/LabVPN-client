@@ -2,7 +2,8 @@
 
 import type { CampusVpnProtocol } from "@/lib/types";
 
-export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.0";
+export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.1";
+export const DEFAULT_THEME_PRESET = "watermelon";
 
 export const GROUP = {
   proxy: "🚀 代理",

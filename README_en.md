@@ -11,7 +11,10 @@
 LabVPN combines subscription nodes, campus VPN and SSH forwarding in one desktop app.
 Configure each service separately, then use the routing rules and network dashboard to track where traffic goes.
 The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
-The **v0.4.0 development build** adds **Connect Fudan and Tongji together** under Campus VPN. Each school has its own credentials and SOCKS5 port. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
+
+The **v0.4.1 development build** introduces **Watermelon King**. The puppy’s ears double as antennas and perk up when the traffic engine starts. Upgrading keeps your saved colors. Choose Watermelon King under Settings → Appearance to see all four [workday illustrations](docs/screenshots/v0.4.1/workday.png).
+
+To connect to both schools, enable **Connect Fudan and Tongji together** under Campus VPN. Each school has its own credentials and SOCKS5 port. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
 
 Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLinux. **fdu-connect is bundled.**
 
@@ -59,14 +62,14 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
   Data is stored only on your machine (`stats/`, 90-day retention by default).
 - **TUN or system proxy**: a privileged helper runs full-traffic TUN, with graceful fallback. macOS and Linux
   install it once as a service; Windows asks for one administrator prompt per app session instead.
-- **Interface**: 5 themes in light, dark or system mode, in Chinese and English.
+- **Interface** supports six themes in light, dark or system mode, in Chinese and English.
 - **Security**: credentials encrypted at rest (AES-256-GCM + machine-bound key, 0600);
   temporary config files containing secrets are overwritten and deleted right after the core starts;
   logs/diagnostics are redacted; nothing is uploaded to the cloud.
 
 ## Screenshots
 
-![Overview](docs/screenshots/v0.3.0/overview-en.jpg)
+![Watermelon King overview](docs/screenshots/v0.4.1/overview-en.png)
 
 More in [docs/screenshots/](docs/screenshots/).
 

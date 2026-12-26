@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { Puppy } from "@/components/features/Watermelon";
 import { Badge, Button, Card, CardHeader, Progress, Row, StatusDot } from "@/components/ui";
 import { pingTargetOf, PROTOCOL_LABELS, schoolOf } from "@/lib/campus";
 import { ROUTES } from "@/lib/constants";
@@ -19,6 +20,7 @@ import { useAppStore } from "@/stores/app";
 
 export function CampusCard({ compact = false }: { compact?: boolean }) {
   const t = useAppStore((state) => state.t);
+  const watermelon = useAppStore((state) => state.themePreset === "watermelon");
   const campus = useAppStore((state) => state.campus);
   const config = useAppStore((state) => state.config);
   const refreshCampus = useAppStore((state) => state.refreshCampus);
@@ -63,16 +65,22 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
         }
       />
       <div className="flex items-start gap-2.5">
-        <div
-          className={cn(
-            "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
-            onCampus
-              ? "border-[var(--ok)]/25 bg-[var(--ok)]/10 text-[var(--ok)]"
-              : "border-line bg-card text-ink-muted",
-          )}
-        >
-          {onCampus ? <Wifi size={17} /> : <WifiOff size={17} />}
-        </div>
+        {watermelon ? (
+          <div className="puppy-paper flex h-12 w-[68px] shrink-0 items-center overflow-hidden rounded-xl">
+            <Puppy pose="checking" className="w-full" />
+          </div>
+        ) : (
+          <div
+            className={cn(
+              "mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border",
+              onCampus
+                ? "border-[var(--ok)]/25 bg-[var(--ok)]/10 text-[var(--ok)]"
+                : "border-line bg-card text-ink-muted",
+            )}
+          >
+            {onCampus ? <Wifi size={17} /> : <WifiOff size={17} />}
+          </div>
+        )}
         <div className="min-w-0 flex-1">
           <div className="text-[15px] font-semibold leading-5 text-ink">
             {onCampus ? t("status.onCampus") : t("status.offCampus")}

@@ -16,6 +16,7 @@ import {
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
+import { WatermelonDay } from "@/components/features/Watermelon";
 import { PageHeader } from "@/components/layout/PageHeader";
 import {
   Badge,
@@ -36,6 +37,7 @@ import type { AppConfig, Language, ThemeMode, ThemePreset } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
 const THEME_PRESET_SWATCHES: Array<{ id: ThemePreset; accent: string; bg: string }> = [
+  { id: "watermelon", accent: "#f96b63", bg: "#3f7322" },
   { id: "claude", accent: "#d97757", bg: "#21201e" },
   { id: "cobalt", accent: "#4f8cff", bg: "#151b27" },
   { id: "emerald", accent: "#22b886", bg: "#121f1c" },
@@ -145,6 +147,7 @@ export function Settings() {
                     <button
                       key={preset.id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => setThemePreset(preset.id)}
                       className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition ${
                         selected
@@ -161,12 +164,13 @@ export function Settings() {
                           style={{ backgroundColor: preset.accent }}
                         />
                       </span>
-                      <span className="truncate">{t(`themePreset.${preset.id}`)}</span>
+                      <span className="leading-tight">{t(`themePreset.${preset.id}`)}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
+            {themePreset === "watermelon" && <WatermelonDay />}
             <div className="flex items-center justify-between gap-3">
               <span className="text-[12.5px] text-ink-soft">{t("settings.theme")}</span>
               <Segmented

@@ -26,11 +26,9 @@ const toneBg: Record<Tone, string> = {
 
 export function StatusDot({ tone = "muted", pulse = false }: { tone?: Tone; pulse?: boolean }) {
   return (
-    <span className="relative inline-flex h-2 w-2 shrink-0">
-      {pulse ? (
-        <span className={cn("absolute inline-flex h-full w-full animate-ping rounded-full opacity-60", toneText[tone].replace("text-", "bg-"))} />
-      ) : null}
-      <span className={cn("relative inline-flex h-2 w-2 rounded-full", toneText[tone].replace("text-", "bg-"))} />
+    <span className={cn("relative inline-flex h-2 w-2 shrink-0", toneText[tone])}>
+      {pulse ? <span className="absolute h-full w-full animate-ping rounded-full bg-current opacity-60" /> : null}
+      <span className="relative h-2 w-2 rounded-full bg-current" />
     </span>
   );
 }

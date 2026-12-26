@@ -21,8 +21,8 @@ const variants: Record<Variant, string> = {
   secondary:
     "border border-line bg-[var(--bg-elev)]/80 text-ink hover:bg-[var(--bg-elev)] hover:border-line-strong",
   ghost: "text-ink-soft hover:text-ink hover:bg-card",
-  danger: "text-white bg-[var(--err)] hover:brightness-110 shadow-sm",
-  success: "text-white bg-[var(--ok)] hover:brightness-110 shadow-sm",
+  danger: "text-[color:var(--status-ink,white)] bg-[var(--err)] hover:brightness-110 shadow-sm",
+  success: "text-[color:var(--status-ink,white)] bg-[var(--ok)] hover:brightness-110 shadow-sm",
 };
 
 const sizes: Record<Size, string> = {

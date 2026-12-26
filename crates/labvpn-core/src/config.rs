@@ -897,8 +897,10 @@ pub enum Theme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ThemePreset {
-    /// 暖陶砂（Claude 风格默认）
+    /// 西瓜大王
     #[default]
+    Watermelon,
+    /// 暖陶砂
     Claude,
     /// 极简钴蓝（Linear / Vercel）
     Cobalt,
@@ -949,7 +951,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: Theme::System,
-            theme_preset: ThemePreset::Claude,
+            theme_preset: ThemePreset::default(),
             language: Language::ZhCn,
             tray: true,
             auto_launch: false,
@@ -2220,7 +2222,25 @@ mod tests {
         assert_eq!(en_bcp.language, Language::EnUs);
         assert_eq!(en_kebab.language, Language::EnUs);
         assert_eq!(zh_bcp.language, Language::ZhCn);
-        assert_eq!(en_bcp.theme_preset, ThemePreset::Claude);
+    }
+
+    #[test]
+    fn watermelon_is_default_but_explicit_presets_survive() {
+        let ui: UiConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(ui.theme_preset, ThemePreset::Watermelon);
+        for id in [
+            "watermelon",
+            "claude",
+            "cobalt",
+            "emerald",
+            "violet",
+            "mono",
+        ] {
+            let json = serde_json::json!({ "themePreset": id, "theme": "light" });
+            let config: UiConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(config.theme, Theme::Light);
+            assert_eq!(serde_json::to_value(config).unwrap()["themePreset"], id);
+        }
     }
 
     #[test]

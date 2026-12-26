@@ -1,6 +1,7 @@
 import { ArrowDown, ArrowUp, Activity } from "lucide-react";
 import { useMemo } from "react";
 
+import { Puppy } from "@/components/features/Watermelon";
 import { Card, CardHeader } from "@/components/ui";
 import { MAX_TRAFFIC_POINTS } from "@/lib/constants";
 import { formatBytes, formatSpeed } from "@/lib/format";
@@ -10,8 +11,10 @@ export function TrafficChart() {
   const t = useAppStore((state) => state.t);
   const traffic = useAppStore((state) => state.traffic);
   const running = useAppStore((state) => state.engine?.running ?? false);
+  const resting = useAppStore((state) => state.themePreset === "watermelon" && !state.engine?.running);
 
-  const current = traffic[traffic.length - 1];
+  const last = traffic[traffic.length - 1];
+  const current = running ? last : undefined;
 
   const paths = useMemo(() => {
     const points = traffic.slice(-MAX_TRAFFIC_POINTS);
@@ -32,7 +35,7 @@ export function TrafficChart() {
   }, [traffic]);
 
   return (
-    <Card>
+    <Card className="traffic-card">
       <CardHeader
         title={t("dashboard.traffic")}
         subtitle={t("dashboard.trafficHint")}
@@ -43,7 +46,7 @@ export function TrafficChart() {
               <ArrowDown size={12} />
               {formatSpeed(current?.down ?? 0)}
             </span>
-            <span className="inline-flex items-center gap-1 text-ink-muted">
+            <span className="inline-flex items-center gap-1 text-[color:var(--upload,var(--ink-muted))]">
               <ArrowUp size={12} />
               {formatSpeed(current?.up ?? 0)}
             </span>
@@ -51,7 +54,14 @@ export function TrafficChart() {
         }
       />
       <div className="relative">
-        {traffic.length < 2 ? (
+        {resting ? (
+          <div className="flex h-[120px] items-center justify-center gap-4 text-xs text-ink-muted">
+            <div className="puppy-paper w-[130px] rounded-2xl p-1.5">
+              <Puppy pose="resting" className="w-full" />
+            </div>
+            {t("status.disconnected")}
+          </div>
+        ) : traffic.length < 2 ? (
           <div className="flex h-[120px] items-center justify-center text-[11.5px] text-ink-muted">
             {running ? t("dashboard.trafficWaiting") : t("status.disconnected")}
           </div>
@@ -76,14 +86,14 @@ export function TrafficChart() {
             ))}
             <path d={paths.area} fill="url(#traffic-fill)" />
             <path d={paths.line} fill="none" stroke="var(--accent)" strokeWidth="1.8" strokeLinecap="round" />
-            <path d={paths.upLine} fill="none" stroke="var(--brand)" strokeWidth="1.2" strokeDasharray="3 3" opacity="0.7" />
+            <path d={paths.upLine} fill="none" stroke="var(--upload,var(--brand))" strokeWidth="1.2" strokeDasharray="3 3" opacity="0.7" />
           </svg>
         )}
       </div>
       <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-ink-muted">
         <span>{running ? "live" : "paused"}</span>
         <span>
-          ↓ {formatBytes(current?.downTotal ?? 0)} total · ↑ {formatBytes(current?.upTotal ?? 0)}
+          ↓ {formatBytes(last?.downTotal ?? 0)} total · ↑ {formatBytes(last?.upTotal ?? 0)}
         </span>
       </div>
     </Card>

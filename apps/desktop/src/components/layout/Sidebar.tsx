@@ -36,6 +36,7 @@ export function Sidebar() {
   const update = useAppStore((state) => state.update);
   const openUpdateDialog = useAppStore((state) => state.openUpdateDialog);
   const themeMode = useAppStore((state) => state.themeMode);
+  const watermelon = useAppStore((state) => state.themePreset === "watermelon");
   const setThemeMode = useAppStore((state) => state.setThemeMode);
   const location = useLocation();
   const ready = isSetupComplete(config);
@@ -76,10 +77,12 @@ export function Sidebar() {
   return (
     <aside className="flex h-full w-[232px] shrink-0 flex-col border-r border-line bg-[var(--sidebar-bg)] px-3 py-4">
       <div className="mb-5 flex items-center gap-2.5 px-2">
-        <Logo size={34} />
+        <Logo size={40} />
         <div className="min-w-0">
           <div className="text-[15px] font-semibold tracking-tight text-ink">LabVPN</div>
-          <div className="truncate text-[10.5px] text-ink-muted">{t("common.tagline")}</div>
+          <div className="truncate text-[10.5px] text-ink-muted">
+            {watermelon ? t("themePreset.watermelon") : t("common.tagline")}
+          </div>
         </div>
       </div>
 

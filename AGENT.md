@@ -58,7 +58,7 @@ LabVPN-client/
 │   └── labvpn-helper/        # 特权 helper 二进制（只被安装/提权后运行）
 ├── resources/
 │   ├── rules/                # 内置规则数据（FDU、CN、预设），数据驱动
-│   └── icons/                # 应用图标源文件（generate-icons.py 生成）
+│   └── icons/                # 应用图标源文件（generate-icons.mjs 负责打包）
 ├── scripts/                  # 开发/构建/发布脚本（Node 或 Shell，单一职责）
 ├── .github/workflows/        # CI 与三平台发布
 └── （测试）                   # 单元测试就近放模块内；跨模块快照放 crates/*/tests/

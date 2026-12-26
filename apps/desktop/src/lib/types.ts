@@ -4,7 +4,7 @@
  */
 
 export type ThemeMode = "system" | "light" | "dark";
-export type ThemePreset = "claude" | "cobalt" | "emerald" | "violet" | "mono";
+export type ThemePreset = "watermelon" | "claude" | "cobalt" | "emerald" | "violet" | "mono";
 export type Language = "zh-CN" | "en-US" | "zh-cn" | "en-us";
 
 export interface SavedSubscription {

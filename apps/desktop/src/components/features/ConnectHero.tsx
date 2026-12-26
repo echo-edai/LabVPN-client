@@ -2,6 +2,7 @@ import { Activity, AlertTriangle, Clock3, Globe2, Power, RefreshCw, ShieldCheck,
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { WatermelonPower } from "@/components/features/Watermelon";
 import { Badge, Button, Card, StatusDot } from "@/components/ui";
 import { ROUTES } from "@/lib/constants";
 import { cn } from "@/lib/cn";
@@ -13,10 +14,11 @@ export function ConnectHero() {
   const language = useAppStore((state) => state.language);
   const engine = useAppStore((state) => state.engine);
   const vpn = useAppStore((state) => state.vpn);
-  const tongji = useAppStore((state) => state.config?.tongjiVpn.enabled ? state.tongji : null);
+  const tongji = useAppStore((state) => (state.config?.tongjiVpn.enabled ? state.tongji : null));
   const failed = [vpn, tongji].find((item) => item?.enabled && item.state === "error");
   const campus = useAppStore((state) => state.campus);
   const busy = useAppStore((state) => state.busy);
+  const watermelon = useAppStore((state) => state.themePreset === "watermelon");
   const connect = useAppStore((state) => state.connect);
   const disconnect = useAppStore((state) => state.disconnect);
   const restart = useAppStore((state) => state.restart);
@@ -34,7 +36,21 @@ export function ConnectHero() {
   }, [running, engine?.startedAt]);
 
   const connecting = busy === "connect" || busy === "restart" || engine?.state === "starting";
-  const operationBusy = Boolean(busy) || engine?.state === "starting";
+  const stopping = busy === "disconnect" || engine?.state === "stopping";
+  const operationBusy = Boolean(busy) || connecting || stopping;
+  const toggle = () => void (running ? disconnect() : connect());
+  const hasError = Boolean(failed || engine?.lastError || engine?.state === "error");
+  // 重连也会进入 starting，先判断重连，确保标题和插画同步。
+  function heroStatus() {
+    if (busy === "restart") return { pose: "retrying", title: "watermelon.retrying" } as const;
+    if (connecting) return { pose: "listening", title: "status.connecting" } as const;
+    if (stopping) return { pose: "idle", title: "status.disconnecting" } as const;
+    if (hasError)
+      return { pose: "failed", title: running ? "dashboard.heroRunning" : "watermelon.failed" } as const;
+    if (running) return { pose: "online", title: "dashboard.heroRunning" } as const;
+    return { pose: "idle", title: "dashboard.heroIdle" } as const;
+  }
+  const { pose, title } = heroStatus();
   const warningPattern = /失败|异常|未就绪|未启用|回退|冲突|占用|需要|warn|error|fail|conflict|fallback/i;
   const engineWarnings = (engine?.warnings ?? []).filter((item) => warningPattern.test(item));
   const engineNotices = (engine?.warnings ?? []).filter((item) => !warningPattern.test(item));
@@ -45,11 +61,14 @@ export function ConnectHero() {
     : 0;
 
   return (
-    <Card className="relative overflow-hidden p-0">
+    <Card className={cn("relative overflow-hidden p-0", watermelon && "flex h-full flex-col justify-center")}>
       <div className="relative flex flex-col-reverse items-center gap-6 p-6 md:flex-row md:items-center md:p-7">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={running ? "ok" : "muted"} icon={<StatusDot tone={running ? "ok" : "muted"} pulse={running} />}>
+            <Badge
+              tone={running ? "ok" : "muted"}
+              icon={<StatusDot tone={running ? "ok" : "muted"} pulse={running} />}
+            >
               {running ? t("status.connected") : t("status.disconnected")}
             </Badge>
             {engine?.mode ? (
@@ -63,8 +82,8 @@ export function ConnectHero() {
               </Badge>
             ) : null}
           </div>
-          <h2 className="mt-3 text-[21px] font-semibold tracking-tight text-ink">
-            {running ? t("dashboard.heroRunning") : t("dashboard.heroIdle")}
+          <h2 aria-live="polite" className="mt-3 text-[21px] font-semibold tracking-tight text-ink">
+            {t(title)}
           </h2>
           <p className="mt-1 max-w-lg text-[12.5px] leading-5 text-ink-muted">{t("dashboard.heroDesc")}</p>
 
@@ -151,7 +170,10 @@ export function ConnectHero() {
                 <AlertTriangle size={14} className="mt-0.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-semibold">{t("dashboard.vpnErrorTitle")}</div>
-                  <div className="mt-0.5 break-words text-ink-soft">{failed === tongji ? `${t("dual.tongji")} · ` : ""}{failed.lastError}</div>
+                  <div className="mt-0.5 break-words text-ink-soft">
+                    {failed === tongji ? `${t("dual.tongji")} · ` : ""}
+                    {failed.lastError}
+                  </div>
                 </div>
               </div>
               <Button size="sm" variant="secondary" onClick={() => navigate(ROUTES.setupCampus)}>
@@ -166,40 +188,48 @@ export function ConnectHero() {
           ) : null}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void (running ? disconnect() : connect())}
-          disabled={operationBusy}
-          className={cn(
-            "group relative flex h-[138px] w-[138px] shrink-0 items-center justify-center rounded-full transition-transform active:scale-[0.97]",
-            running ? "animate-pulse-ring" : "",
-          )}
-          aria-label={running ? t("common.stop") : t("common.start")}
-        >
-          <span
+        {watermelon ? (
+          <WatermelonPower running={running} pose={pose} disabled={operationBusy} onClick={toggle} />
+        ) : (
+          <button
+            type="button"
+            onClick={toggle}
+            disabled={operationBusy}
             className={cn(
-              "absolute inset-0 rounded-full border",
-              running ? "border-[var(--ok)]/35" : "border-line-strong",
+              "group relative flex h-[138px] w-[138px] shrink-0 items-center justify-center rounded-full transition-transform active:scale-[0.97]",
+              running ? "animate-pulse-ring" : "",
             )}
-          />
-          <span
-            className={cn(
-              "absolute inset-[9px] rounded-full border",
-              running ? "border-[var(--ok)]/20" : "border-line",
-            )}
-          />
-          <span
-            className={cn(
-              "flex h-[102px] w-[102px] items-center justify-center rounded-full shadow-md transition-all duration-200",
-              running
-                ? "bg-[var(--ok)] text-white hover:brightness-105"
-                : "bg-[var(--brand)] text-[var(--brand-ink)] hover:bg-[var(--brand-strong)]",
-              connecting && "opacity-80",
-            )}
+            aria-label={running ? t("common.stop") : t("common.start")}
           >
-            {connecting ? <RefreshCw size={28} className="animate-spin" /> : <Power size={30} strokeWidth={2} />}
-          </span>
-        </button>
+            <span
+              className={cn(
+                "absolute inset-0 rounded-full border",
+                running ? "border-[var(--ok)]/35" : "border-line-strong",
+              )}
+            />
+            <span
+              className={cn(
+                "absolute inset-[9px] rounded-full border",
+                running ? "border-[var(--ok)]/20" : "border-line",
+              )}
+            />
+            <span
+              className={cn(
+                "flex h-[102px] w-[102px] items-center justify-center rounded-full shadow-md transition-all duration-200",
+                running
+                  ? "bg-[var(--ok)] text-white hover:brightness-105"
+                  : "bg-[var(--brand)] text-[var(--brand-ink)] hover:bg-[var(--brand-strong)]",
+                connecting && "opacity-80",
+              )}
+            >
+              {connecting ? (
+                <RefreshCw size={28} className="animate-spin" />
+              ) : (
+                <Power size={30} strokeWidth={2} />
+              )}
+            </span>
+          </button>
+        )}
       </div>
     </Card>
   );

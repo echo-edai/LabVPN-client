@@ -1,0 +1,133 @@
+/* 瓜瓤用于交互，深叶绿用于状态。暗色保留插画的纸底。 */
+:root[data-theme-preset="watermelon"] {
+  --bg: #201b18;
+  --bg-elev: #342b24;
+  --sidebar-bg: #2a221d;
+  --card: #2e2621;
+  --card-strong: #3e3229;
+  --line: #f9dcb920;
+  --line-strong: #f9dcb94d;
+  --ink: #fff4df;
+  --ink-soft: #e1ceba;
+  --ink-muted: #bfa996;
+  --brand: #ff9286;
+  --brand-strong: #ffa79a;
+  --brand-soft: #552f2c;
+  --brand-ink: #321d15;
+  --accent: #b7dc7a;
+  --ok: #9dd574;
+  --warn: #ffcb65;
+  --err: #ff967b;
+  --glow-1: #ff81670a;
+  --glow-2: #a8c86a06;
+  --shadow-card: 0 4px 16px #160c071f;
+  --scroll-thumb: #ffe5bf2e;
+  --puppy-paper: #fff7eb;
+}
+
+:root.light[data-theme-preset="watermelon"] {
+  --bg: #fffbf3;
+  --bg-elev: #fffefa;
+  --sidebar-bg: #fff1cd;
+  --card: #fffefa;
+  --card-strong: #fff6e4;
+  --line: #74431826;
+  --line-strong: #74431850;
+  --ink: #382317;
+  --ink-soft: #60402c;
+  --ink-muted: #79604e;
+  --brand: #ba3939;
+  --brand-strong: #9d2a2c;
+  --brand-soft: #ffdbd3;
+  --brand-ink: #fffdfa;
+  --accent: #457323;
+  --ok: #3f7322;
+  --warn: #905900;
+  --err: #af3815;
+  --glow-1: #ffe5d15c;
+  --glow-2: #f8eabc2e;
+  --shadow-card: 0 2px 5px #60320006, 0 10px 20px -16px #60320014;
+  --scroll-thumb: #78471635;
+}
+
+:root[data-theme-preset="watermelon"] .traffic-card {
+  --accent: var(--brand);
+  --upload: var(--ok);
+}
+
+:root.dark[data-theme-preset="watermelon"] {
+  --status-ink: var(--brand-ink);
+}
+
+.puppy-paper {
+  background: var(--puppy-paper);
+}
+
+.puppy {
+  display: block;
+  aspect-ratio: 1;
+  background: url("../assets/watermelon/states.webp") left center / 300% 100% no-repeat;
+}
+
+.puppy[data-pose="listening"] {
+  background-position: center;
+}
+
+.puppy[data-pose="online"] {
+  background-position: right center;
+}
+
+/* 工作日原画为两行，按第 476 像素的留白切换，避免截掉小纸冠。 */
+.puppy:is([data-pose="failed"], [data-pose="checking"], [data-pose="retrying"], [data-pose="resting"]) {
+  background-image: url("../assets/watermelon/workday.webp");
+  background-size: 200% auto;
+  background-position: left top;
+  aspect-ratio: 768 / 476;
+}
+
+.puppy:is([data-pose="retrying"], [data-pose="resting"]) {
+  background-position-y: bottom;
+  aspect-ratio: 768 / 548;
+}
+
+.puppy[data-pose="failed"] {
+  background-size: 213.333% auto;
+  aspect-ratio: 720 / 476;
+}
+
+.puppy[data-pose="checking"] {
+  background-position-x: 96%;
+}
+
+.puppy[data-pose="resting"] {
+  background-position-x: right;
+}
+
+.puppy-power {
+  box-shadow:
+    inset 0 0 0 1px #70411616,
+    0 4px 0 #70411612;
+  transition: transform 160ms ease;
+}
+
+.puppy-power .puppy {
+  border-radius: 17%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .puppy-power:enabled:hover {
+    transform: translateY(-2px) rotate(-2deg);
+  }
+  .puppy-power:enabled:active {
+    transform: translateY(1px) scale(0.98);
+  }
+  .puppy-power .puppy {
+    animation: ears-up 230ms ease-out;
+  }
+}
+
+@keyframes ears-up {
+  from {
+    transform: translateY(3px) scale(0.96);
+  }
+}

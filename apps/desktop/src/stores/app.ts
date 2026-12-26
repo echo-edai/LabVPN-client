@@ -1,7 +1,7 @@
 /** 全局状态（Zustand）：快照、事件订阅、动作与提示。 */
 import { create } from "zustand";
 
-import { EVENTS, MAX_TRAFFIC_POINTS } from "@/lib/constants";
+import { DEFAULT_THEME_PRESET, EVENTS, MAX_TRAFFIC_POINTS } from "@/lib/constants";
 import { newId } from "@/lib/format";
 import { api, IpcError, isTauri, onEvent } from "@/lib/ipc";
 import { mockTrafficPoint } from "@/lib/mock";
@@ -55,7 +55,7 @@ function resolveTheme(mode: ThemeMode): ResolvedTheme {
   return mode;
 }
 
-function applyThemeClass(theme: ResolvedTheme, preset: ThemePreset = "claude") {
+function applyThemeClass(theme: ResolvedTheme, preset: ThemePreset) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
@@ -63,7 +63,7 @@ function applyThemeClass(theme: ResolvedTheme, preset: ThemePreset = "claude") {
   root.dataset.themePreset = preset;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute("content", theme === "dark" ? "#171716" : "#f6f4ef");
+    meta.setAttribute("content", getComputedStyle(root).getPropertyValue("--bg").trim());
   }
 }
 
@@ -206,7 +206,7 @@ function messageOf(error: unknown): string {
 
 function envelopePatch(envelope: ConfigEnvelope, prevLanguage: CanonicalLanguage) {
   const themeMode = envelope.config.ui.theme;
-  const themePreset = envelope.config.ui.themePreset ?? "claude";
+  const themePreset = envelope.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
   const language = normalizeLanguage(envelope.config.ui.language);
   const resolvedTheme = resolveTheme(themeMode);
   applyThemeClass(resolvedTheme, themePreset);
@@ -333,7 +333,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   analyticsRange: "24h",
   traffic: [],
   themeMode: "dark",
-  themePreset: "claude",
+  themePreset: DEFAULT_THEME_PRESET,
   resolvedTheme: "dark",
   language: "zh-CN",
   toasts: [],
@@ -394,7 +394,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const snapshot = await api.getSnapshot();
       const themeMode = snapshot.config.config.ui.theme;
-      const themePreset = snapshot.config.config.ui.themePreset ?? "claude";
+      const themePreset = snapshot.config.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
       const language = normalizeLanguage(snapshot.config.config.ui.language);
       const resolvedTheme = resolveTheme(themeMode);
       applyThemeClass(resolvedTheme, themePreset);
@@ -474,7 +474,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       const snapshot = await api.getSnapshot();
       const language = normalizeLanguage(snapshot.config.config.ui.language);
       const themeMode = snapshot.config.config.ui.theme;
-      const themePreset = snapshot.config.config.ui.themePreset ?? "claude";
+      const themePreset = snapshot.config.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
       const resolvedTheme = resolveTheme(themeMode);
       applyThemeClass(resolvedTheme, themePreset);
       const normalizedConfig: AppConfig = {

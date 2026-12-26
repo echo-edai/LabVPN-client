@@ -201,6 +201,6 @@ docker run --rm -v "$PWD:/src" -w /src almalinux:9 bash -lc '
 | `webkit2gtk` 找不到 | 确认安装的是 `4.1` 版本；Ubuntu 22.04 需升级 webkit 或使用 24.04 构建机 |
 | `error: linker 'cc' not found` | 安装 build-essential / gcc-c++ |
 | 打包时提示找不到 `binaries/mihomo` | 先执行 `npm run sidecars`（占位空文件会被视为缺失） |
-| 图标缺失 | `python3 scripts/generate-icons.py`（需要 Pillow） |
+| 图标缺失 | 安装前端依赖后，在 `apps/desktop` 运行 `npm run icons`，从 `resources/icons/icon-1024.png` 生成各平台图标 |
 | Windows 构建慢/失败 | 确认已安装 VS Build Tools 与 WebView2；路径不要含中文/空格 |
 | macOS 未公证无法打开 | 开发阶段用 ad-hoc 签名或右键打开；发布使用正式证书公证 |
