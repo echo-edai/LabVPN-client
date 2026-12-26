@@ -47,6 +47,9 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
   Tongji has no built-in probe target, so the VPN always connects unless you add one.
 - **Node selection**: manual pin (hot-switch) or automatic lowest-latency with custom test URL /
   interval / tolerance (mihomo `url-test`).
+- **Tray menu** shows the core and campus VPN status. Connect, cancel, disconnect, switch nodes or open settings.
+- **Routing diagnostics** compare the predicted route with a live connection. Filter the active connections
+  table by destination, rule or node. [Dark example](docs/screenshots/live-routes-dark.png) · [Light example](docs/screenshots/live-routes-light.png)
 - **Network dashboard**: local traffic history by category (24h/7d/30d), direct/proxy egress IP,
   campus timeline, and **AI platform egress records** (which exit and node each platform's connections used).
   Data is stored only on your machine (`stats/`, 90-day retention by default).
