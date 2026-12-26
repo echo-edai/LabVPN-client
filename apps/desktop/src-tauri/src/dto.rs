@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use labvpn_core::config::{AppConfig, TrafficInfo, ValidationIssue};
+use labvpn_core::conn_log::LiveRoute;
 use labvpn_core::generator::GenerationStats;
 use labvpn_core::probe::CampusStatus;
 use labvpn_core::rules::presets::PresetInfo;
@@ -96,6 +97,25 @@ impl EngineStatus {
             last_error: None,
             warnings: Vec::new(),
         }
+    }
+
+    /// 连接流程开始。登录校内 VPN 可能要几十秒，核心启动前就要显示「正在连接」。
+    pub fn begin_connecting(&mut self) -> bool {
+        if self.running || self.state == "starting" {
+            return false;
+        }
+        self.state = "starting".to_string();
+        self.last_error = None;
+        true
+    }
+
+    /// 连接流程在核心启动前就结束，回到未连接。
+    pub fn stop_connecting(&mut self) -> bool {
+        if self.state != "starting" {
+            return false;
+        }
+        self.state = "idle".to_string();
+        true
     }
 }
 
@@ -225,6 +245,26 @@ pub struct DiagnosticsResult {
     pub outbound: String,
     /// 诊断备注
     pub notes: Vec<String>,
+    /// 核心对一条测试连接的实际结果；未连接或没有得到结果时为空
+    pub live: Option<LiveRoute>,
+}
+
+/// 实时命中表的一行：目标、规则和走向都相同的连接合并计数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveHit {
+    /// 域名；只知道地址时为 IP
+    pub target: String,
+    /// 命中的规则，全局、直连模式为空
+    pub rule: String,
+    /// 从规则指向的代理组到实际出口
+    pub chain: Vec<String>,
+    /// 连接数
+    pub connections: usize,
+    /// 上行字节
+    pub upload: u64,
+    /// 下行字节
+    pub download: u64,
 }
 
 /// 自定义规则校验结果。
@@ -542,4 +582,55 @@ pub struct AiExposureData {
     pub series: Vec<AiDomainSeries>,
     /// 数据更新时间
     pub updated_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(state: &str) -> EngineStatus {
+        EngineStatus {
+            state: state.into(),
+            running: state == "running",
+            last_error: Some("上次的错误".into()),
+            ..EngineStatus::idle(7897, 9097)
+        }
+    }
+
+    #[test]
+    fn connecting_is_announced_before_the_core_starts() {
+        for state in ["idle", "error"] {
+            let mut engine = status(state);
+            assert!(engine.begin_connecting(), "{state}");
+            assert_eq!(engine.state, "starting");
+            assert_eq!(engine.last_error, None);
+        }
+        for state in ["starting", "running"] {
+            let mut engine = status(state);
+            assert!(!engine.begin_connecting(), "{state}");
+            assert_eq!(engine.state, state);
+        }
+    }
+
+    /// 停止没有得到确认的核心仍占着端口，不能当作正在连接。
+    #[test]
+    fn an_unconfirmed_stop_is_not_connecting() {
+        let mut engine = status("error");
+        engine.running = true;
+        assert!(!engine.begin_connecting());
+        assert_eq!(engine.state, "error");
+    }
+
+    #[test]
+    fn a_connection_that_never_reached_the_core_returns_to_idle() {
+        let mut engine = status("starting");
+        assert!(engine.stop_connecting());
+        assert_eq!(engine.state, "idle");
+        // 核心给出的结果不能被覆盖。
+        for state in ["idle", "running", "error"] {
+            let mut engine = status(state);
+            assert!(!engine.stop_connecting(), "{state}");
+            assert_eq!(engine.state, state);
+        }
+    }
 }

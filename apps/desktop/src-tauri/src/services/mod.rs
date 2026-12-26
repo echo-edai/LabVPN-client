@@ -6,6 +6,7 @@ pub mod core_bin;
 pub mod engine;
 pub mod environment;
 pub mod helper;
+pub mod live_route;
 mod login_window;
 pub mod logs;
 pub mod mihomo_api;

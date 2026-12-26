@@ -18,6 +18,7 @@ import { Link, useNavigate } from "react-router-dom";
 
 import { ConfigTabs } from "@/components/features/ConfigTabs";
 import { DiagnosticsPanel } from "@/components/features/DiagnosticsPanel";
+import { LiveHits } from "@/components/features/LiveHits";
 import { RuleImportPanel } from "@/components/features/RuleImportPanel";
 import { PageHeader } from "@/components/layout/PageHeader";
 import {
@@ -609,6 +610,10 @@ export function Merge() {
 
       <div className="mt-5">
         <DiagnosticsPanel />
+      </div>
+
+      <div className="mt-5">
+        <LiveHits />
       </div>
 
       <div className="mt-6 flex flex-wrap items-center justify-between gap-3">

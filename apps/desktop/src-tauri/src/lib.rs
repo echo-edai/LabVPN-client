@@ -10,13 +10,11 @@ mod paths;
 mod platform;
 mod services;
 mod state;
+mod tray;
 mod util;
 
 use std::sync::atomic::AtomicBool;
-use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 /// 退出清理只执行一次。
 static EXIT_CLEANED: AtomicBool = AtomicBool::new(false);
@@ -29,11 +27,7 @@ pub fn run() {
 
     let app = match tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -43,7 +37,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = AppState::new(&handle)?;
             app.manage(state);
-            setup_tray(app)?;
+            tray::setup(app.handle())?;
             services::campus::spawn_polling(handle.clone());
             services::stats::spawn(handle.clone());
             spawn_startup_tasks(handle.clone());
@@ -74,6 +68,7 @@ pub fn run() {
             commands::config::imported_rules_status,
             commands::config::validate_rules,
             commands::config::diagnose_target,
+            commands::config::live_hits,
             commands::connect::start_engine,
             commands::connect::stop_engine,
             commands::connect::restart_engine,
@@ -186,55 +181,8 @@ pub fn run() {
     });
 }
 
-/// 系统托盘。
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "显示 LabVPN", true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", "连接 / 断开", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "打开设置", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "退出 LabVPN", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &settings, &quit])?;
-
-    let mut builder = TrayIconBuilder::with_id("main")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_main_window(app),
-            "settings" => {
-                show_main_window(app);
-                let _ = app.emit_to("main", "navigate://settings", ());
-            }
-            "toggle" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app.state::<AppState>();
-                    if state.engine.is_running().await {
-                        let _ = services::orchestrator::disconnect(&state).await;
-                    } else if let Err(err) = services::orchestrator::connect(&state).await {
-                        state.logs.error("tray", format!("托盘连接失败：{err}"));
-                    }
-                });
-            }
-            "quit" => app.exit(0),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_main_window(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
-    let _tray = builder.build(app)?;
-    Ok(())
-}
-
-fn show_main_window(app: &tauri::AppHandle) {
+/// 显示主窗口，托盘、Dock 图标和第二次启动都走这里。
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         // show() 对已隐藏窗口有效；unminimize() 处理最小化；最后 set_focus 激活应用
         let _ = window.show();

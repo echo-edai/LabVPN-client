@@ -292,6 +292,22 @@ function handleConnectOutcome(
   }
 }
 
+/** 连接成功后的界面同步，窗口和托盘发起的连接都走这里。 */
+function finishConnect(
+  outcome: ConnectOutcome,
+  get: () => AppStore,
+  set: (partial: Partial<AppStore>) => void,
+) {
+  handleConnectOutcome(outcome, "toast.connected", get, set);
+  set({
+    appliedRuntimeFingerprint: runtimeFingerprint(get().config),
+    needsApply: false,
+  });
+  void get().refreshSystemInfo();
+  void get().loadProxyGroups();
+  void get().loadLogs();
+}
+
 export const useAppStore = create<AppStore>()((set, get) => ({
   ready: false,
   loading: true,
@@ -339,10 +355,21 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         set({ engine });
         if (engine.running) {
           void get().loadProxyGroups();
+        } else if (engine.state === "idle" && !get().busy) {
+          // 从托盘断开时不经过 disconnect()，在这里清掉上次连接留下的信息。
+          set({ proxyGroups: [], appliedRuntimeFingerprint: null, needsApply: false });
         }
       });
       onEvent<VpnStatus>(EVENTS.vpnStatus, (vpn) => set({ vpn }));
       onEvent<CampusStatus>(EVENTS.campusStatus, (campus) => set({ campus }));
+      onEvent(EVENTS.proxySelected, () => void get().loadProxyGroups());
+      onEvent<ConnectOutcome>(EVENTS.trayConnected, (outcome) => finishConnect(outcome, get, set));
+      onEvent<{ code: string; message: string; detail?: string }>(EVENTS.trayFailed, (error) => {
+        const reason = new IpcError(error.message, error.code, error.detail);
+        get().pushToast("error", get().t("toast.failed"), messageOf(reason));
+        void get().refreshSystemInfo();
+        void get().loadLogs();
+      });
       onEvent<TrafficPoint>(EVENTS.traffic, (point) => {
         set((state) => ({
           traffic: [...state.traffic, point].slice(-MAX_TRAFFIC_POINTS),
@@ -654,14 +681,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "connect" });
     try {
       const outcome = await api.startEngine();
-      handleConnectOutcome(outcome, "toast.connected", get, set);
-      set({
-        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
-        needsApply: false,
-      });
-      void get().refreshSystemInfo();
-      void get().loadProxyGroups();
-      void get().loadLogs();
+      finishConnect(outcome, get, set);
       return true;
     } catch (error) {
       set({ busy: null });
@@ -1125,14 +1145,9 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   diagnose: async (input) => {
-    if (get().busy) return null;
-    set({ busy: "diagnose" });
     try {
-      const result = await api.diagnoseTarget(input);
-      set({ busy: null });
-      return result;
+      return await api.diagnoseTarget(input);
     } catch (error) {
-      set({ busy: null });
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
       return null;
     }

@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::rules::custom::ALLOWED_TYPES;
+
 /// 连接日志分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +37,77 @@ impl ConnCategory {
             Self::Direct => "conn-direct",
             Self::Ssh => "conn-ssh",
         }
+    }
+}
+
+/// 核心对一条连接的实际分流结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRoute {
+    /// 命中的规则，写法与配置一致；全局、直连模式不看规则，为空
+    pub rule: String,
+    /// 从规则指向的代理组到实际出口；目标没连上时只知道第一项
+    pub chain: Vec<String>,
+    /// 目标没连上的原因
+    pub error: Option<String>,
+}
+
+/// 从核心日志读出来源为 `source`（`地址:端口`）的连接走了哪条规则。
+pub fn route_of(message: &str, source: &str) -> Option<LiveRoute> {
+    let (before, after) = message.split_once(source)?;
+    if after.starts_with(|next: char| next.is_ascii_digit()) {
+        return None;
+    }
+    let (_, before) = before.split_once("] ")?;
+    // 来源后面可能跟着进程名，其中会有空格，所以从箭头切分。
+    let (_, after) = after.split_once(" --> ")?;
+
+    if let Some(dial) = before.trim_end().strip_prefix("dial ") {
+        let (outbound, rule) = match dial.split_once(" (match ") {
+            Some((outbound, rule)) => {
+                let (kind, payload) = rule.strip_suffix(')')?.split_once('/')?;
+                (outbound, rule_text(kind, payload))
+            }
+            None => (dial, String::new()),
+        };
+        let (_, reason) = after.split_once(" error: ")?;
+        return Some(LiveRoute {
+            rule,
+            chain: vec![outbound.to_string()],
+            error: Some(reason.to_string()),
+        });
+    }
+
+    let (target, exit) = after.rsplit_once(" using ")?;
+    let rule = match target.split_once(" match ") {
+        Some((_, rule)) => {
+            let (kind, payload) = rule.split_once('(').unwrap_or((rule, ")"));
+            rule_text(kind, payload.strip_suffix(')')?)
+        }
+        None => String::new(),
+    };
+    // 经过代理组时写作 `组[节点]`；节点名里可以有方括号，组名没有。
+    let chain = match exit.split_once('[') {
+        Some((group, node)) => vec![group.to_string(), node.strip_suffix(']')?.to_string()],
+        None => vec![exit.to_string()],
+    };
+    Some(LiveRoute {
+        rule,
+        chain,
+        error: None,
+    })
+}
+
+/// 把核心接口里的规则类型换回配置写法，如 `DomainSuffix` 得到 `DOMAIN-SUFFIX`。
+pub fn rule_text(kind: &str, payload: &str) -> String {
+    let kind = ALLOWED_TYPES
+        .iter()
+        .find(|written| written.replace('-', "").eq_ignore_ascii_case(kind))
+        .unwrap_or(&kind);
+    if payload.is_empty() {
+        kind.to_string()
+    } else {
+        format!("{kind},{payload}")
     }
 }
 
@@ -130,6 +203,99 @@ mod tests {
     fn ignores_non_connection_lines() {
         assert_eq!(classify("Start initial configuration in progress"), None);
         assert_eq!(classify("[TUN] Tun adapter listening at: utun11"), None);
+    }
+
+    fn route(rule: &str, chain: &[&str], error: Option<&str>) -> Option<LiveRoute> {
+        Some(LiveRoute {
+            rule: rule.to_string(),
+            chain: chain.iter().map(|name| name.to_string()).collect(),
+            error: error.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn reads_where_an_open_connection_goes() {
+        let via_group = "[TCP] 127.0.0.1:62619(labvpn) --> www.fudan.edu.cn:443 match RuleSet(FDUDomain) using 🎓 校内[🏫 校内 VPN]";
+        assert_eq!(
+            route_of(via_group, "127.0.0.1:62619"),
+            route("RULE-SET,FDUDomain", &["🎓 校内", "🏫 校内 VPN"], None)
+        );
+        let direct = "[TCP] 127.0.0.1:62621 --> 10.0.0.1:22 match IPCIDR(10.0.0.0/8) using DIRECT";
+        assert_eq!(
+            route_of(direct, "127.0.0.1:62621"),
+            route("IP-CIDR,10.0.0.0/8", &["DIRECT"], None)
+        );
+        let fallback =
+            "[TCP] 127.0.0.1:62622 --> example.org:443 match Match using 🐟 漏网之鱼[[HK] 01]";
+        assert_eq!(
+            route_of(fallback, "127.0.0.1:62622"),
+            route("MATCH", &["🐟 漏网之鱼", "[HK] 01"], None)
+        );
+    }
+
+    #[test]
+    fn reads_the_rule_of_a_target_that_cannot_be_reached() {
+        let campus = "[TCP] dial 🎓 校内 (match IPCIDR/10.0.0.0/8) 127.0.0.1:62633(labvpn) --> 10.1.2.3:443 error: 127.0.0.1:11080 connect error: connection refused";
+        assert_eq!(
+            route_of(campus, "127.0.0.1:62633"),
+            route(
+                "IP-CIDR,10.0.0.0/8",
+                &["🎓 校内"],
+                Some("127.0.0.1:11080 connect error: connection refused")
+            )
+        );
+        let fallback = "[TCP] dial 🐟 漏网之鱼 (match Match/) 127.0.0.1:62634 --> example.org:443 error: i/o timeout";
+        assert_eq!(
+            route_of(fallback, "127.0.0.1:62634"),
+            route("MATCH", &["🐟 漏网之鱼"], Some("i/o timeout"))
+        );
+    }
+
+    #[test]
+    fn global_and_direct_modes_have_no_rule() {
+        let global = "[TCP] 127.0.0.1:63456 --> example.org:443 using GLOBAL";
+        assert_eq!(
+            route_of(global, "127.0.0.1:63456"),
+            route("", &["GLOBAL"], None)
+        );
+        let failed =
+            "[TCP] dial DIRECT 127.0.0.1:63467 --> example.org:443 error: connection refused";
+        assert_eq!(
+            route_of(failed, "127.0.0.1:63467"),
+            route("", &["DIRECT"], Some("connection refused"))
+        );
+    }
+
+    #[test]
+    fn ignores_connections_from_other_sources() {
+        let line = "[TCP] 127.0.0.1:62613 --> example.org:443 match Match using DIRECT";
+        assert!(route_of(line, "127.0.0.1:62613").is_some());
+        for source in ["127.0.0.1:6261", "127.0.0.1:62614"] {
+            assert_eq!(route_of(line, source), None);
+        }
+        assert_eq!(
+            route_of("Start initial configuration", "127.0.0.1:62613"),
+            None
+        );
+    }
+
+    #[test]
+    fn rules_read_like_the_configuration() {
+        for (kind, payload, text) in [
+            ("Domain", "a.example.com", "DOMAIN,a.example.com"),
+            ("DomainSuffix", "example.com", "DOMAIN-SUFFIX,example.com"),
+            ("DomainKeyword", "exam", "DOMAIN-KEYWORD,exam"),
+            ("IPCIDR", "10.0.0.0/8", "IP-CIDR,10.0.0.0/8"),
+            ("GeoIP", "CN", "GEOIP,CN"),
+            ("GeoSite", "cn", "GEOSITE,cn"),
+            ("ProcessName", "ssh", "PROCESS-NAME,ssh"),
+            ("RuleSet", "MetaCn", "RULE-SET,MetaCn"),
+            ("Match", "", "MATCH"),
+            ("DstPort", "22", "DstPort,22"),
+            ("", "", ""),
+        ] {
+            assert_eq!(rule_text(kind, payload), text);
+        }
     }
 
     #[test]

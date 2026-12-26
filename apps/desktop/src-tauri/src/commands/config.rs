@@ -1,5 +1,7 @@
 //! 配置相关命令。
 
+use std::time::Duration;
+
 use tauri::State;
 
 use labvpn_core::config::{AppConfig, ValidationIssue};
@@ -9,10 +11,12 @@ use labvpn_core::rules::matcher;
 use labvpn_core::rules::names;
 use labvpn_core::rules::presets::PresetInfo;
 
-use crate::dto::{ConfigEnvelope, DiagnosticsResult, PreviewResult, RuleValidation, SecretUpdates};
+use crate::dto::{
+    ConfigEnvelope, DiagnosticsResult, LiveHit, PreviewResult, RuleValidation, SecretUpdates,
+};
 use crate::error::{CmdResult, CommandError};
 use crate::services::rule_runtime::ImportStatus;
-use crate::services::{config as config_service, orchestrator};
+use crate::services::{config as config_service, live_route, orchestrator};
 use crate::state::AppState;
 
 /// 读取配置信封。
@@ -162,29 +166,53 @@ pub fn validate_rules(rules: Vec<String>) -> RuleValidation {
     }
 }
 
-/// 分流诊断：输入域名/IP，返回预计命中的规则与出口。
+/// 测试连接最多等这么久；核心连接一个目标的上限是 5 秒。
+const PROBE_LIMIT: Duration = Duration::from_secs(7);
+
+/// 分流诊断：离线推算命中的规则与出口；已连接时再用一条测试连接取得实际结果。
 #[tauri::command]
 pub async fn diagnose_target(
     state: State<'_, AppState>,
     input: String,
 ) -> CmdResult<DiagnosticsResult> {
-    let target = input.trim();
-    if target.is_empty() {
-        return Err(CommandError::new("diagnose", "请输入域名或 IP"));
-    }
-    let plan = orchestrator::rule_plan(state.inner()).await?;
+    let Some((host, port)) = live_route::parse_target(&input) else {
+        return Err(CommandError::new(
+            "diagnose",
+            "请输入域名、IP 或网址 / Enter a domain, IP address or URL",
+        ));
+    };
+    let live = async {
+        let (api, mixed_port) = state.engine.forwarding().await?;
+        let route = live_route::probe(&api, mixed_port, &host, port, PROBE_LIMIT).await;
+        route.unwrap_or_else(|error| {
+            log::warn!("分流诊断没有取得实际结果：{error}");
+            None
+        })
+    };
+    let (plan, live) = tokio::join!(orchestrator::rule_plan(state.inner()), live);
+    let plan = plan?;
     let mut payloads = labvpn_core::rules::providers::builtin_payloads()?;
     payloads.extend(
         plan.providers
             .iter()
             .filter_map(|provider| provider.inline_payload()),
     );
-    let outcome = matcher::match_target(target, &plan, &payloads);
+    let outcome = matcher::match_target(&host, &plan, &payloads);
     Ok(DiagnosticsResult {
         input: outcome.input,
         matched: outcome.matched,
         rule: outcome.rule,
         outbound: outcome.outbound,
         notes: outcome.notes,
+        live,
     })
+}
+
+/// 实时命中表：当前连接各自命中的规则与走向；未连接时为空。
+#[tauri::command]
+pub async fn live_hits(state: State<'_, AppState>) -> CmdResult<Vec<LiveHit>> {
+    let Some((api, _)) = state.engine.forwarding().await else {
+        return Ok(Vec::new());
+    };
+    Ok(live_route::hits(api.connections().await?))
 }

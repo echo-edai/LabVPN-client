@@ -1,8 +1,8 @@
 //! mihomo REST API 客户端（控制端口，回环 + Bearer secret）。
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use tokio::sync::mpsc;
 
 use super::rule_runtime::{ExpectedImport, ImportStatus, LiveProvider, LiveRule};
@@ -29,8 +29,23 @@ pub struct ConnectionInfo {
     pub upload: u64,
     /// 下行累计字节
     pub download: u64,
+    /// 本机来源（`地址:端口`）
+    pub source: String,
+    /// 建立时间（Unix 毫秒）
+    pub started: i64,
 }
 use crate::error::{CmdResult, CommandError};
+
+/// 等待核心转发的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forwarding {
+    /// 已开始转发
+    Ready,
+    /// 到了上限仍未开始
+    Late,
+    /// 用户取消了连接
+    Cancelled,
+}
 
 /// mihomo 控制 API。
 #[derive(Clone)]
@@ -38,6 +53,7 @@ pub struct MihomoApi {
     port: u16,
     secret: String,
     client: reqwest::Client,
+    timeout: Duration,
 }
 
 #[derive(serde::Deserialize)]
@@ -56,7 +72,6 @@ impl MihomoApi {
     /// 创建客户端（自动绕过系统代理，避免自环）。
     pub fn new(port: u16, secret: String) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
             .no_proxy()
             .build()
             .unwrap_or_default();
@@ -64,6 +79,7 @@ impl MihomoApi {
             port,
             secret,
             client,
+            timeout: Duration::from_secs(10),
         }
     }
 
@@ -72,11 +88,29 @@ impl MihomoApi {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.client.request(method, self.url(path));
-        if !self.secret.is_empty() {
-            builder = builder.bearer_auth(&self.secret);
+        self.authorized(method, path).timeout(self.timeout)
+    }
+
+    fn authorized(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let builder = self.client.request(method, self.url(path));
+        if self.secret.is_empty() {
+            builder
+        } else {
+            builder.bearer_auth(&self.secret)
         }
-        builder
+    }
+
+    /// 打开持续推送的接口。总时限会掐断正文，这里不能设。
+    async fn subscribe(&self, path: &str) -> CmdResult<JsonLines> {
+        let response = self
+            .authorized(reqwest::Method::GET, path)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(JsonLines {
+            response,
+            buffer: Vec::new(),
+        })
     }
 
     /// 读取全部活动连接（用于分流流量统计与 AI 平台识别）。
@@ -145,6 +179,12 @@ impl MihomoApi {
                     .get("download")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0),
+                source: format!("{}:{}", field("sourceIP"), field("sourcePort")),
+                started: item
+                    .get("start")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok())
+                    .map_or(0, |start| start.timestamp_millis()),
             });
         }
         Ok(result)
@@ -228,6 +268,42 @@ impl MihomoApi {
         })
         .await
         .is_ok()
+    }
+
+    /// 等核心开始转发。
+    ///
+    /// 首次下载规则集期间，核心已监听端口，但会断开所有连接（HTTP 代理回 502）。
+    /// 经代理访问它自己的控制接口，有应答才算开始转发。不带密钥，因此 401 也是应答。
+    pub async fn wait_forwarding(
+        &self,
+        mixed_port: u16,
+        limit: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Forwarding {
+        let client =
+            reqwest::Proxy::http(format!("http://127.0.0.1:{mixed_port}")).and_then(|proxy| {
+                reqwest::Client::builder()
+                    .proxy(proxy)
+                    .timeout(Duration::from_secs(2))
+                    .build()
+            });
+        let Ok(client) = client else {
+            return Forwarding::Late;
+        };
+        let deadline = Instant::now() + limit;
+        loop {
+            if cancelled() {
+                return Forwarding::Cancelled;
+            }
+            let reply = client.get(self.url("/version")).send().await;
+            if reply.is_ok_and(|reply| reply.status() != reqwest::StatusCode::BAD_GATEWAY) {
+                return Forwarding::Ready;
+            }
+            if Instant::now() >= deadline {
+                return Forwarding::Late;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// 热更新配置（PUT /configs?force=true）。
@@ -352,45 +428,63 @@ impl MihomoApi {
         Ok(groups)
     }
 
+    /// 订阅核心日志，直到某一行给出结果；与配置的日志级别无关。
+    pub async fn first_log<T>(&self, pick: impl Fn(&str) -> Option<T>) -> Option<T> {
+        #[derive(serde::Deserialize)]
+        struct Line {
+            payload: String,
+        }
+        let mut lines = self.subscribe("/logs?level=info").await.ok()?;
+        while let Some(line) = lines.next::<Line>().await {
+            if let Some(found) = pick(&line.payload) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     /// 订阅流量流（mihomo `/traffic`，每秒一条）。任务结束条件由调用方 abort。
     pub async fn stream_traffic(&self, sender: mpsc::Sender<(u64, u64)>) {
-        let response = match self.request(reqwest::Method::GET, "/traffic").send().await {
-            Ok(response) => response,
+        #[derive(serde::Deserialize)]
+        struct Speed {
+            #[serde(default)]
+            up: u64,
+            #[serde(default)]
+            down: u64,
+        }
+        let mut lines = match self.subscribe("/traffic").await {
+            Ok(lines) => lines,
             Err(err) => {
                 log::warn!("订阅流量失败: {err}");
                 return;
             }
         };
-        if !response.status().is_success() {
-            log::warn!("订阅流量失败：HTTP {}", response.status());
-            return;
+        while let Some(speed) = lines.next::<Speed>().await {
+            if sender.send((speed.up, speed.down)).await.is_err() {
+                return;
+            }
         }
-        let mut stream = response.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else { break };
-            buffer.extend_from_slice(&chunk);
-            while let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = buffer.drain(..=index).collect();
-                let line = String::from_utf8_lossy(&line);
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-                    let up = value
-                        .get("up")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let down = value
-                        .get("down")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    if sender.send((up, down)).await.is_err() {
-                        return;
-                    }
+    }
+}
+
+/// 每行一个 JSON 的持续响应。
+struct JsonLines {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl JsonLines {
+    /// 下一条；跳过解析不了的行，响应结束时为 `None`。
+    async fn next<T: serde::de::DeserializeOwned>(&mut self) -> Option<T> {
+        loop {
+            while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                if let Ok(value) = serde_json::from_slice(&line) {
+                    return Some(value);
                 }
             }
+            let chunk = self.response.chunk().await.ok()??;
+            self.buffer.extend_from_slice(&chunk);
         }
     }
 }
@@ -423,6 +517,7 @@ pub fn traffic_point(up: u64, down: u64, up_total: u64, down_total: u64) -> Traf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     async fn controller(
@@ -496,6 +591,157 @@ mod tests {
         let (api, server) = controller(&[("/configs", r#"{"mode":"rule"}"#)]).await;
         assert!(api.tun_active().await.is_err());
         server.await.unwrap();
+    }
+
+    /// 模拟混合端口：先按核心载入规则集时的行为回 502，再放行到控制接口。
+    async fn mixed_port(refusals: usize) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let mut request = String::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                    request.push('\n');
+                }
+                // 其他测试可能只连接端口探测，不发送 HTTP 请求。
+                if request.is_empty() {
+                    continue;
+                }
+                let status = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(request);
+                    if seen.len() > refusals {
+                        "401 Unauthorized"
+                    } else {
+                        "502 Bad Gateway"
+                    }
+                };
+                let reply =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        (port, requests)
+    }
+
+    /// 规则集下载完成前核心会断开所有连接，此时不能告诉用户已连接。
+    #[tokio::test]
+    async fn waits_until_the_core_forwards_connections() {
+        let api = MihomoApi::new(19097, "test-secret".into());
+        let (port, requests) = mixed_port(2).await;
+        let state = api
+            .wait_forwarding(port, Duration::from_secs(5), || false)
+            .await;
+        assert_eq!(state, Forwarding::Ready);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[0].starts_with("GET http://127.0.0.1:19097/version HTTP/1.1\n"),
+            "{}",
+            requests[0]
+        );
+        // 控制密钥不经过代理端口。
+        assert!(!requests[0].contains("test-secret"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_rule_set_does_not_block_connecting_forever() {
+        let api = MihomoApi::new(19097, String::new());
+        let (port, _requests) = mixed_port(usize::MAX).await;
+        let state = api
+            .wait_forwarding(port, Duration::from_millis(300), || false)
+            .await;
+        assert_eq!(state, Forwarding::Late);
+    }
+
+    #[tokio::test]
+    async fn canceling_stops_the_wait() {
+        let api = MihomoApi::new(19097, String::new());
+        let (port, requests) = mixed_port(usize::MAX).await;
+        let seen = Arc::clone(&requests);
+        let started = Instant::now();
+        let state = api
+            .wait_forwarding(port, Duration::from_secs(10), move || {
+                seen.lock().unwrap().len() >= 2
+            })
+            .await;
+        assert_eq!(state, Forwarding::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// 流量每秒推送一条，直到核心停止；不能套用普通请求的总时限。
+    #[tokio::test]
+    async fn traffic_keeps_flowing_past_the_request_timeout() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let api = MihomoApi {
+            timeout: Duration::from_millis(300),
+            ..MihomoApi::new(listener.local_addr().unwrap().port(), String::new())
+        };
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                if lines.next_line().await.ok().flatten().as_deref()
+                    != Some("GET /traffic HTTP/1.1")
+                {
+                    continue;
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                while stream.write_all(b"{\"up\":1,\"down\":2}\n").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        });
+        let (sender, mut receiver) = mpsc::channel(32);
+        tokio::spawn(async move { api.stream_traffic(sender).await });
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(900) {
+            assert_eq!(
+                receiver.recv().await,
+                Some((1, 2)),
+                "流量在 {:?} 后中断",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_requests_still_time_out() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let api = MihomoApi {
+            timeout: Duration::from_millis(300),
+            ..MihomoApi::new(listener.local_addr().unwrap().port(), String::new())
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(3), api.version()).await;
+        assert!(answer.expect("请求没有时限").is_err());
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn connections_carry_source_and_start() {
+        let (api, server) = controller(&[(
+            "/connections",
+            r#"{"connections":[{"id":"1","metadata":{"network":"tcp","type":"HTTPS","sourceIP":"127.0.0.1","sourcePort":"62619","destinationIP":"","destinationPort":"443","host":"set.example.com","process":""},"upload":1,"download":2,"start":"2026-12-25T23:43:02.090214+08:00","chains":["DIRECT","🐟 漏网之鱼"],"rule":"RuleSet","rulePayload":"Inline"}]}"#,
+        )])
+        .await;
+        let connections = api.connections().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(connections[0].source, "127.0.0.1:62619");
+        assert_eq!(connections[0].started, 1_798_213_382_090);
     }
 
     #[test]

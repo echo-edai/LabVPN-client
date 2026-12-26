@@ -136,6 +136,8 @@ impl AppState {
         if let Ok(mut guard) = self.config.write() {
             *guard = config;
         }
+        // 语言和校内 VPN 开关会显示在托盘上。
+        crate::tray::refresh(&self.app);
         Ok(())
     }
 

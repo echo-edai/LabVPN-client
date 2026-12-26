@@ -56,10 +56,7 @@ pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
         return Err(err);
     }
     if state.disconnect_epoch.load(Ordering::Acquire) != epoch_before {
-        return Err(CommandError::new(
-            "lifecycle",
-            "连接已取消 / Connection cancelled",
-        ));
+        return Err(CommandError::cancelled());
     }
     state.vpn.allow_sign_in();
     let result = connect_locked(state, true, epoch_before).await;
@@ -76,6 +73,18 @@ pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
 }
 
 async fn connect_locked(
+    state: &AppState,
+    interactive: bool,
+    expected_epoch: u64,
+) -> CmdResult<ConnectResult> {
+    let result = connect_steps(state, interactive, expected_epoch).await;
+    if result.is_err() {
+        state.engine.stop_connecting().await;
+    }
+    result
+}
+
+async fn connect_steps(
     state: &AppState,
     interactive: bool,
     expected_epoch: u64,
@@ -142,6 +151,7 @@ async fn connect_locked(
             CommandError::new("config", "配置不完整，无法连接").with_detail(errors.join("；"))
         );
     }
+    state.engine.begin_connecting().await;
 
     let mut warnings: Vec<String> = Vec::new();
 
@@ -237,10 +247,7 @@ async fn connect_locked(
         || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
     {
         let _ = state.vpn.stop(&config.campus_vpn).await;
-        return Err(CommandError::new(
-            "lifecycle",
-            "连接已取消 / Connection cancelled",
-        ));
+        return Err(CommandError::cancelled());
     }
     let mut built = build_runtime(state, &config, on_campus, mode == EngineMode::Tun).await?;
     built.context.vpn_running = matches!(vpn_status.state.as_str(), "running" | "reusing");
@@ -273,8 +280,14 @@ async fn connect_locked(
         controller_port: config.engine.controller_port,
         mixed_port: config.engine.mixed_port,
         assets: built.assets,
+        epoch: expected_epoch,
     };
-    state.engine.start(request).await?;
+    let started = state.engine.start(request).await?;
+    for warning in started.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     if !config.ui.setup_completed {
         let mut updated = config.clone();
         updated.ui.setup_completed = true;
@@ -402,10 +415,7 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
     if state.exiting.load(Ordering::Acquire)
         || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
     {
-        return Err(CommandError::new(
-            "lifecycle",
-            "连接已取消 / Connection cancelled",
-        ));
+        return Err(CommandError::cancelled());
     }
     let running = state.engine.is_running().await;
     if running {
@@ -427,10 +437,7 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
                     state.connection_requested.store(false, Ordering::Release);
                     stop_core(state).await;
                     state.vpn.stop(&state.config_snapshot().campus_vpn).await;
-                    return Err(CommandError::new(
-                        "lifecycle",
-                        "连接已取消 / Connection cancelled",
-                    ));
+                    return Err(CommandError::cancelled());
                 }
                 Ok(Some(result))
             }

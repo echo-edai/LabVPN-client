@@ -21,12 +21,17 @@ fn outcome(result: orchestrator::ConnectResult, campus: Option<CampusStatus>) ->
     }
 }
 
+/// 连接并汇总结果，界面和托盘共用。
+pub(crate) async fn connect_outcome(state: &AppState) -> CmdResult<ConnectOutcome> {
+    let result = orchestrator::connect(state).await?;
+    let campus = campus::current(state).await;
+    Ok(outcome(result, Some(campus)))
+}
+
 /// 连接（完整编排）。
 #[tauri::command]
 pub async fn start_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
-    let result = orchestrator::connect(state.inner()).await?;
-    let campus = campus::current(state.inner()).await;
-    Ok(outcome(result, Some(campus)))
+    connect_outcome(state.inner()).await
 }
 
 /// 断开连接。

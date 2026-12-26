@@ -25,6 +25,11 @@ impl CommandError {
         }
     }
 
+    /// 用户断开或退出，正在进行的连接不再继续。
+    pub fn cancelled() -> Self {
+        Self::new("lifecycle", "连接已取消 / Connection cancelled")
+    }
+
     /// 追加详细上下文。
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());

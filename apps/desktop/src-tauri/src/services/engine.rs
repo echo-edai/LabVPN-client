@@ -1,6 +1,7 @@
 //! 代理引擎生命周期管理（直接子进程 / 特权 helper 两种模式）。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,8 @@ use crate::error::{CmdResult, CommandError};
 use crate::events;
 use crate::services::helper;
 use crate::services::logs::LogStore;
-use crate::services::mihomo_api::{traffic_point, MihomoApi};
+use crate::services::mihomo_api::{traffic_point, Forwarding, MihomoApi};
+use crate::state::AppState;
 
 /// 引擎运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +69,8 @@ pub struct StartRequest {
     pub mixed_port: u16,
     /// 附加资源（相对路径 -> 内容：订阅缓存、SSH 私钥）
     pub assets: Vec<(String, String)>,
+    /// 连接开始时的断开代际；变化说明用户已取消
+    pub epoch: u64,
 }
 
 struct Inner {
@@ -510,6 +514,35 @@ impl EngineManager {
         self.logs
             .info("engine", "敏感配置已从磁盘清理（仅保留在内存中）");
 
+        // 首次连接要下载规则集，核心在此期间会断开所有连接；等它开始转发再报告已连接。
+        let waiting = Instant::now();
+        let cancelled = || {
+            let state = self.app.state::<AppState>();
+            state.disconnect_epoch.load(Ordering::Acquire) != request.epoch
+        };
+        match api
+            .wait_forwarding(request.mixed_port, FORWARDING_TIMEOUT, cancelled)
+            .await
+        {
+            Forwarding::Ready => {
+                let waited = waiting.elapsed();
+                if waited > Duration::from_secs(1) {
+                    self.logs.info(
+                        "core",
+                        format!("规则集载入用时 {:.1} 秒", waited.as_secs_f32()),
+                    );
+                }
+            }
+            Forwarding::Late => {
+                self.logs.warn("core", RULES_LATE);
+                inner.status.warnings.push(RULES_LATE.to_string());
+            }
+            Forwarding::Cancelled => {
+                let _ = self.cleanup_locked(&mut inner).await;
+                return Err(CommandError::cancelled());
+            }
+        }
+
         let app = self.app.clone();
         let api_for_stream = api.clone();
         inner.traffic_task = Some(tokio::spawn(async move {
@@ -545,6 +578,22 @@ impl EngineManager {
         self.emit_status(&inner.status);
         self.logs.info("engine", "引擎已启动");
         Ok(inner.status.clone())
+    }
+
+    /// 连接流程开始，先于核心启动通知界面和托盘。
+    pub async fn begin_connecting(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.status.begin_connecting() {
+            self.emit_status(&inner.status);
+        }
+    }
+
+    /// 连接流程没有走到启动核心就失败或取消。
+    pub async fn stop_connecting(&self) {
+        let mut inner = self.inner.lock().await;
+        if inner.status.stop_connecting() {
+            self.emit_status(&inner.status);
+        }
     }
 
     /// 停止引擎。
@@ -624,7 +673,9 @@ impl EngineManager {
             .api()
             .await
             .ok_or_else(|| CommandError::new("engine", "引擎未运行，无法切换代理组"))?;
-        api.select_proxy(group, name).await
+        api.select_proxy(group, name).await?;
+        events::emit(&self.app, events::PROXY_SELECTED, ());
+        Ok(())
     }
 
     /// 读取代理组。
@@ -649,6 +700,15 @@ impl EngineManager {
     /// 当前 API 客户端。
     pub async fn api(&self) -> Option<MihomoApi> {
         self.inner.lock().await.api.clone()
+    }
+
+    /// 核心正在转发时的控制接口与混合端口。
+    pub async fn forwarding(&self) -> Option<(MihomoApi, u16)> {
+        let inner = self.inner.lock().await;
+        if !inner.status.running || inner.status.state != "running" {
+            return None;
+        }
+        Some((inner.api.clone()?, inner.status.mixed_port))
     }
 
     /// 核验当前已保存档案是否与本次核心会话一致。
@@ -788,6 +848,10 @@ impl EngineManager {
         events::emit(&self.app, events::ENGINE_STATUS, status.clone());
     }
 }
+
+/// 等待规则集下载的上限。镜像太慢时照常进入已连接，由提示说明原因。
+const FORWARDING_TIMEOUT: Duration = Duration::from_secs(20);
+const RULES_LATE: &str = "规则集或订阅下载较慢，核心尚未就绪，暂时打不开网页；下载完成后自动恢复 / Rule sets or the subscription are still downloading; connections will work once they finish";
 
 /// TUN 就绪上限：Windows 首次创建网卡要装驱动，Wintun 自身最长等 15 秒。
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(20);

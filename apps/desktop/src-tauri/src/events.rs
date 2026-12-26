@@ -15,6 +15,15 @@ pub const VPN_AUTH_DONE: &str = "vpn://auth-done";
 pub const CAMPUS_STATUS: &str = "campus://status";
 /// 实时流量
 pub const TRAFFIC: &str = "traffic://update";
+/// 代理组选中项变化
+pub const PROXY_SELECTED: &str = "proxy://selected";
+/// 从托盘连接成功，附带连接结果
+pub const TRAY_CONNECTED: &str = "tray://connected";
+/// 从托盘发起的操作失败，附带错误
+pub const TRAY_FAILED: &str = "tray://failed";
+/// 主窗口打开设置页
+pub const NAVIGATE_SETTINGS: &str = "navigate://settings";
+
 /// 发送事件（失败仅记录日志，不影响主流程）。
 pub fn emit<T: Serialize + Clone>(app: &AppHandle, event: &str, payload: T) {
     if let Err(err) = app.emit(event, payload) {

@@ -509,6 +509,28 @@ export interface DiagnosticsResult {
   rule: string;
   outbound: string;
   notes: string[];
+  /** 测试连接的实际结果；未连接或没有得到结果时为 null */
+  live: LiveRoute | null;
+}
+
+/** 核心对一条连接的实际分流结果。 */
+export interface LiveRoute {
+  /** 命中的规则；预设不使用规则时为空 */
+  rule: string;
+  /** 从规则指向的代理组到实际出口 */
+  chain: string[];
+  /** 目标没连上的原因 */
+  error: string | null;
+}
+
+/** 实时命中表的一行：目标、规则和走向都相同的连接合并计数。 */
+export interface LiveHit {
+  target: string;
+  rule: string;
+  chain: string[];
+  connections: number;
+  upload: number;
+  download: number;
 }
 
 export interface RuleValidation {

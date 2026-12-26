@@ -18,6 +18,7 @@ import type {
   EngineStatus,
   ExistingVpn,
   ImportedRulesStatus,
+  LiveHit,
   LogEntry,
   OperationResult,
   PresetInfo,
@@ -98,6 +99,7 @@ export const api = {
   importedRulesStatus: () => call<ImportedRulesStatus>("imported_rules_status"),
   validateRules: (rules: string[]) => call<RuleValidation>("validate_rules", { rules }),
   diagnoseTarget: (input: string) => call<DiagnosticsResult>("diagnose_target", { input }),
+  liveHits: () => call<LiveHit[]>("live_hits"),
 
   // 连接
   startEngine: () => call<ConnectOutcome>("start_engine"),

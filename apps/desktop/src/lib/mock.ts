@@ -22,6 +22,8 @@ import type {
   EngineStatus,
   ExistingVpn,
   ImportedRulesStatus,
+  LiveHit,
+  LiveRoute,
   LogEntry,
   OperationResult,
   PresetInfo,
@@ -40,6 +42,30 @@ import type {
   UpdateInfo,
   ValidationIssue,
 } from "@/lib/types";
+
+/** 实时命中示例，覆盖每一种走向。 */
+const liveHits: LiveHit[] = [
+  { target: "www.fudan.edu.cn", rule: "RULE-SET,FDUDomain", chain: [GROUP.campus, GROUP.fdu], connections: 3, upload: 18_420, download: 962_300 },
+  { target: "10.134.140.20", rule: "RULE-SET,FDUIP", chain: [GROUP.campus, GROUP.fdu], connections: 1, upload: 5_210, download: 41_800 },
+  { target: "api.anthropic.com", rule: "RULE-SET,ProxyServices", chain: [GROUP.proxy, GROUP.auto, "日本 01"], connections: 2, upload: 84_100, download: 1_310_000 },
+  { target: "www.bilibili.com", rule: "RULE-SET,ChinaDomainFallback", chain: ["DIRECT"], connections: 6, upload: 32_000, download: 18_400_000 },
+  { target: "git.internal.example.com", rule: "DOMAIN-SUFFIX,git.internal.example.com", chain: [GROUP.ssh, "🖥 SSH-203.0.113.9"], connections: 1, upload: 2_900, download: 7_600 },
+  { target: "news.example.org", rule: "MATCH", chain: [GROUP.final, GROUP.proxy, GROUP.auto, "日本 01"], connections: 1, upload: 1_100, download: 52_000 },
+];
+
+/** 诊断示例：www.example.org 的实际走向与离线推算不同，10.x 连不上。 */
+function liveRouteOf(host: string, rule: string, outbound: string): LiveRoute {
+  if (host === "www.example.org") return { rule: "RULE-SET,MetaCn", chain: ["DIRECT"], error: null };
+  const text = rule.replace(/ \(.*\)$/, "").split(",").slice(0, rule.startsWith("MATCH") ? 1 : 2).join(",");
+  if (host.startsWith("10.")) return { rule: text, chain: [outbound], error: "dial tcp 10.1.2.3:443: i/o timeout" };
+  const exit: Record<string, string[]> = {
+    [GROUP.campus]: [GROUP.campus, GROUP.fdu],
+    [GROUP.proxy]: [GROUP.proxy, GROUP.auto, "日本 01"],
+    [GROUP.final]: [GROUP.final, GROUP.proxy, GROUP.auto, "日本 01"],
+    [GROUP.ssh]: [GROUP.ssh, "🖥 SSH-203.0.113.9"],
+  };
+  return { rule: text, chain: exit[outbound] ?? [outbound], error: null };
+}
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -788,8 +814,11 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         rule: matched,
         outbound,
         notes,
+        live: engine.running ? liveRouteOf(lower, matched, outbound) : null,
       } satisfies DiagnosticsResult;
     }
+    case "live_hits":
+      return engine.running ? liveHits : [];
     case "start_engine": {
       runningRouting = config.routing;
       engine = {

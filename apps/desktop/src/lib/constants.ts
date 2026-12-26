@@ -44,6 +44,9 @@ export const EVENTS = {
   vpnAuthDone: "vpn://auth-done",
   campusStatus: "campus://status",
   traffic: "traffic://update",
+  proxySelected: "proxy://selected",
+  trayConnected: "tray://connected",
+  trayFailed: "tray://failed",
   navigateSettings: "navigate://settings",
 } as const;
 
