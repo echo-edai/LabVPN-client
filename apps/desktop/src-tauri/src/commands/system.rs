@@ -28,6 +28,7 @@ pub async fn get_snapshot(state: State<'_, AppState>) -> CmdResult<AppSnapshot> 
         config: state.config_envelope(),
         engine,
         vpn: vpn_status,
+        tongji: crate::services::dual::status(&state, &config).await,
         campus: campus_status,
         subscription: subscription_info,
         core,
@@ -89,6 +90,21 @@ async fn system_info(state: &AppState) -> SystemInfo {
         ));
     }
 
+    if config.dual_campus()
+        && config.tongji_vpn.managed
+        && platform::port_in_use(config.tongji_vpn.socks_port)
+        && state
+            .tongji
+            .status(&config.tongji_vpn.connection())
+            .await
+            .pid
+            .is_none()
+    {
+        port_conflicts.push(format!(
+            "同济 VPN 端口 127.0.0.1:{} 已被占用 / Tongji VPN port is in use",
+            config.tongji_vpn.socks_port
+        ));
+    }
     SystemInfo {
         proxy_warnings: platform::proxy_warnings(),
         os: std::env::consts::OS.to_string(),

@@ -86,6 +86,7 @@ pub fn envelope(paths: &AppPaths, config: &AppConfig, secrets: &SecretStore) -> 
         secrets_present.insert(key.clone(), secrets.contains(&key));
     }
     ConfigEnvelope {
+        fudan_defaults: CampusVpnConfig::default(),
         config: config.clone(),
         secrets_present,
         validation: config.validate(),

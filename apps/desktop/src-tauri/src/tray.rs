@@ -66,9 +66,23 @@ enum CampusNow {
     SigningIn,
     Ready,
     Failed,
+    DualReady,
+    DualPartial,
 }
 
 impl CampusNow {
+    /// 分别汇总两条出口，复旦在校内直连也属于可用。
+    fn with_tongji(self, tongji: Self) -> Self {
+        use CampusNow::*;
+        match (self, tongji) {
+            (SigningIn, _) | (_, SigningIn) => SigningIn,
+            (Ready | NotNeeded, Ready) => DualReady,
+            (Ready | NotNeeded, _) | (_, Ready) => DualPartial,
+            (Failed, _) | (_, Failed) => Failed,
+            _ => Stopped,
+        }
+    }
+
     /// `skipped` 表示当前在校内，按设置跳过 VPN。
     fn new(enabled: bool, state: &str, skipped: bool) -> Self {
         match state {
@@ -154,6 +168,8 @@ fn view(language: Language, now: &Now) -> View {
         CampusNow::SigningIn => text("校内 VPN：正在登录…", "Campus VPN: signing in…"),
         CampusNow::Ready => text("校内 VPN：已连接", "Campus VPN: connected"),
         CampusNow::Failed => text("校内 VPN：异常", "Campus VPN: error"),
+        CampusNow::DualReady => text("复旦与同济均可用", "Fudan and Tongji ready"),
+        CampusNow::DualPartial => text("双校 VPN 仅一校可用", "Only one campus ready"),
     };
     let toggle = if engine.running {
         text("断开", "Disconnect")
@@ -185,7 +201,11 @@ fn group_views(language: Language, groups: &[ProxyGroupInfo]) -> Vec<GroupView> 
     let mut shown: Vec<&ProxyGroupInfo> = groups
         .iter()
         .filter(|group| {
-            group.kind == "Selector" && group.name != "GLOBAL" && group.name != names::GROUP_CAMPUS
+            group.kind == "Selector"
+                && !matches!(
+                    group.name.as_str(),
+                    "GLOBAL" | names::GROUP_CAMPUS | names::GROUP_TONGJI
+                )
         })
         .collect();
     shown.sort_by_key(|group| {
@@ -484,7 +504,11 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             refresh(&handle);
         }
     });
-    for event in [events::CAMPUS_STATUS, events::PROXY_SELECTED] {
+    for event in [
+        events::CAMPUS_STATUS,
+        events::PROXY_SELECTED,
+        events::TONGJI_STATUS,
+    ] {
         let handle = app.clone();
         app.listen_any(event, move |_| refresh(&handle));
     }
@@ -516,6 +540,11 @@ async fn follow(app: AppHandle) {
             &app.state::<Tray>().vpn().state,
             on_campus && config.campus_vpn.skip_when_on_campus,
         );
+        let campus = if let Some(tongji) = crate::services::dual::status(&state, &config).await {
+            campus.with_tongji(CampusNow::new(true, &tongji.state, false))
+        } else {
+            campus
+        };
         let groups = if engine.running {
             state.engine.proxy_groups().await.unwrap_or_default()
         } else {
@@ -569,7 +598,12 @@ async fn toggle(app: AppHandle) {
     match connect_outcome(state.inner()).await {
         Ok(outcome) => {
             // 校内 VPN 失败不会中断连接，但用户要能看到原因。
-            if outcome.vpn.enabled && outcome.vpn.state == "error" {
+            if (outcome.vpn.enabled && outcome.vpn.state == "error")
+                || outcome
+                    .tongji
+                    .as_ref()
+                    .is_some_and(|vpn| vpn.state == "error")
+            {
                 crate::show_main_window(&app);
             }
             events::emit(&app, events::TRAY_CONNECTED, outcome);
@@ -679,6 +713,16 @@ mod tests {
         let shown = view(Language::ZhCn, &now(unconfirmed, CampusNow::Off));
         assert_eq!(shown.status, "连接异常");
         assert_eq!(shown.toggle, "断开");
+    }
+
+    #[test]
+    fn reports_both_campus_states() {
+        use CampusNow::*;
+        assert_eq!(NotNeeded.with_tongji(Ready), DualReady);
+        assert_eq!(Ready.with_tongji(Failed), DualPartial);
+        assert_eq!(Failed.with_tongji(Ready), DualPartial);
+        assert_eq!(Failed.with_tongji(Failed), Failed);
+        assert_eq!(Ready.with_tongji(SigningIn), SigningIn);
     }
 
     #[test]

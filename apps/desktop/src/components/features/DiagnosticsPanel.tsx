@@ -8,7 +8,7 @@ import type { DiagnosticsResult } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 
 export function outboundTone(outbound: string): Tone {
-  if (outbound === GROUP.campus) return "info";
+  if (outbound === GROUP.campus || outbound === GROUP.tongji) return "info";
   if (outbound === GROUP.proxy) return "brand";
   if (outbound === GROUP.ssh) return "warn";
   if (outbound === GROUP.adblock) return "err";

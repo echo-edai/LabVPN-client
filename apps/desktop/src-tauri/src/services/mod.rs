@@ -3,6 +3,7 @@
 pub mod campus;
 pub mod config;
 pub mod core_bin;
+pub(crate) mod dual;
 pub mod engine;
 pub mod environment;
 pub mod helper;

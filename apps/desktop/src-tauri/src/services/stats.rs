@@ -146,7 +146,11 @@ fn classify(chains: &[String]) -> Category {
     let has = |name: &str| chains.iter().any(|chain| chain == name);
     if final_node(chains) == Some(names::DIRECT) {
         Category::Direct
-    } else if has(names::GROUP_CAMPUS) || has(names::PROXY_FDU) {
+    } else if has(names::GROUP_CAMPUS)
+        || has(names::PROXY_FDU)
+        || has(names::GROUP_TONGJI)
+        || has(names::PROXY_TONGJI)
+    {
         Category::School
     } else if has(names::GROUP_SSH) {
         Category::Ssh

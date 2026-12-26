@@ -565,6 +565,7 @@ struct Inner {
 /// 校内 VPN 管理器。
 pub struct VpnManager {
     app: AppHandle,
+    status_event: &'static str,
     logs: Arc<LogStore>,
     inner: Mutex<Inner>,
     restart_guard: Mutex<RestartGuard>,
@@ -580,11 +581,12 @@ pub struct VpnManager {
 
 impl VpnManager {
     /// 创建管理器。
-    pub fn new(app: AppHandle, logs: Arc<LogStore>) -> Self {
+    pub fn new(app: AppHandle, logs: Arc<LogStore>, status_event: &'static str) -> Self {
         let (cancel_seq, _) = watch::channel(0u64);
         Self {
             app,
             logs,
+            status_event,
             restart_guard: Mutex::new(RestartGuard::default()),
             auth: AuthUi::default(),
             hold: SignInHold::default(),
@@ -1079,6 +1081,12 @@ impl VpnManager {
             .unwrap_or_default()
     }
 
+    /// 判断切换配置前是否需要回收此连接。
+    pub(super) async fn active(&self) -> bool {
+        let inner = self.inner.lock().await;
+        inner.child.is_some() || inner.state != "stopped"
+    }
+
     /// 停止校内 VPN。
     pub async fn stop(&self, config: &CampusVpnConfig) -> VpnStatus {
         self.cancel_inflight();
@@ -1480,7 +1488,7 @@ impl VpnManager {
     }
 
     fn emit(&self, config: &CampusVpnConfig, inner: &Inner) {
-        events::emit(&self.app, events::VPN_STATUS, self.snapshot(config, inner));
+        events::emit(&self.app, self.status_event, self.snapshot(config, inner));
     }
 }
 
@@ -2364,36 +2372,85 @@ pub fn spawn_health_monitor(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             let state = app.state::<AppState>();
-            let _ =
-                tokio::time::timeout(Duration::from_secs(15), state.vpn.exited.notified()).await;
+            tokio::select! {
+                _ = state.vpn.exited.notified() => {},
+                _ = state.tongji.exited.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {},
+            }
             let Some(_operation) = state.background_turn().await else {
                 continue;
             };
             let config = state.config_snapshot();
-            if !config.campus_vpn.enabled || !config.campus_vpn.managed {
-                continue;
+            if config.campus_vpn.enabled {
+                let primary = monitor_one(&state, &config, false);
+                let second = monitor_one(&state, &config, true);
+                tokio::join!(primary, second);
             }
-            let status = state.vpn.status(&config.campus_vpn).await;
-            if state.vpn.ended.swap(false, Ordering::AcqRel) && status.state == "error" {
-                // 与连接时登录失败的处理一致，公网能打开的学校网站不受影响。
-                match state.engine.apply_campus_target(true).await {
-                    Ok(()) => state.logs.info(
-                        "vpn",
-                        "校内 VPN 已断开，校内域名改走直连，重新连接后恢复 / Campus VPN ended; campus domains go direct until you reconnect",
-                    ),
-                    Err(err) => state.logs.warn(
-                        "vpn",
-                        format!("校内组切换失败 / Campus route switch failed: {err}"),
-                    ),
-                }
-            }
-            state.vpn.tcp_keepalive_tick().await;
-            let _ = state
-                .vpn
-                .auto_restart_if_needed(&config.campus_vpn, &state.secrets, &state.paths)
-                .await;
         }
     });
+}
+
+/// 一条连接失败时只调整自己的组，另一条连接和核心保持运行。
+async fn monitor_one(state: &AppState, config: &AppConfig, second: bool) {
+    if second && !config.dual_campus() {
+        return;
+    }
+    let tongji = config.tongji_vpn.connection();
+    let (manager, profile, paths) = if second {
+        (&state.tongji, &tongji, &state.tongji_paths)
+    } else {
+        (&state.vpn, &config.campus_vpn, &state.paths)
+    };
+    // 等待用户应用设置，禁止看门狗提前用新端口或账号接管旧规则。
+    if manager.configuration_changed(profile).await {
+        return;
+    }
+    let before = manager.status(profile).await;
+    let ended = manager.ended.swap(false, Ordering::AcqRel);
+    if !second
+        && config.dual_campus()
+        && profile.auto_detect_campus
+        && profile.skip_when_on_campus
+        && state.last_campus().await.is_some_and(|s| s.on_campus)
+    {
+        return;
+    }
+    if profile.managed {
+        manager.tcp_keepalive_tick().await;
+        let restarted = manager
+            .auto_restart_if_needed(profile, &state.secrets, paths)
+            .await;
+        let after = manager.status(profile).await;
+        if !restarted && !ended && before.state == after.state {
+            return;
+        }
+        if !restarted && after.state != "error" {
+            return;
+        }
+    } else if config.dual_campus() && matches!(before.state.as_str(), "reusing" | "error") {
+        // 复用端口只做 SOCKS 握手，不访问校内地址。
+        let online = check_socks5(profile.socks_port).await.is_ok();
+        if online == super::dual::ready(&before) {
+            return;
+        }
+        let _ = manager.start(profile, &state.secrets, paths, false).await;
+    } else {
+        return;
+    }
+    let online = super::dual::ready(&manager.status(profile).await);
+    let result = if second {
+        super::dual::select_tongji(state, online).await
+    } else if online {
+        state.engine.apply_campus_target(false).await
+    } else {
+        super::dual::unavailable(state, config).await
+    };
+    if let Err(err) = result {
+        state.logs.warn(
+            "vpn",
+            format!("校内组切换失败 / Campus route switch failed: {err}"),
+        );
+    }
 }
 
 #[cfg(test)]

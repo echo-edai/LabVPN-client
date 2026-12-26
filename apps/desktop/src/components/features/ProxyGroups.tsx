@@ -7,6 +7,7 @@ import { useAppStore } from "@/stores/app";
 
 /** 自动策略说明：让用户理解每个组的用途与是否自动切换。 */
 function groupHint(name: string, t: (key: MessageKey) => string): string | undefined {
+  if (name === GROUP.tongji) return t("dual.tongji");
   if (name === GROUP.campus) return t("proxyGroup.hintCampus");
   if (name === GROUP.proxy) return t("proxyGroup.hintProxy");
   if (name === GROUP.auto) return t("proxyGroup.hintAuto");
@@ -47,6 +48,7 @@ export function ProxyGroups({ limit }: { limit?: number }) {
         <div className="space-y-2">
           {visible.map((group) => {
             const hint = groupHint(group.name, t);
+            const campus = group.name === GROUP.campus || group.name === GROUP.tongji;
             return (
               <div
                 key={group.name}
@@ -62,13 +64,13 @@ export function ProxyGroups({ limit }: { limit?: number }) {
                   <div className="mt-0.5 truncate text-[11px] text-ink-muted">
                     {hint ?? group.now ?? "—"}
                   </div>
-                  {group.name === GROUP.campus ? (
+                  {campus ? (
                     <div className="mt-0.5 truncate text-[10.5px] text-ink-muted">
                       {t("proxyGroup.currentOutlet", { name: group.now ?? "—" })}
                     </div>
                   ) : null}
                 </div>
-                {group.name === GROUP.campus ? (
+                {campus ? (
                   <Badge tone="ok" className="shrink-0">{t("proxyGroup.autoBadge")}</Badge>
                 ) : group.kind === "Selector" ? (
                   <select

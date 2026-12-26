@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { CampusAdvancedCard } from "@/components/features/CampusAdvancedCard";
+import { DualCampusCard } from "@/components/features/DualCampusCard";
 import { ConfigTabs } from "@/components/features/ConfigTabs";
 import { CampusCard } from "@/components/features/StatusCards";
 import { PageHeader } from "@/components/layout/PageHeader";
@@ -254,7 +255,8 @@ export function SetupCampusVpn() {
     return ok;
   };
 
-  if (!draft) return null;
+  if (!draft || !config) return null;
+  const dual = config.tongjiVpn.enabled && config.campusVpn.enabled;
   const atrust = draft.protocol === "atrust";
   const motionpro = draft.protocol === "motionpro";
   const easyconnect = draft.protocol === "easyconnect";
@@ -360,8 +362,21 @@ export function SetupCampusVpn() {
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
         <div className="space-y-5 xl:col-span-2">
+          {school !== "other" && school === schoolOf(config.campusVpn.server) ? (
+            <DualCampusCard
+              key={school + String(config.tongjiVpn.enabled) + String(config.campusVpn.enabled)}
+              config={config}
+              onSwitch={() => {
+                dirtyRef.current = false;
+                setTestResult(null);
+                setDetected(null);
+                const latest = useAppStore.getState().config;
+                if (latest) setDraft(draftFromConfig(latest));
+              }}
+            />
+          ) : null}
           <Card>
-            <CardHeader title={t("setupCampus.localSocks")} icon={<ServerCog size={15} />} />
+            <CardHeader title={t(dual ? "dual.fudan" : "setupCampus.localSocks")} icon={<ServerCog size={15} />} />
             <div className="grid grid-cols-1 items-end gap-4 sm:grid-cols-2">
               <Field label={t("setupCampus.socksPort")}>
                 <TextInput
@@ -392,6 +407,7 @@ export function SetupCampusVpn() {
               <Field label={t("setupCampus.school")} hint={t("setupCampus.schoolHint")}>
                 <Select
                   value={school}
+                  disabled={dual}
                   options={[
                     { value: "fudan", label: t("setupCampus.schoolFudan") },
                     { value: "tongji", label: t("setupCampus.schoolTongji") },
@@ -421,6 +437,7 @@ export function SetupCampusVpn() {
                   >
                     <TextInput
                       value={draft.server}
+                      readOnly={dual}
                       onChange={(event) => patchDraft({ server: event.target.value })}
                       onBlur={commitServer}
                       placeholder={gatewayOf(school, draft.protocol) || "vpn.example.edu.cn"}
@@ -518,7 +535,7 @@ export function SetupCampusVpn() {
           <Card>
             <CardHeader
               title={t("setupCampus.campusDetect")}
-              subtitle={t("setupCampus.campusDetectHint")}
+              subtitle={t(dual ? "dual.detection" : "setupCampus.campusDetectHint")}
               icon={<ScanSearch size={15} />}
               actions={
                 <Badge tone={draft.autoDetectCampus ? "ok" : "muted"} icon={<ScanSearch size={11} />}>
@@ -664,7 +681,7 @@ export function SetupCampusVpn() {
               }}
               icon={<ShieldCheck size={14} />}
             >
-              {t(!draft.managed ? "setupCampus.testSocks" : atrust ? "setupCampus.testAtrust" : "setupCampus.test")}
+              {t(dual ? "dual.testPrimary" : !draft.managed ? "setupCampus.testSocks" : atrust ? "setupCampus.testAtrust" : "setupCampus.test")}
             </Button>
           </div>
         </div>

@@ -31,6 +31,8 @@ pub struct PathsInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigEnvelope {
+    /// 从同济单校切换到双校时使用干净的复旦默认值。
+    pub fudan_defaults: labvpn_core::config::CampusVpnConfig,
     /// 配置
     pub config: AppConfig,
     /// 密钥键 -> 是否存在
@@ -386,6 +388,8 @@ pub struct ConnectOutcome {
     pub engine: EngineStatus,
     /// 校内 VPN 状态
     pub vpn: VpnStatus,
+    /// 第二条同济连接。
+    pub tongji: Option<VpnStatus>,
     /// 校园网检测
     pub campus: Option<CampusStatus>,
     /// 运行模式：tun / systemProxy
@@ -404,6 +408,8 @@ pub struct AppSnapshot {
     pub engine: EngineStatus,
     /// 校内 VPN
     pub vpn: VpnStatus,
+    /// 第二条同济连接。
+    pub tongji: Option<VpnStatus>,
     /// 校园网检测
     pub campus: Option<CampusStatus>,
     /// 订阅

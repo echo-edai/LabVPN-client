@@ -35,7 +35,13 @@ pub async fn vpn_status(state: State<'_, AppState>) -> CmdResult<VpnStatus> {
 
 /// 托管登录或已有 SOCKS5 端口测试。
 #[tauri::command]
-pub async fn test_vpn_connection(state: State<'_, AppState>) -> CmdResult<VpnTestResult> {
+pub async fn test_vpn_connection(
+    state: State<'_, AppState>,
+    tongji: Option<bool>,
+) -> CmdResult<VpnTestResult> {
+    if tongji == Some(true) {
+        return crate::services::dual::test(state.inner()).await;
+    }
     orchestrator::test_vpn(state.inner()).await
 }
 

@@ -142,7 +142,7 @@ export const api = {
   startVpn: () => call<VpnStatus>("start_vpn"),
   stopVpn: () => call<VpnStatus>("stop_vpn"),
   vpnStatus: () => call<VpnStatus>("vpn_status"),
-  testVpnConnection: () => call<VpnTestResult>("test_vpn_connection"),
+  testVpnConnection: (tongji = false) => call<VpnTestResult>("test_vpn_connection", { tongji }),
   clearVpnSession: () => call<ConfigEnvelope>("clear_vpn_session"),
   answerVpnAuth: (id: string, code: string | null) => call<void>("answer_vpn_auth", { id, code }),
   analyzeVpnLogs: () => call<VpnLogAnalysis>("analyze_vpn_logs"),

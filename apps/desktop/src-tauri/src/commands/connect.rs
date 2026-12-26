@@ -15,6 +15,7 @@ fn outcome(result: orchestrator::ConnectResult, campus: Option<CampusStatus>) ->
     ConnectOutcome {
         engine: result.engine,
         vpn: result.vpn,
+        tongji: result.tongji,
         campus,
         mode: result.mode,
         warnings: result.warnings,
@@ -44,6 +45,7 @@ pub async fn stop_engine(state: State<'_, AppState>) -> CmdResult<EngineStatus> 
 #[tauri::command]
 pub async fn restart_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
     state.vpn.allow_sign_in();
+    state.tongji.allow_sign_in();
     let result = match orchestrator::apply_config(state.inner()).await? {
         Some(result) => result,
         None => orchestrator::connect(state.inner()).await?,

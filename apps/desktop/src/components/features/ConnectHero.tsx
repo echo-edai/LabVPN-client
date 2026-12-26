@@ -13,6 +13,8 @@ export function ConnectHero() {
   const language = useAppStore((state) => state.language);
   const engine = useAppStore((state) => state.engine);
   const vpn = useAppStore((state) => state.vpn);
+  const tongji = useAppStore((state) => state.config?.tongjiVpn.enabled ? state.tongji : null);
+  const failed = [vpn, tongji].find((item) => item?.enabled && item.state === "error");
   const campus = useAppStore((state) => state.campus);
   const busy = useAppStore((state) => state.busy);
   const connect = useAppStore((state) => state.connect);
@@ -140,7 +142,7 @@ export function ConnectHero() {
               </ul>
             </div>
           ) : null}
-          {vpn?.enabled && vpn?.state === "error" && vpn?.lastError ? (
+          {failed?.lastError ? (
             <div
               role="alert"
               className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--err)]/30 bg-[var(--err)]/10 px-3 py-2.5 text-[11.5px] text-[var(--err)]"
@@ -149,7 +151,7 @@ export function ConnectHero() {
                 <AlertTriangle size={14} className="mt-0.5 shrink-0" />
                 <div className="min-w-0">
                   <div className="font-semibold">{t("dashboard.vpnErrorTitle")}</div>
-                  <div className="mt-0.5 break-words text-ink-soft">{vpn.lastError}</div>
+                  <div className="mt-0.5 break-words text-ink-soft">{failed === tongji ? `${t("dual.tongji")} · ` : ""}{failed.lastError}</div>
                 </div>
               </div>
               <Button size="sm" variant="secondary" onClick={() => navigate(ROUTES.setupCampus)}>

@@ -15,9 +15,10 @@ pub(super) async fn choose(
     controller: u16,
     campus_socks: Option<u16>,
     campus_forward: Option<u16>,
+    tongji_socks: Option<u16>,
     helper: bool,
 ) -> CmdResult<(u16, Vec<String>)> {
-    if campus_socks == Some(mixed) {
+    if campus_socks == Some(mixed) || tongji_socks == Some(mixed) {
         return Err(campus_port_conflict(mixed));
     }
     if campus_forward == Some(mixed) {
@@ -38,6 +39,7 @@ pub(super) async fn choose(
             mixed,
             campus_socks.unwrap_or(0),
             campus_forward.unwrap_or(0),
+            tongji_socks.unwrap_or(0),
         ],
         &mut warnings,
     )
@@ -152,7 +154,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let (controller, warnings) = choose(port, port, None, None, true).await.unwrap();
+        let (controller, warnings) = choose(port, port, None, None, None, true).await.unwrap();
         assert_ne!(port, controller, "同次连接的端口不能重复");
         assert_eq!(warnings.len(), 1);
         assert!(!warnings[0].contains("已被其他程序占用"));
@@ -178,7 +180,9 @@ mod tests {
     async fn busy_mixed_port_fails_without_switching_client_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let error = choose(port, port, None, None, true).await.unwrap_err();
+        let error = choose(port, port, None, None, None, true)
+            .await
+            .unwrap_err();
         assert!(error.message.contains(&format!("127.0.0.1:{port}")));
     }
 
@@ -188,16 +192,23 @@ mod tests {
         let mixed = mixed_listener.local_addr().unwrap().port();
         drop(mixed_listener);
         // 测试配置内保留的连续端口，不依赖系统按什么顺序分配临时端口。
-        let campus = if [18000, 18001].contains(&mixed) {
+        let campus = if [18000, 18001, 18002].contains(&mixed) {
             19000
         } else {
             18000
         };
-        let (controller, warnings) = choose(mixed, campus, Some(campus), Some(campus + 1), true)
-            .await
-            .unwrap();
+        let (controller, warnings) = choose(
+            mixed,
+            campus,
+            Some(campus),
+            Some(campus + 1),
+            Some(campus + 2),
+            true,
+        )
+        .await
+        .unwrap();
         assert_ne!(mixed, controller);
-        assert!(controller > campus + 1);
+        assert!(controller > campus + 2);
         assert_eq!(warnings.len(), 1);
     }
 

@@ -40,6 +40,12 @@ pub struct AppState {
     pub engine: EngineManager,
     /// 校内 VPN
     pub vpn: VpnManager,
+    /// 双校连接的进程、认证等待与心跳各自独立。
+    pub tongji: VpnManager,
+    /// 同济的配置文件和 PID 与主连接分目录保存。
+    pub tongji_paths: AppPaths,
+    /// 只在同济密码变化时重建第二条连接。
+    pub tongji_credentials_changed: AtomicBool,
     /// 串行执行连接事务，防止监控与用户操作互相拆除隧道。
     pub connection_operation: tokio::sync::Mutex<()>,
     /// 串行提交订阅缓存与配置，重载核心前释放。
@@ -84,7 +90,12 @@ impl AppState {
             config.engine.mixed_port,
             config.engine.controller_port,
         );
-        let vpn = VpnManager::new(app.clone(), Arc::clone(&logs));
+        let vpn = VpnManager::new(app.clone(), Arc::clone(&logs), crate::events::VPN_STATUS);
+        let tongji = VpnManager::new(app.clone(), Arc::clone(&logs), crate::events::TONGJI_STATUS);
+        let mut tongji_paths = paths.clone();
+        tongji_paths.vpn_dir = paths.vpn_dir.join("tongji");
+        std::fs::create_dir_all(&tongji_paths.vpn_dir)?;
+        crate::services::vpn::cleanup_stale_vpn(&tongji_paths.vpn_dir);
         let resolved = core_bin::resolve_core(app, &paths);
         let mut core_info = core_bin::core_info(&resolved);
         if let Some(path) = resolved.path.as_deref() {
@@ -110,6 +121,9 @@ impl AppState {
             logs,
             engine,
             vpn,
+            tongji,
+            tongji_paths,
+            tongji_credentials_changed: AtomicBool::new(false),
             connection_operation: tokio::sync::Mutex::new(()),
             subscription_operation: tokio::sync::Mutex::new(()),
             vpn_credentials_changed: AtomicBool::new(false),
@@ -159,7 +173,15 @@ impl AppState {
             let current = self.secrets.get(key).unwrap_or_default();
             relevant && current != *value
         });
+        let second_key = config.tongji_vpn.connection().password_key();
+        let second_changed = updates
+            .get(&second_key)
+            .is_some_and(|next| self.secrets.get(&second_key).unwrap_or_default() != *next);
         config_service::apply_secret_updates(&self.secrets, updates)?;
+        if second_changed {
+            self.tongji_credentials_changed
+                .store(true, Ordering::Release);
+        }
         if credentials_changed {
             self.vpn_credentials_changed.store(true, Ordering::Release);
         }

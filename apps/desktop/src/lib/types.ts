@@ -321,6 +321,13 @@ export interface AppConfig {
   version: number;
   subscription: SubscriptionConfig;
   campusVpn: CampusVpnConfig;
+  tongjiVpn: {
+    enabled: boolean;
+    managed: boolean;
+    username: string;
+    socksPort: number;
+    domains: string[];
+  };
   sshProxy: SshProxyConfig;
   nodeSelection: NodeSelectionConfig;
   analytics: AnalyticsConfig;
@@ -347,6 +354,7 @@ export interface PathsInfo {
 
 export interface ConfigEnvelope {
   config: AppConfig;
+  fudanDefaults: CampusVpnConfig;
   secretsPresent: Record<string, boolean>;
   validation: ValidationIssue[];
   paths: PathsInfo;
@@ -483,6 +491,7 @@ export interface AppSnapshot {
   config: ConfigEnvelope;
   engine: EngineStatus;
   vpn: VpnStatus;
+  tongji: VpnStatus | null;
   campus: CampusStatus | null;
   subscription: SubscriptionInfo;
   core: CoreInfo;
@@ -549,6 +558,7 @@ export interface OperationResult {
 export interface ConnectOutcome {
   engine: EngineStatus;
   vpn: VpnStatus;
+  tongji: VpnStatus | null;
   campus: CampusStatus | null;
   mode: string;
   warnings: string[];

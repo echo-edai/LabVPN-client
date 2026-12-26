@@ -92,6 +92,7 @@ export interface AppStore {
   envelope: ConfigEnvelope | null;
   engine: EngineStatus | null;
   vpn: VpnStatus | null;
+  tongji: VpnStatus | null;
   campus: CampusStatus | null;
   subscription: SubscriptionInfo | null;
   system: SystemInfo | null;
@@ -151,7 +152,7 @@ export interface AppStore {
   deleteSubscription: (id: string) => Promise<boolean>;
   testSubscription: (url: string) => Promise<SubscriptionInfo | null>;
   refreshSubscription: () => Promise<void>;
-  testVpn: () => Promise<VpnTestResult | null>;
+  testVpn: (tongji?: boolean) => Promise<VpnTestResult | null>;
   clearVpnSession: () => Promise<boolean>;
   testSsh: (host: string, port: number) => Promise<SshTestResult | null>;
   selectProxy: (group: string, name: string) => Promise<void>;
@@ -267,18 +268,19 @@ function handleConnectOutcome(
   set({
     engine: outcome.engine,
     vpn: outcome.vpn,
+    tongji: outcome.tongji,
     campus: outcome.campus ?? get().campus,
     busy: null,
   });
-  const vpnFailed = outcome.vpn.enabled && outcome.vpn.state === "error";
+  const failed = [outcome.vpn, outcome.tongji].find((item) => item?.enabled && item.state === "error");
   const warnings = [...new Set(outcome.warnings.filter(Boolean))];
-  if (vpnFailed) {
+  if (failed) {
     get().pushToast(
       "error",
       get().t("toast.vpnError"),
-      outcome.vpn.lastError ?? warnings[0] ?? get().t("toast.failed"),
+      failed.lastError ?? warnings[0] ?? get().t("toast.failed"),
     );
-    const extra = warnings.filter((warning) => warning !== outcome.vpn.lastError);
+    const extra = warnings.filter((warning) => warning !== failed.lastError);
     if (extra.length > 0) {
       get().pushToast("error", get().t("common.warning"), extra.join("；"));
     }
@@ -317,6 +319,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   envelope: null,
   engine: null,
   vpn: null,
+  tongji: null,
   campus: null,
   subscription: null,
   system: null,
@@ -361,6 +364,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         }
       });
       onEvent<VpnStatus>(EVENTS.vpnStatus, (vpn) => set({ vpn }));
+      onEvent<VpnStatus>(EVENTS.tongjiStatus, (tongji) => set({ tongji }));
       onEvent<CampusStatus>(EVENTS.campusStatus, (campus) => set({ campus }));
       onEvent(EVENTS.proxySelected, () => void get().loadProxyGroups());
       onEvent<ConnectOutcome>(EVENTS.trayConnected, (outcome) => finishConnect(outcome, get, set));
@@ -407,6 +411,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         envelope: { ...snapshot.config, config: normalizedConfig },
         engine: snapshot.engine,
         vpn: snapshot.vpn,
+        tongji: snapshot.tongji,
         campus: snapshot.campus,
         subscription: snapshot.subscription,
         system: snapshot.system,
@@ -482,6 +487,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         envelope: { ...snapshot.config, config: normalizedConfig },
         engine: snapshot.engine,
         vpn: snapshot.vpn,
+        tongji: snapshot.tongji,
         campus: snapshot.campus ?? get().campus,
         subscription: snapshot.subscription,
         system: snapshot.system,
@@ -860,11 +866,11 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
-  testVpn: async () => {
+  testVpn: async (tongji = false) => {
     if (get().busy) return null;
     set({ busy: "vpn-test" });
     try {
-      const result = await api.testVpnConnection();
+      const result = await api.testVpnConnection(tongji);
       set({ busy: null });
       get().pushToast(
         result.ok ? "success" : "error",

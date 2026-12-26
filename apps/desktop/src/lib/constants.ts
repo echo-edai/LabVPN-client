@@ -2,12 +2,14 @@
 
 import type { CampusVpnProtocol } from "@/lib/types";
 
-export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.3.2";
+export const APP_VERSION: string = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.4.0";
 
 export const GROUP = {
   proxy: "🚀 代理",
   auto: "♻️ 自动选择",
   campus: "🎓 校内",
+  tongji: "🎓 同济",
+  tongjiVpn: "🏫 同济 VPN",
   ssh: "🐧 SSH 转发",
   adblock: "🛑 广告拦截",
   final: "🐟 漏网之鱼",
@@ -40,6 +42,7 @@ export const SECRET_KEYS = {
 export const EVENTS = {
   engineStatus: "engine://status",
   vpnStatus: "vpn://status",
+  tongjiStatus: "vpn://tongji",
   vpnAuth: "vpn://auth",
   vpnAuthDone: "vpn://auth-done",
   campusStatus: "campus://status",

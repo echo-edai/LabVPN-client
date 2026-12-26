@@ -108,7 +108,7 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
       {campus ? (
         <>
           <div className="mt-3 flex items-start justify-between gap-2 rounded-lg border border-line bg-card px-2.5 py-2 text-[10.5px] leading-4 text-ink-muted">
-            <span>{t("campusCard.autoSwitch")}</span>
+            <span>{t(config?.tongjiVpn.enabled ? "dual.detection" : "campusCard.autoSwitch")}</span>
             <Link to={ROUTES.setupCampus} className="shrink-0 text-brand hover:underline">
               {t("campusCard.editBasis")}
             </Link>
@@ -142,6 +142,8 @@ export function CampusCard({ compact = false }: { compact?: boolean }) {
 export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
   const t = useAppStore((state) => state.t);
   const vpn = useAppStore((state) => state.vpn);
+  const tongji = useAppStore((state) => state.tongji);
+  const campus = useAppStore((state) => state.campus);
   const config = useAppStore((state) => state.config);
   const testVpn = useAppStore((state) => state.testVpn);
   const busy = useAppStore((state) => state.busy);
@@ -155,7 +157,7 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
           ? "warn"
           : "muted";
 
-  const stateLabel = {
+  const labels = {
     running: t("status.vpnRunning"),
     reusing: t("status.vpnReusing"),
     starting: t("status.connecting"),
@@ -163,7 +165,10 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
     disabled: t("status.vpnDisabled"),
     error: t("status.error"),
     detecting: t("status.idle"),
-  }[vpn?.state ?? "stopped"];
+  };
+  const dual = config?.tongjiVpn.enabled && config.campusVpn.enabled;
+  const skipped = campus?.onCampus && config?.campusVpn.skipWhenOnCampus && vpn?.state === "stopped";
+  const stateLabel = skipped ? t("dual.onCampus") : labels[vpn?.state ?? "stopped"];
 
   const protocolSubtitle =
     !config && !vpn
@@ -175,11 +180,12 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
   return (
     <Card>
       <CardHeader
-        title={t("dashboard.vpnCard")}
+        title={t(dual ? "dual.both" : "dashboard.vpnCard")}
         subtitle={protocolSubtitle}
         icon={<GraduationCap size={15} />}
         actions={
           <Badge tone={tone}>
+            {dual ? t("setupCampus.schoolFudan") : null}
             <StatusDot tone={tone} pulse={vpn?.state === "running" || vpn?.state === "starting"} />
             {stateLabel}
           </Badge>
@@ -187,6 +193,14 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
       />
       <Row label={t("vpnCard.mode")} value={vpn?.managed ? t("vpnCard.modeManaged") : t("vpnCard.modeReuse")} />
       <Row label="SOCKS" value={vpn ? `127.0.0.1:${vpn.socksPort}` : "—"} mono />
+      {dual ? (
+        <div className="mt-2 border-t border-line pt-2">
+          <Row label={t("setupCampus.schoolTongji")} value={labels[tongji?.state ?? "stopped"]} />
+          <Row label={config.tongjiVpn.managed ? "MotionPro" : "SOCKS5"}
+            value={`127.0.0.1:${tongji?.socksPort ?? config.tongjiVpn.socksPort}`} mono />
+          {tongji?.lastError ? <p className="mt-2 text-[11px] text-err">{tongji.lastError}</p> : null}
+        </div>
+      ) : null}
       {!compact ? <Row label={t("vpnCard.binary")} value={vpn?.binaryPath ?? t("vpnCard.binaryMissing")} mono /> : null}
       {vpn?.message && vpn.message !== vpn.lastError ? (
         <div className="mt-2 rounded-lg border border-line bg-card px-2.5 py-1.5 text-[11px] text-ink-soft">
@@ -210,7 +224,7 @@ export function VpnStatusCard({ compact = false }: { compact?: boolean }) {
           onClick={() => void testVpn()}
         >
           {t(
-            vpn && !vpn.managed
+            dual ? "dual.testPrimary" : vpn && !vpn.managed
               ? "setupCampus.testSocks"
               : config?.campusVpn.protocol === "atrust"
                 ? "setupCampus.testAtrust"

@@ -60,6 +60,7 @@ function liveRouteOf(host: string, rule: string, outbound: string): LiveRoute {
   if (host.startsWith("10.")) return { rule: text, chain: [outbound], error: "dial tcp 10.1.2.3:443: i/o timeout" };
   const exit: Record<string, string[]> = {
     [GROUP.campus]: [GROUP.campus, GROUP.fdu],
+    [GROUP.tongji]: [GROUP.tongji, GROUP.tongjiVpn],
     [GROUP.proxy]: [GROUP.proxy, GROUP.auto, "日本 01"],
     [GROUP.final]: [GROUP.final, GROUP.proxy, GROUP.auto, "日本 01"],
     [GROUP.ssh]: [GROUP.ssh, "🖥 SSH-203.0.113.9"],
@@ -116,6 +117,7 @@ function defaultConfig(): AppConfig {
       fetchMode: "auto",
       fetchProxy: null,
     },
+    tongjiVpn: { enabled: false, managed: true, username: "", socksPort: 11081, domains: [] },
     campusVpn: {
       enabled: true,
       managed: true,
@@ -376,6 +378,9 @@ const proxyGroups = (): ProxyGroupInfo[] => [
     delay: 46,
   },
   { name: GROUP.campus, kind: "Selector", now: "DIRECT", all: ["DIRECT", "🏫 校内 VPN"], delay: null },
+  ...(config.tongjiVpn.enabled
+    ? [{ name: GROUP.tongji, kind: "Selector", now: GROUP.tongjiVpn, all: [GROUP.tongjiVpn, "REJECT"], delay: null }]
+    : []),
   { name: GROUP.ssh, kind: "Selector", now: "DIRECT", all: ["DIRECT", "🖥 SSH-203.0.113.10", GROUP.proxy], delay: null },
   { name: GROUP.adblock, kind: "Selector", now: "REJECT", all: ["REJECT", "DIRECT"], delay: null },
   { name: GROUP.final, kind: "Selector", now: GROUP.proxy, all: [GROUP.proxy, "DIRECT"], delay: null },
@@ -453,6 +458,7 @@ const validation = (): ValidationIssue[] => {
 
 const envelope = (): ConfigEnvelope => ({
   config,
+  fudanDefaults: { ...defaultConfig().campusVpn, managed: true, protocol: "atrust", server: "vpn.fudan.edu.cn", username: "" },
   secretsPresent: {
     ...Object.fromEntries(
       [...Object.values(SECRET_KEYS), mockTongjiPasswordKey, campusPasswordKey(config.campusVpn)].map((key) => [
@@ -473,10 +479,21 @@ const envelope = (): ConfigEnvelope => ({
   },
 });
 
+function mockTongji(): VpnStatus | null {
+  const second = config.tongjiVpn;
+  if (!second.enabled || !config.campusVpn.enabled) return null;
+  return {
+    enabled: true, managed: second.managed, socksPort: second.socksPort,
+    state: engine.running ? (second.managed ? "running" : "reusing") : "stopped",
+    binaryPath: null, pid: null, message: null, lastError: null, existingInstance: !second.managed,
+  };
+}
+
 const snapshot = (): AppSnapshot => ({
   config: envelope(),
   engine,
   vpn,
+  tongji: mockTongji(),
   campus,
   subscription: subscriptionInfo(),
   core: coreInfo(),
@@ -565,6 +582,7 @@ function outcome(ok: boolean): ConnectOutcome {
   return {
     engine,
     vpn,
+    tongji: mockTongji(),
     campus,
     mode: engine.mode ?? "tun",
     warnings: ok ? [] : ["校内 VPN 启动失败（演示数据）"],
@@ -794,7 +812,13 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       let matched = "MATCH,🐟 漏网之鱼";
       let outbound: string = GROUP.final;
       const notes: string[] = ["离线模拟：GEOIP/GEOSITE 规则需由内核最终判定"];
-      if (lower.includes("fudan.edu.cn") || lower.endsWith(".cn") === false) {
+      if (config.tongjiVpn.enabled && (lower === "vpn.tongji.cn" || lower === "vpn.fudan.edu.cn")) {
+        matched = `DOMAIN,${lower},DIRECT`;
+        outbound = "DIRECT";
+      } else if (config.tongjiVpn.enabled && (lower === "tongji.edu.cn" || lower.endsWith(".tongji.edu.cn"))) {
+        matched = `DOMAIN-SUFFIX,tongji.edu.cn,${GROUP.tongji}`;
+        outbound = GROUP.tongji;
+      } else if (lower.includes("fudan.edu.cn") || lower.endsWith(".cn") === false) {
         if (lower.includes("fudan.edu.cn")) {
           matched = "RULE-SET,FDUDomain (DOMAIN-SUFFIX,fudan.edu.cn)";
           outbound = GROUP.campus;
@@ -1031,6 +1055,9 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     }
     case "test_vpn_connection": {
       await delay(500);
+      if (args?.tongji) {
+        return { ok: false, message: "浏览器预览不连接同济 VPN / Use the desktop app to test Tongji VPN", logLines: [] };
+      }
       if (!config.campusVpn.managed) {
         return { ok: false, message: "浏览器预览不能访问本机 SOCKS5 / Browser preview cannot check the local SOCKS5 port", logLines: [] };
       }

@@ -7,6 +7,8 @@ use tauri::{AppHandle, Emitter};
 pub const ENGINE_STATUS: &str = "engine://status";
 /// 校内 VPN 状态变化
 pub const VPN_STATUS: &str = "vpn://status";
+/// 双校模式下同济连接独立更新。
+pub const TONGJI_STATUS: &str = "vpn://tongji";
 /// 主窗口需要用户输入 aTrust 二次验证码。
 pub const VPN_AUTH: &str = "vpn://auth";
 /// 当前验证码请求已结束。
