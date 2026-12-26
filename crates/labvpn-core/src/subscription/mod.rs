@@ -1,6 +1,12 @@
-//! 订阅内容解析：格式识别、Clash YAML 概要、流量信息、分享链接检测。
+//! 订阅内容解析：格式识别、分享链接转换、Clash YAML 概要与流量信息。
 //!
 //! 本模块只做**纯解析**；网络拉取在应用层完成。
+
+mod links;
+
+pub use links::percent_decode;
+
+use std::borrow::Cow;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -85,7 +91,7 @@ pub fn detect_format(content: &str) -> SubscriptionFormat {
     }
     // Base64（去掉空白后解码，内容含 "://"）
     let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() > 24
+    if !compact.is_empty()
         && compact
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-' | '_'))
@@ -140,6 +146,10 @@ fn looks_like_clash_yaml(content: &str) -> bool {
 /// 解析 Clash 订阅概要。
 pub fn parse_clash(content: &str) -> CoreResult<ClashProfile> {
     let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(content)?;
+    Ok(clash_profile(&value))
+}
+
+fn clash_profile(value: &serde_yaml_ng::Value) -> ClashProfile {
     let mut profile = ClashProfile::default();
     if let Some(proxies) = value
         .get("proxies")
@@ -184,53 +194,96 @@ pub fn parse_clash(content: &str) -> CoreResult<ClashProfile> {
         .and_then(serde_yaml_ng::Value::as_sequence)
         .map(|rules| rules.len())
         .unwrap_or(0);
-    Ok(profile)
+    profile
+}
+
+/// 缓存和核心共用同一份 YAML。原始链接及节点凭据不进入界面概要。
+pub struct PreparedSubscription<'a> {
+    /// 原始 YAML 或转换得到的本地 provider。
+    pub yaml: Cow<'a, str>,
+    /// 原始订阅格式。
+    pub format: SubscriptionFormat,
+    /// 保留所有节点，手动选择不受预览条数限制。
+    pub profile: ClashProfile,
+    skipped: usize,
+}
+
+impl PreparedSubscription<'_> {
+    /// UI 最多预览前 200 个节点。
+    pub fn summary(&self) -> SubscriptionSummary {
+        let mut warnings = Vec::new();
+        if self.skipped > 0 {
+            warnings.push(format!(
+                "已跳过 {} 条无效或不支持的分享链接 / Skipped {} invalid or unsupported links",
+                self.skipped, self.skipped
+            ));
+        }
+        if self.profile.proxy_count() == 0 && self.profile.provider_names.is_empty() {
+            warnings.push("订阅中没有找到节点（proxies 为空）".to_string());
+        }
+        SubscriptionSummary {
+            format: self.format,
+            proxy_count: self.profile.proxy_count(),
+            group_count: self.profile.group_names.len(),
+            proxy_names: self.profile.proxy_names.iter().take(200).cloned().collect(),
+            traffic: None,
+            warnings,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinkSource {
+    format: SubscriptionFormat,
+    skipped: usize,
+}
+
+/// 对分享链接和已有 YAML 使用同一套解析入口。
+pub fn prepare(content: &str) -> CoreResult<PreparedSubscription<'_>> {
+    let format = detect_format(content);
+    match format {
+        SubscriptionFormat::ClashYaml => {
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(content)?;
+            let source = value
+                .get("x-labvpn-links")
+                .and_then(|v| serde_yaml_ng::from_value::<LinkSource>(v.clone()).ok())
+                .filter(|s| {
+                    matches!(
+                        s.format,
+                        SubscriptionFormat::Base64Links | SubscriptionFormat::PlainLinks
+                    )
+                })
+                .unwrap_or(LinkSource { format, skipped: 0 });
+            Ok(PreparedSubscription {
+                yaml: Cow::Borrowed(content),
+                format: source.format,
+                profile: clash_profile(&value),
+                skipped: source.skipped,
+            })
+        }
+        SubscriptionFormat::Base64Links | SubscriptionFormat::PlainLinks => {
+            let text = content.trim().trim_start_matches('\u{feff}');
+            let decoded;
+            let lines = if format == SubscriptionFormat::Base64Links {
+                let compact: String = text.split_whitespace().collect();
+                decoded = decode_base64(&compact).map_err(|_| {
+                    CoreError::Subscription("Base64 订阅损坏 / Invalid Base64 subscription".into())
+                })?;
+                &decoded
+            } else {
+                text
+            };
+            links::convert(lines, format)
+        }
+        SubscriptionFormat::Unknown => Err(CoreError::Subscription(
+            "请提供 Clash YAML 或分享链接订阅 / Expected Clash YAML or share links".into(),
+        )),
+    }
 }
 
 /// 解析订阅内容，生成 UI 展示用概要。
 pub fn summarize(content: &str) -> CoreResult<SubscriptionSummary> {
-    let format = detect_format(content);
-    let mut warnings = Vec::new();
-    match format {
-        SubscriptionFormat::ClashYaml => {
-            let profile = parse_clash(content)?;
-            if profile.proxy_count() == 0 && profile.provider_names.is_empty() {
-                warnings.push("订阅中没有找到节点（proxies 为空）".to_string());
-            }
-            Ok(SubscriptionSummary {
-                format,
-                proxy_count: profile.proxy_count(),
-                group_count: profile.group_names.len(),
-                proxy_names: profile.proxy_names.into_iter().take(200).collect(),
-                traffic: None,
-                warnings,
-            })
-        }
-        SubscriptionFormat::Base64Links | SubscriptionFormat::PlainLinks => {
-            let links = if format == SubscriptionFormat::Base64Links {
-                let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
-                decode_base64(&compact).unwrap_or_default()
-            } else {
-                content.to_string()
-            };
-            let count = links.lines().filter(|line| line.contains("://")).count();
-            warnings.push(
-                "检测到分享链接订阅：当前版本仅支持 Clash/mihomo YAML，请使用机场的 Clash 订阅链接"
-                    .to_string(),
-            );
-            Ok(SubscriptionSummary {
-                format,
-                proxy_count: count,
-                group_count: 0,
-                proxy_names: Vec::new(),
-                traffic: None,
-                warnings,
-            })
-        }
-        SubscriptionFormat::Unknown => Err(CoreError::Subscription(
-            "无法识别订阅格式：既不是 Clash YAML，也不是分享链接".to_string(),
-        )),
-    }
+    Ok(prepare(content)?.summary())
 }
 
 /// 解析 `subscription-userinfo` 响应头。
