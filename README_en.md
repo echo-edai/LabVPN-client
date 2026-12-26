@@ -11,6 +11,8 @@
 LabVPN combines subscription nodes, campus VPN and SSH forwarding in one desktop app.
 Configure each service separately, then use the routing rules and network dashboard to track where traffic goes.
 The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
+The **v0.4.0 development build** adds **Connect Fudan and Tongji together** under Campus VPN. Each school has its own credentials and SOCKS5 port. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
+
 Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLinux. **fdu-connect is bundled.**
 
 > **Disclaimer**: This project is for learning, exchange and technical research only.
