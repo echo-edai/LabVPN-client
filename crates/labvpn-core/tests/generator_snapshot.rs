@@ -1,13 +1,44 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use labvpn_core::config::AppConfig;
-use labvpn_core::generator::{generate, RuntimeContext};
+use labvpn_core::config::{AppConfig, RoutingPreset};
+use labvpn_core::generator::{generate, ProfileSource, RuntimeContext};
 use labvpn_core::rules::import::{self, ImportError, Issue, Outlet};
 use labvpn_core::rules::matcher::match_target;
 use labvpn_core::rules::names;
 
 const RULE_SET: &str = "https://example.org/source.list";
+
+/// 全局代理用规则指定出口，避免 mihomo 内置 GLOBAL 组默认直连。
+#[test]
+fn global_uses_the_subscription_after_loop_and_lan_exceptions() {
+    let mut config = AppConfig::default();
+    config.routing.preset = RoutingPreset::Global;
+    config.routing.geo_rules = true;
+    config.subscription.enabled = true;
+    let context = RuntimeContext {
+        profile: ProfileSource::Local,
+        local_subnets: vec!["10.2.3.0/24".into()],
+        ..Default::default()
+    };
+    let generated = generate(&config, &context).unwrap();
+    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+    assert_eq!(yaml["mode"], "rule");
+    assert_eq!(yaml["proxy-providers"]["sub"]["type"], "file");
+    assert_eq!(yaml["rule-providers"].as_mapping().unwrap().len(), 1);
+    assert_eq!(
+        generated.plan.rules,
+        [
+            "PROCESS-NAME,mihomo,DIRECT",
+            "PROCESS-NAME,mihomo.exe,DIRECT",
+            "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+            "RULE-SET,LAN,DIRECT",
+            "IP-CIDR,10.2.3.0/24,DIRECT,no-resolve",
+            "MATCH,🚀 代理",
+        ]
+    );
+    assert!(!generated.warnings.iter().any(|w| w.contains("全面分流")));
+}
 
 #[test]
 fn imported_school_rule_uses_the_explicit_campus_port() {

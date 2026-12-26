@@ -250,6 +250,11 @@ impl RulePlan {
 
 /// 构建规则计划（纯函数）。
 pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
+    match config.routing.preset {
+        RoutingPreset::Global => return single_exit(config, ctx, names::GROUP_PROXY),
+        RoutingPreset::Direct => return single_exit(config, ctx, names::DIRECT),
+        RoutingPreset::Smart | RoutingPreset::Minimal | RoutingPreset::Strict => {}
+    }
     let mut providers = build_providers(config);
     let groups = build_groups(config, ctx);
     let known_targets: Vec<String> = groups
@@ -328,6 +333,27 @@ pub fn build(config: &AppConfig, ctx: &RuleContext) -> RulePlan {
     plan
 }
 
+/// 全局代理与全部直连：防环和局域网之外只有一个出口，不加载其他规则集。
+fn single_exit(config: &AppConfig, ctx: &RuleContext, outbound: &str) -> RulePlan {
+    let mut rules = Vec::new();
+    push_prelude(&mut rules, config, ctx);
+    push_unique(&mut rules, format!("RULE-SET,{LAN},{}", names::DIRECT));
+    push_local_subnets(&mut rules, ctx);
+    push_unique(&mut rules, format!("MATCH,{outbound}"));
+    let warnings = if outbound == names::DIRECT || ctx.subscription_available {
+        Vec::new()
+    } else {
+        vec![NO_SUBSCRIPTION.to_string()]
+    };
+    RulePlan {
+        groups: build_groups(config, ctx),
+        providers: vec![lan_provider()],
+        rules,
+        warnings,
+        imported: None,
+    }
+}
+
 fn push_imported(
     rules: &mut Vec<String>,
     providers: &mut Vec<ProviderSpec>,
@@ -387,8 +413,12 @@ pub fn adblock_enabled(config: &AppConfig) -> bool {
     config.routing.adblock || config.routing.preset == RoutingPreset::Strict
 }
 
+fn lan_provider() -> ProviderSpec {
+    ProviderSpec::local(LAN, "classical", "./rules/lan.yaml")
+}
+
 fn build_providers(config: &AppConfig) -> Vec<ProviderSpec> {
-    let mut providers = vec![ProviderSpec::local(LAN, "classical", "./rules/lan.yaml")];
+    let mut providers = vec![lan_provider()];
     if config.campus_vpn.school() != School::Tongji {
         providers.push(ProviderSpec::local(
             FDU_IP,
@@ -748,9 +778,11 @@ fn push_china(rules: &mut Vec<String>, config: &AppConfig, warnings: &mut Vec<St
     }
 }
 
+const NO_SUBSCRIPTION: &str = "未配置订阅：国外流量将没有可用出口";
+
 fn collect_warnings(config: &AppConfig, ctx: &RuleContext, warnings: &mut Vec<String>) {
     if !ctx.subscription_available {
-        warnings.push("未配置订阅：国外流量将没有可用出口".to_string());
+        warnings.push(NO_SUBSCRIPTION.to_string());
     }
     if !config.campus_vpn.enabled {
         warnings.push("校内 VPN 未启用：10.0.0.0/8 将直连".to_string());
@@ -777,6 +809,53 @@ mod tests {
     use super::*;
     use crate::campus::CampusRoutes;
     use crate::config::{defaults, AppConfig, CampusVpnProtocol};
+
+    /// 每个目标的出口，按离线规则推算。
+    fn exits<'a>(plan: &RulePlan, hosts: &[&'a str]) -> Vec<(&'a str, String)> {
+        let payloads = providers::builtin_payloads().unwrap();
+        hosts
+            .iter()
+            .map(|host| (*host, matcher::match_target(host, plan, &payloads).outbound))
+            .collect()
+    }
+
+    /// 全局代理只放行防环和局域网，校内、国内和手写规则都不再分流。
+    #[test]
+    fn global_preset_sends_everything_but_the_lan_to_the_proxy() {
+        let mut config = base_config();
+        config.routing.preset = RoutingPreset::Global;
+        config.routing.custom_rules = vec!["DOMAIN,git.example.com,DIRECT".into()];
+        let plan = build(&config, &context());
+        for (host, exit) in exits(
+            &plan,
+            &[
+                "www.baidu.com",
+                "www.fudan.edu.cn",
+                "10.1.2.3",
+                "example.net",
+                "git.example.com",
+                "www.example.org",
+            ],
+        ) {
+            assert_eq!(exit, names::GROUP_PROXY, "{host}");
+        }
+        for (host, exit) in exits(&plan, &["192.168.1.1", "127.0.0.1", defaults::VPN_SERVER]) {
+            assert_eq!(exit, names::DIRECT, "{host}");
+        }
+        // 用不到的规则集不必下载，否则首次连接要等它们。
+        let providers: Vec<_> = plan.providers.iter().map(|spec| &spec.name).collect();
+        assert_eq!(providers, [LAN]);
+    }
+
+    #[test]
+    fn direct_preset_never_leaves_the_local_network() {
+        let mut config = base_config();
+        config.routing.preset = RoutingPreset::Direct;
+        let plan = build(&config, &context());
+        for (host, exit) in exits(&plan, &["www.fudan.edu.cn", "claude.ai", "www.example.org"]) {
+            assert_eq!(exit, names::DIRECT, "{host}");
+        }
+    }
 
     fn base_config() -> AppConfig {
         let mut config = AppConfig::default();

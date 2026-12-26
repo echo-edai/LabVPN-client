@@ -123,11 +123,27 @@ pub(super) struct ExpectedImport {
     fallback: Option<Outlet>,
     conditions: usize,
     complete: bool,
+    /// 当前预设是否使用导入的规则
+    active: bool,
 }
 
 impl ExpectedImport {
     pub fn new(profile: Arc<Profile>, plan: &RulePlan) -> Option<Self> {
-        let layout = plan.imported.as_ref()?;
+        let Some(layout) = plan.imported.as_ref() else {
+            // 全局代理和全部直连没有导入规则的位置；损坏的档案同样没有，但不能算作已生效。
+            return profile.valid().then(|| Self {
+                profile,
+                first: 0,
+                rule_count: 0,
+                rules: Vec::new(),
+                sets: BTreeMap::new(),
+                fallback_rule: None,
+                fallback: None,
+                conditions: 0,
+                complete: false,
+                active: false,
+            });
+        };
         let rules: Vec<_> = plan
             .rules
             .get(layout.rules.clone())?
@@ -171,6 +187,7 @@ impl ExpectedImport {
             fallback: layout.fallback,
             conditions: layout.condition_count,
             complete,
+            active: true,
         })
     }
 
@@ -184,7 +201,7 @@ impl ExpectedImport {
         live: &[LiveRule],
         providers: &BTreeMap<String, LiveProvider>,
     ) -> ImportStatus {
-        if mode != "rule" {
+        if mode != "rule" || !self.active {
             return ImportStatus::new(ImportState::InactiveMode);
         }
         let Some(entries) = live.get(self.first..self.first + self.rules.len()) else {
@@ -239,7 +256,7 @@ impl ExpectedImport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use labvpn_core::config::AppConfig;
+    use labvpn_core::config::{AppConfig, RoutingPreset};
     use labvpn_core::rules::{self, import::Entry, RuleContext};
 
     fn fixture() -> (
@@ -302,6 +319,24 @@ mod tests {
             })
             .collect();
         (profile, expected, live, sets)
+    }
+
+    /// 全局代理和全部直连不使用导入的规则，应如实说明，而不是提示等待应用。
+    #[test]
+    fn presets_without_rules_leave_the_profile_inactive() {
+        let (profile, _, live, sets) = fixture();
+        for preset in [RoutingPreset::Global, RoutingPreset::Direct] {
+            let mut config = AppConfig::default();
+            config.routing.imported_rules = Some(profile.clone());
+            config.routing.preset = preset;
+            let plan = rules::build(&config, &RuleContext::default());
+            let expected = ExpectedImport::new(profile.clone(), &plan).expect("应保留档案");
+            assert!(expected.same_profile(&profile));
+            assert_eq!(
+                expected.verify("rule", &live, &sets).state,
+                ImportState::InactiveMode
+            );
+        }
     }
 
     #[test]

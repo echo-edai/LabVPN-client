@@ -145,7 +145,6 @@ pub fn generate(config: &AppConfig, ctx: &RuntimeContext) -> CoreResult<Generate
     let proxies = build_proxies(config, ctx);
     let proxy_providers = build_proxy_providers(config, ctx);
     let mode = match config.routing.preset {
-        RoutingPreset::Global => "global",
         RoutingPreset::Direct => "direct",
         _ => "rule",
     };
@@ -510,7 +509,12 @@ fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
     if ctx.controller_secret.trim().is_empty() {
         warnings.push("控制端口密钥为空：外部控制 API 将不可用".to_string());
     }
-    if config.routing.geo_rules {
+    if config.routing.geo_rules
+        && matches!(
+            config.routing.preset,
+            RoutingPreset::Smart | RoutingPreset::Strict
+        )
+    {
         warnings.push(
             "已预制全面分流：AI 与常见国外服务立即走订阅。MetaCubeX 规则集每日从镜像更新，不依赖 geosite.dat"
                 .to_string(),
