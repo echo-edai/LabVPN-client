@@ -987,6 +987,53 @@ impl Default for UpdateConfig {
 // 根配置
 // ---------------------------------------------------------------------------
 
+/// 双校模式的第二个出口。固定同济网关，凭据仍由密钥库按网关隔离。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TongjiVpnConfig {
+    /// 默认关闭，不改变旧配置的连接行为。
+    pub enabled: bool,
+    /// 托管 MotionPro，或显式复用本机 SOCKS5。
+    pub managed: bool,
+    /// 同济统一身份认证账号。
+    pub username: String,
+    /// 同济专用回环端口。
+    pub socks_port: u16,
+    /// 额外走同济的域名。
+    pub domains: Vec<String>,
+}
+
+impl Default for TongjiVpnConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            managed: true,
+            username: String::new(),
+            socks_port: defaults::VPN_SOCKS_PORT + 1,
+            domains: Vec::new(),
+        }
+    }
+}
+
+impl TongjiVpnConfig {
+    /// 从独立的默认值构造同济连接，不继承复旦密码、探测、端口转发和可执行文件。
+    pub fn connection(&self) -> CampusVpnConfig {
+        CampusVpnConfig {
+            enabled: self.enabled,
+            managed: self.managed,
+            username: self.username.trim().to_string(),
+            protocol: CampusVpnProtocol::MotionPro,
+            server: defaults::TONGJI_VPN_SERVER.to_string(),
+            socks_port: self.socks_port,
+            auto_detect_campus: false,
+            skip_when_on_campus: false,
+            password_ref: None,
+            custom_proxy_domains: self.domains.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 /// LabVPN 全部持久化配置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -997,6 +1044,8 @@ pub struct AppConfig {
     pub subscription: SubscriptionConfig,
     /// 校内 VPN
     pub campus_vpn: CampusVpnConfig,
+    /// 复旦与同济同时连接时的同济专用配置。
+    pub tongji_vpn: TongjiVpnConfig,
     /// SSH 代理
     pub ssh_proxy: SshProxyConfig,
     /// 代理节点选择
@@ -1019,6 +1068,7 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             subscription: SubscriptionConfig::default(),
             campus_vpn: CampusVpnConfig::default(),
+            tongji_vpn: TongjiVpnConfig::default(),
             ssh_proxy: SshProxyConfig::default(),
             node_selection: NodeSelectionConfig::default(),
             analytics: AnalyticsConfig::default(),
@@ -1071,12 +1121,74 @@ impl ValidationIssue {
 }
 
 impl AppConfig {
+    /// 双校模式以复旦为主配置。主开关关闭时，两条连接都停用。
+    pub fn dual_campus(&self) -> bool {
+        self.campus_vpn.enabled
+            && self.tongji_vpn.enabled
+            && self.campus_vpn.school() == School::Fudan
+    }
+
+    /// 两校登录网关和认证入口共用防环规则与 DNS 例外。
+    pub fn campus_control_hosts(&self) -> Vec<String> {
+        let mut hosts = self.campus_vpn.control_hosts();
+        if self.dual_campus() {
+            hosts.extend(self.tongji_vpn.connection().control_hosts());
+        }
+        hosts
+    }
+
+    fn validate_dual(&self, issues: &mut Vec<ValidationIssue>) {
+        let second = &self.tongji_vpn;
+        if !second.enabled || !self.campus_vpn.enabled {
+            return;
+        }
+        if !self.dual_campus() || self.campus_vpn.protocol == CampusVpnProtocol::MotionPro {
+            issues.push(ValidationIssue::error(
+                "tongjiVpn.enabled",
+                "双校连接需要将主网关设为复旦 / Set Fudan as the primary gateway for dual VPN",
+            ));
+        }
+        if second.managed && second.username.trim().is_empty() {
+            issues.push(ValidationIssue::error(
+                "tongjiVpn.username",
+                "请填写同济统一身份认证账号 / Enter your Tongji account",
+            ));
+        }
+        let port = second.socks_port;
+        if port == 0
+            || [
+                self.engine.mixed_port,
+                self.engine.controller_port,
+                self.campus_vpn.socks_port,
+            ]
+            .contains(&port)
+            || self
+                .campus_vpn
+                .port_forwarding
+                .as_ref()
+                .and_then(CampusPortForward::bind_port)
+                == Some(port)
+        {
+            issues.push(ValidationIssue::error(
+                "tongjiVpn.socksPort",
+                "同济 SOCKS5 必须使用独立端口 / Use a separate Tongji SOCKS5 port",
+            ));
+        }
+        if second.domains.iter().any(|domain| !util::is_domain(domain)) {
+            issues.push(ValidationIssue::error(
+                "tongjiVpn.domains",
+                "同济额外域名无效 / Invalid additional Tongji domain",
+            ));
+        }
+    }
+
     /// 完整校验，返回所有问题（按字段排序稳定）。
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut issues = Vec::new();
         self.validate_ports(&mut issues);
         self.validate_subscription(&mut issues);
         self.validate_campus(&mut issues);
+        self.validate_dual(&mut issues);
         self.validate_ssh(&mut issues);
         self.validate_node_selection(&mut issues);
         self.validate_routing(&mut issues);

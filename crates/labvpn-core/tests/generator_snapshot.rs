@@ -10,6 +10,146 @@ use labvpn_core::rules::{names, providers};
 const RULE_SET: &str = "https://example.org/source.list";
 
 #[test]
+fn dual_campus_preserves_fudan_and_routes_specific_tongji_resources() {
+    let mut config = AppConfig::default();
+    config.tongji_vpn.enabled = true;
+    config.tongji_vpn.username = "test".into();
+    config.tongji_vpn.domains = vec!["extra.example.org".into()];
+    config.routing.custom_rules_high_priority = true;
+    config.routing.custom_rules = vec![
+        format!("IP-CIDR,10.2.3.4/32,{},no-resolve", names::GROUP_TONGJI),
+        "DOMAIN,vpn.tongji.cn,REJECT".into(),
+    ];
+    let mut ctx = RuntimeContext {
+        vpn_configured: true,
+        vpn_running: true,
+        tongji_running: true,
+        tun_available: true,
+        vpn_server_ips: vec!["192.0.2.10".into(), "2001:db8::1".into()],
+        local_subnets: vec!["10.77.5.0/24".into()],
+        ..Default::default()
+    };
+    ctx.campus_routes.domains = vec!["resource.example.org".into(), "fudan.edu.cn".into()];
+    ctx.campus_routes.cidrs = vec!["0.0.0.0/0".into(), "10.77.0.0/16".into()];
+    for preset in [
+        RoutingPreset::Smart,
+        RoutingPreset::Minimal,
+        RoutingPreset::Strict,
+    ] {
+        config.routing.preset = preset;
+        for on_campus in [false, true] {
+            ctx.on_campus = on_campus;
+            let generated = generate(&config, &ctx).unwrap();
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+            assert_eq!(yaml["proxies"][0]["port"], config.campus_vpn.socks_port);
+            assert_eq!(yaml["proxies"][1]["port"], config.tongji_vpn.socks_port);
+            assert!(generated.yaml.contains("2001:db8::1/128"));
+            assert!(yaml["dns"]["nameserver-policy"]["vpn.tongji.cn"].is_sequence());
+            assert!(yaml["dns"]["nameserver-policy"]["+.tongji.edu.cn"].is_null());
+            let plan = generated.plan;
+            let mut payloads = providers::builtin_payloads().unwrap();
+            payloads.extend(plan.providers.iter().filter_map(|p| p.inline_payload()));
+            for (host, expected) in [
+                ("vpn.tongji.cn", names::DIRECT),
+                ("vpn.fudan.edu.cn", names::DIRECT),
+                ("uis.fudan.edu.cn", names::DIRECT),
+                ("192.0.2.10", names::DIRECT),
+                ("lab.fudan.edu.cn", names::GROUP_CAMPUS),
+                ("10.203.8.198", names::GROUP_CAMPUS),
+                ("10.2.3.4", names::GROUP_TONGJI),
+                ("agi.tongji.edu.cn", names::GROUP_TONGJI),
+                ("extra.example.org", names::GROUP_TONGJI),
+                ("resource.example.org", names::GROUP_TONGJI),
+                ("100.64.135.42", names::GROUP_TONGJI),
+                ("100.65.0.1", names::DIRECT),
+                ("10.77.1.5", names::GROUP_TONGJI),
+                ("10.77.5.6", names::DIRECT),
+                ("192.168.22.1", names::DIRECT),
+                ("172.16.0.1", names::DIRECT),
+            ] {
+                assert_eq!(
+                    match_target(host, &plan, &payloads).outbound,
+                    expected,
+                    "{preset:?} {host}"
+                );
+            }
+            let group =
+                |name| plan.groups.iter().find(|g| g.name == name).unwrap().members[0].clone();
+            assert_eq!(group(names::GROUP_TONGJI), names::PROXY_TONGJI);
+            assert_eq!(
+                group(names::GROUP_CAMPUS),
+                if on_campus {
+                    names::DIRECT
+                } else {
+                    names::PROXY_FDU
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn dual_campus_only_blocks_the_unavailable_school() {
+    let mut config = AppConfig::default();
+    config.tongji_vpn.enabled = true;
+    config.tongji_vpn.managed = false;
+    for (fudan, tongji, on_campus, expected_fudan, expected_tongji) in [
+        (false, true, false, names::REJECT, names::PROXY_TONGJI),
+        (true, false, false, names::PROXY_FDU, names::REJECT),
+        (false, false, false, names::REJECT, names::REJECT),
+        (false, true, true, names::DIRECT, names::PROXY_TONGJI),
+    ] {
+        let ctx = RuntimeContext {
+            vpn_configured: true,
+            vpn_running: fudan,
+            tongji_running: tongji,
+            on_campus,
+            ..Default::default()
+        };
+        let plan = generate(&config, &ctx).unwrap().plan;
+        let group = |name| plan.groups.iter().find(|g| g.name == name).unwrap().members[0].as_str();
+        assert_eq!(group(names::GROUP_CAMPUS), expected_fudan);
+        assert_eq!(group(names::GROUP_TONGJI), expected_tongji);
+    }
+}
+
+#[test]
+fn dual_campus_is_opt_in_and_validates_isolated_ports_and_credentials() {
+    let mut config =
+        AppConfig::migrate_json(serde_json::json!({"campusVpn":{"enabled":true}})).unwrap();
+    assert!(!config.dual_campus());
+    config.tongji_vpn.enabled = true;
+    assert!(config
+        .errors()
+        .iter()
+        .any(|issue| issue.field == "tongjiVpn.username"));
+    config.tongji_vpn.managed = false;
+    assert!(!config
+        .errors()
+        .iter()
+        .any(|issue| issue.field.starts_with("tongjiVpn")));
+    let second = config.tongji_vpn.connection();
+    assert_ne!(second.password_key(), config.campus_vpn.password_key());
+    assert!(second.port_forwarding.is_none() && second.totp_secret_ref.is_none());
+    for port in [
+        0,
+        config.engine.mixed_port,
+        config.engine.controller_port,
+        config.campus_vpn.socks_port,
+    ] {
+        config.tongji_vpn.socks_port = port;
+        assert!(config
+            .errors()
+            .iter()
+            .any(|issue| issue.field == "tongjiVpn.socksPort"));
+    }
+    config.campus_vpn.enabled = false;
+    assert!(!config.dual_campus());
+    let yaml = generate(&config, &RuntimeContext::default()).unwrap().yaml;
+    assert!(!yaml.contains(names::GROUP_TONGJI));
+}
+
+#[test]
 fn tongji_shared_subnet_beats_lan_but_respects_local_and_manual_routes() {
     let mut config = AppConfig::default();
     config.campus_vpn.enabled = true;

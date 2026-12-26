@@ -231,6 +231,7 @@ mod tests {
             on_campus: false,
             vpn_configured: true,
             vpn_running: true,
+            tongji_running: false,
             vpn_server_host: defaults::VPN_SERVER.into(),
             vpn_server_ips: vec!["202.120.224.58".into()],
             vpn_process_name: "fdu-connect".into(),

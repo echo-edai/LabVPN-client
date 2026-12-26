@@ -55,6 +55,8 @@ pub struct RuntimeContext {
     pub vpn_configured: bool,
     /// 校内 VPN 是否正在运行
     pub vpn_running: bool,
+    /// 同济专用端口通过 SOCKS5 握手。
+    pub tongji_running: bool,
     /// 校内 VPN 服务器 IP（用于直连规则与路由排除）
     pub vpn_server_ips: Vec<String>,
     /// fdu-connect 进程名
@@ -87,6 +89,7 @@ impl Default for RuntimeContext {
             on_campus: false,
             vpn_configured: false,
             vpn_running: false,
+            tongji_running: false,
             vpn_server_ips: Vec::new(),
             vpn_process_name: "fdu-connect".to_string(),
             core_process_name: "mihomo".to_string(),
@@ -213,6 +216,7 @@ fn build_rule_context(config: &AppConfig, ctx: &RuntimeContext) -> RuleContext {
         on_campus: ctx.on_campus,
         vpn_configured: ctx.vpn_configured,
         vpn_running: ctx.vpn_running,
+        tongji_running: ctx.tongji_running,
         vpn_server_host: config.campus_vpn.server.trim().to_ascii_lowercase(),
         vpn_server_ips: ctx.vpn_server_ips.clone(),
         vpn_process_name: ctx.vpn_process_name.clone(),
@@ -255,7 +259,7 @@ fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
             nameserver_policy.insert(format!("+.{domain}"), vec![dns.campus_dns.clone()]);
         }
     }
-    for host in config.campus_vpn.control_hosts() {
+    for host in config.campus_control_hosts() {
         // 登录入口与校内 VPN 控制面始终需要真实公网 DNS 解析，避免绕回尚未连接的校内组或 Fake-IP。
         fake_ip_filter.push(host.clone());
         nameserver_policy.insert(host, dns.nameservers.clone());
@@ -321,6 +325,8 @@ fn build_tun(config: &AppConfig, ctx: &RuntimeContext) -> Option<TunSection> {
             let ip = ip.trim();
             if ip.is_empty() {
                 None
+            } else if ip.contains(':') && !ip.contains('/') {
+                Some(format!("{ip}/128"))
             } else if ip.contains('/') {
                 Some(ip.to_string())
             } else {
@@ -362,6 +368,15 @@ fn build_proxies(config: &AppConfig, ctx: &RuntimeContext) -> Vec<ProxyEntry> {
             port: config.campus_vpn.socks_port,
             udp: false,
         }));
+        if config.dual_campus() {
+            proxies.push(ProxyEntry::Socks(SocksProxy {
+                name: names::PROXY_TONGJI.to_string(),
+                kind: "socks5".to_string(),
+                server: "127.0.0.1".to_string(),
+                port: config.tongji_vpn.socks_port,
+                udp: false,
+            }));
+        }
     }
     if let Some(ssh) = &ctx.ssh_runtime {
         if ssh_routes_configured(config) && !config.ssh_proxy.host.trim().is_empty() {
@@ -500,6 +515,12 @@ fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
     if ctx.vpn_configured && !ctx.vpn_running && !skip_vpn {
         warnings.push("校内 VPN 尚未连接：10.0.0.0/8 的访问可能失败".to_string());
     }
+    if ctx.vpn_configured && config.dual_campus() && !ctx.tongji_running {
+        warnings.push(
+            "同济 VPN 尚未连接，暂停同济出口 / Tongji routes are blocked until connected"
+                .to_string(),
+        );
+    }
     if config.ssh_proxy.enabled && ctx.ssh_runtime.is_none() {
         warnings.push("SSH 代理缺少可用凭据，已跳过该出口".to_string());
     }
@@ -549,6 +570,7 @@ mod tests {
             on_campus: false,
             vpn_configured: true,
             vpn_running: true,
+            tongji_running: true,
             vpn_server_ips: vec!["202.120.224.58".into()],
             vpn_process_name: "fdu-connect".into(),
             core_process_name: "mihomo".into(),
@@ -727,6 +749,20 @@ mod tests {
     #[test]
     fn golden_snapshot() {
         assert_snapshot("mihomo-smart.yaml", &demo_config(), &demo_context());
+    }
+
+    #[test]
+    fn golden_snapshot_for_dual_campus() {
+        let mut ctx = demo_context();
+        ctx.vpn_server_ips.push("202.120.189.34".into());
+        ctx.campus_routes = CampusRoutes {
+            domains: vec!["tongji.edu.cn".into()],
+            cidrs: vec!["0.0.0.0/0".into(), "10.77.0.0/16".into()],
+        };
+        let mut config = demo_config();
+        config.tongji_vpn.enabled = true;
+        config.tongji_vpn.username = "test".into();
+        assert_snapshot("mihomo-dual.yaml", &config, &ctx);
     }
 
     #[test]

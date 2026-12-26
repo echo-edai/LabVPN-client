@@ -29,6 +29,10 @@ pub mod names {
     pub const GROUP_AUTO: &str = "♻️ 自动选择";
     /// 校内分流组（DIRECT / FDU VPN 切换）
     pub const GROUP_CAMPUS: &str = "🎓 校内";
+    /// 双校模式的同济分流组。
+    pub const GROUP_TONGJI: &str = "🎓 同济";
+    /// 双校模式的同济 SOCKS5 出口。
+    pub const PROXY_TONGJI: &str = "🏫 同济 VPN";
     /// SSH 出站组
     pub const GROUP_SSH: &str = "🐧 SSH 转发";
     /// 广告拦截组
@@ -55,6 +59,7 @@ pub mod names {
             GROUP_PROXY.to_string(),
             GROUP_AUTO.to_string(),
             GROUP_CAMPUS.to_string(),
+            GROUP_TONGJI.to_string(),
             GROUP_SSH.to_string(),
             GROUP_ADBLOCK.to_string(),
             GROUP_FINAL.to_string(),
@@ -166,6 +171,8 @@ pub struct RuleContext {
     pub vpn_configured: bool,
     /// 校内 VPN 是否正在运行
     pub vpn_running: bool,
+    /// 同济专用端口通过 SOCKS5 握手。
+    pub tongji_running: bool,
     /// 校内 VPN 服务器主机名
     pub vpn_server_host: String,
     /// 校内 VPN 服务器解析出的 IP
@@ -190,6 +197,7 @@ impl Default for RuleContext {
             on_campus: false,
             vpn_configured: false,
             vpn_running: false,
+            tongji_running: false,
             vpn_server_host: String::new(),
             vpn_server_ips: Vec::new(),
             vpn_process_name: "fdu-connect".to_string(),
@@ -515,6 +523,20 @@ fn build_groups(config: &AppConfig, ctx: &RuleContext) -> Vec<GroupSpec> {
     } else {
         campus_members.push(names::DIRECT);
     }
+    if ctx.vpn_configured && config.dual_campus() {
+        // 一校不可用时，只拒绝对应流量，不借道另一校。
+        if !ctx.vpn_running && !(ctx.on_campus && config.campus_vpn.skip_when_on_campus) {
+            campus_members.insert(0, names::REJECT);
+        } else {
+            campus_members.push(names::REJECT);
+        }
+        let second = if ctx.tongji_running {
+            [names::PROXY_TONGJI, names::REJECT]
+        } else {
+            [names::REJECT, names::PROXY_TONGJI]
+        };
+        groups.push(GroupSpec::select(names::GROUP_TONGJI, &second));
+    }
     groups.push(GroupSpec::select(names::GROUP_CAMPUS, &campus_members));
 
     // SSH 出站组
@@ -566,13 +588,22 @@ fn push_prelude(rules: &mut Vec<String>, config: &AppConfig, ctx: &RuleContext) 
         for ip in &ctx.vpn_server_ips {
             push_unique(
                 rules,
-                format!("IP-CIDR,{ip}/32,{},no-resolve", names::DIRECT),
+                if ip.contains(':') {
+                    format!("IP-CIDR6,{ip}/128,{},no-resolve", names::DIRECT)
+                } else {
+                    format!("IP-CIDR,{ip}/32,{},no-resolve", names::DIRECT)
+                },
             );
+        }
+        if config.dual_campus() && ctx.vpn_process_name != "fdu-connect" {
+            for process in process_names("fdu-connect") {
+                push_unique(rules, format!("PROCESS-NAME,{process},{}", names::DIRECT));
+            }
         }
         for process in process_names(&ctx.vpn_process_name) {
             push_unique(rules, format!("PROCESS-NAME,{process},{}", names::DIRECT));
         }
-        for host in config.campus_vpn.control_hosts() {
+        for host in config.campus_control_hosts() {
             push_unique(rules, format!("DOMAIN,{host},{}", names::DIRECT));
         }
     }
@@ -627,8 +658,39 @@ fn push_campus_before_lan(
     if !ctx.vpn_configured {
         return;
     }
-    let tongji = config.campus_vpn.school() == School::Tongji;
-    let payload = if config.campus_vpn.uses_gateway_routes() {
+    let dual = config.dual_campus();
+    let tongji = dual || config.campus_vpn.school() == School::Tongji;
+    let target = if dual {
+        names::GROUP_TONGJI
+    } else {
+        names::GROUP_CAMPUS
+    };
+    let payload = if dual {
+        // 先按域名归属区分两校，避免先解析成同一个 10.x 地址。
+        push_unique(
+            rules,
+            format!("RULE-SET,{FDU_DOMAIN},{}", names::GROUP_CAMPUS),
+        );
+        push_unique(rules, format!("DOMAIN-SUFFIX,{TONGJI_DOMAIN},{target}"));
+        for domain in &config.tongji_vpn.domains {
+            if util::is_domain(domain) {
+                let domain = util::normalize_domain(domain);
+                let suffix = domain.trim_start_matches("*.").trim_start_matches('.');
+                push_unique(rules, format!("DOMAIN-SUFFIX,{suffix},{target}"));
+            }
+        }
+        // 同济全隧道下发的整段私网不能覆盖复旦 10/8 或本地 LAN。
+        ctx.campus_routes
+            .matchers()
+            .into_iter()
+            .filter(|entry| {
+                !matches!(
+                    entry.as_str(),
+                    "IP-CIDR,10.0.0.0/8" | "IP-CIDR,172.16.0.0/12" | "IP-CIDR,192.168.0.0/16"
+                )
+            })
+            .collect()
+    } else if config.campus_vpn.uses_gateway_routes() {
         let payload = ctx.campus_routes.matchers();
         if payload.is_empty() && ctx.vpn_running {
             warnings.push(
@@ -645,17 +707,14 @@ fn push_campus_before_lan(
     }
     push_local_subnets(rules, ctx);
     if !payload.is_empty() {
-        push_unique(
-            rules,
-            format!("RULE-SET,{CAMPUS_GATEWAY},{}", names::GROUP_CAMPUS),
-        );
+        push_unique(rules, format!("RULE-SET,{CAMPUS_GATEWAY},{target}"));
         providers.push(ProviderSpec::inline(CAMPUS_GATEWAY, payload));
     }
     if tongji {
         // 同济实测的共享地址子网，须先于 LAN 的 100.64.0.0/10。
         push_unique(
             rules,
-            format!("IP-CIDR,100.64.128.0/17,{},no-resolve", names::GROUP_CAMPUS),
+            format!("IP-CIDR,100.64.128.0/17,{target},no-resolve"),
         );
     }
 }
@@ -890,6 +949,7 @@ mod tests {
             on_campus: false,
             vpn_configured: true,
             vpn_running: true,
+            tongji_running: true,
             vpn_server_host: defaults::VPN_SERVER.into(),
             vpn_server_ips: vec!["202.120.224.58".into()],
             vpn_process_name: "fdu-connect".into(),
