@@ -12,7 +12,7 @@ LabVPN combines subscription nodes, campus VPN and SSH forwarding in one desktop
 Configure each service separately, then use the routing rules and network dashboard to track where traffic goes.
 The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
 
-The **v0.4.1 development build** introduces **Watermelon King**. The puppy’s ears double as antennas and perk up when the traffic engine starts. Upgrading keeps your saved colors. Choose Watermelon King under Settings → Appearance to see all four [workday illustrations](docs/screenshots/v0.4.1/workday.png).
+**LabVPN v0.4.1** introduces **Watermelon King**. The puppy’s ears double as antennas and perk up when the traffic engine starts. Upgrading keeps your saved colors. Choose Watermelon King under Settings → Appearance to see all four [workday illustrations](docs/screenshots/v0.4.1/workday.png).
 
 To connect to both schools, enable **Connect Fudan and Tongji together** under Campus VPN. Each school has its own credentials and SOCKS5 port. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
 
