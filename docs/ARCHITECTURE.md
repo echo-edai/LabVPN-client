@@ -202,7 +202,7 @@ AppConfig {
 2. **DNS**：fake-ip、`nameserver`、`proxy-server-nameserver`、`nameserver-policy`（校内域名 → 校内 DNS）、`fake-ip-filter`
 3. **TUN**（仅 TUN 模式）：`stack`、`auto-route`、`auto-detect-interface`、`dns-hijack`、`route-exclude-address`（VPN 服务器 IP）
 4. **proxies**：`🏫 FDU-RVPN`（socks5）、`🖥 SSH-*`（ssh outbound）、内置 `DIRECT/REJECT` 引用说明
-5. **proxy-providers**：订阅（http 或 file），`health-check`，`override` 统一前缀
+5. **proxy-providers** 使用 HTTP 或本地文件加载订阅。分享链接由应用转换为本地文件。
 6. **proxy-groups**：见 `docs/RULES.md` 的拓扑常量
 7. **rule-providers**：内置（resource 文件）+ 遥测（远程 CN/geosite，可关）
 8. **rules**：由 `rules::build()` 生成的最终有序列表
@@ -210,6 +210,12 @@ AppConfig {
 10. **warnings**：订阅缺失、SSH 未配置、端口冲突等，回传前端展示
 
 > mihomo 的 `-t` 测试模式用于 CI 与"应用前校验"，永远不要生成后不校验就重启核心。
+
+### 6.1 分享链接和订阅缓存
+
+`labvpn_core::subscription::prepare` 识别 Clash YAML、逐行分享链接和 Base64 订阅。原生 YAML 沿用原文。分享链接按协议解析并生成 `proxies`，用 `x-labvpn-links` 记录原格式与跳过的条数。重复名称和内置出口同名时依次加上 `-01`、`-02` 等后缀。
+
+桌面端先拉取并解析，再串行写入独立档案和当前 `profiles/profile.yaml`。文件以私有权限原子替换，配置写入失败时恢复原缓存。所有分享链接都用本地 provider。核心读取 `providers/sub.yaml`，手动选择器读取同一份转换结果中的全部节点，界面摘要只预览前 200 个名称。
 
 ## 7. 生命周期与状态机
 
@@ -310,7 +316,7 @@ AppConfig {
 | 扩展点 | 位置 | 方式 |
 |---|---|---|
 | 规则预设 | `crates/labvpn-core/src/rules/` | 新增 `RulePreset` 实现 + 数据文件 |
-| 订阅格式 | `crates/labvpn-core/src/subscription/` | `SubscriptionParser` trait |
+| 订阅格式 | `crates/labvpn-core/src/subscription/` | 通过 `prepare` 识别格式，协议解析放在 `links/` |
 | 新出口协议 | mihomo 原生支持优先；`generator/proxies.rs` 映射 | 不改流量路径 |
 | 新平台 | `platform/` | 实现 `PlatformService` trait |
 | 新提权操作 | `docs/ARCHITECTURE.md` §8 协议 | helper + 客户端 + 测试先行 |

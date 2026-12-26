@@ -8,8 +8,8 @@
 [![Release](https://img.shields.io/github/v/release/echo-edai/LabVPN-client?color=8b5cf6)](https://github.com/echo-edai/LabVPN-client/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-LabVPN integrates **Clash/mihomo subscription + campus VPN + SSH outbound** into one desktop app:
-three independent config panels, one merged config, tuned routing rules, and a local network dashboard.
+LabVPN combines subscription nodes, campus VPN and SSH forwarding in one desktop app.
+Configure each service separately, then use the routing rules and network dashboard to track where traffic goes.
 The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
 Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLinux. **fdu-connect is bundled.**
 
@@ -48,6 +48,8 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
 - **Node selection**: manual pin (hot-switch) or automatic lowest-latency with custom test URL /
   interval / tolerance (mihomo `url-test`).
 - **Tray menu** shows the core and campus VPN status. Connect, cancel, disconnect, switch nodes or open settings.
+- **Subscriptions** accept Clash / mihomo YAML, line-separated links and Base64 lists via HTTP, HTTPS or local files.
+  LabVPN converts SS, SSR, VMess, VLESS, Trojan and Hysteria 2 links locally. Click Refresh to update the cached nodes.
 - **Routing diagnostics** compare the predicted route with a live connection. Filter the active connections
   table by destination, rule or node. [Dark example](docs/screenshots/live-routes-dark.png) · [Light example](docs/screenshots/live-routes-light.png)
 - **Network dashboard**: local traffic history by category (24h/7d/30d), direct/proxy egress IP,

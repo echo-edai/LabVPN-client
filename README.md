@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-1f6feb)](#平台支持)
 
-LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌面客户端：
+LabVPN 把订阅节点、校内 VPN 和公网 SSH 中转整合进一个桌面客户端。
 **三项并行配置、一处融合、一套特调分流规则、一个网络看板**。校内 VPN 支持**复旦大学**（aTrust 浏览器登录）与**同济大学**（MotionPro 账号密码登录）。
 基于 Tauri 2 与 mihomo（Clash.Meta），支持 macOS / Windows / Ubuntu / AlmaLinux，内置 fdu-connect，安装即用。
 
@@ -59,7 +59,7 @@ LabVPN 把「Clash 订阅 + 校内 VPN + 公网 SSH 中转」整合进一个桌�
   **自动跳过 VPN、校内流量全部直连**；辅以本机 IP 段、内网探针（绑定物理网卡绕过第三方 TUN）、
   Wi-Fi SSID。同济没有内置探测目标，默认始终连接 VPN，可自行填写。
 - **三项并行配置**（可任意组合启用，不是强制步骤）
-  1. **订阅**：保存多条 Clash/mihomo 订阅并一键切换，自动拉取、显示节点数/流量/到期；
+  1. **订阅**支持 Clash / mihomo YAML、逐行分享链接和 Base64 订阅，可保存多条地址并一键切换。
   2. **校内 VPN**：复旦在弹出的窗口完成统一身份认证（aTrust），会话加密存本机，有效期内重连不再弹窗；
      同济填写统一身份认证的账号和密码（MotionPro，学校官方 VPN 的登录方式）；
      也支持旧版 EasyConnect 账号密码，或复用本机已有的 SOCKS5 服务；
@@ -170,7 +170,7 @@ cargo test -p labvpn-core
 - [x] 同济大学 VPN：MotionPro 账号密码登录
 - [x] 文档截图与小红书图片更新
 - [ ] 正式签名与公证发布（需要证书）
-- [ ] 分享链接 / Base64 订阅转换
+- [x] 分享链接 / Base64 订阅转换（SS、SSR、VMess、VLESS、Trojan、Hysteria 2）
 - [ ] macOS「系统设置 → VPN」中显示（Network Extension，需要 Apple 证书）
 
 ## 安全与隐私
