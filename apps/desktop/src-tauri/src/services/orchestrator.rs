@@ -226,7 +226,7 @@ async fn connect_steps(
             )
             .await??;
     }
-    let (controller, port_warnings) = cancel
+    let (mixed, controller, port_warnings) = cancel
         .until(
             expected_epoch,
             super::ports::choose(
@@ -249,10 +249,15 @@ async fn connect_steps(
                     .flatten(),
                 config.dual_campus().then_some(config.tongji_vpn.socks_port),
                 mode == EngineMode::Tun,
+                mode == EngineMode::SystemProxy && config.engine.system_proxy,
             ),
         )
         .await??;
-    if controller != config.engine.controller_port {
+    config.engine.mixed_port = mixed;
+    // 系统稍后就会放开的端口只避开这一次，不改用户的设置。
+    if controller != config.engine.controller_port
+        && !super::ports::lingering(config.engine.controller_port).await
+    {
         let _profile = cancel
             .until(expected_epoch, state.subscription_operation.lock())
             .await?;
@@ -262,8 +267,8 @@ async fn connect_steps(
             saved.engine.controller_port = controller;
             state.save_config(saved)?;
         }
-        config.engine.controller_port = controller;
     }
+    config.engine.controller_port = controller;
     for notice in port_warnings {
         state.logs.info("ports", notice);
     }

@@ -25,8 +25,9 @@ impl Listener {
     async fn free(self) -> bool {
         match self {
             // 登记是本地文件，不能据此向任意远端发起连接。
+            // 只看还有没有人监听，系统稍后才放开端口不算残留。
             Self::Tcp(addr) if addr.ip().is_loopback() => {
-                super::ports::available_at(addr, false).await.is_ok()
+                super::ports::available_at(addr, true).await.is_ok()
             }
             Self::Tcp(addr) => platform::probe_tcp_listener(addr).is_ok(),
             Self::Udp(addr) => UdpSocket::bind(addr).is_ok(),
@@ -246,6 +247,24 @@ mod tests {
         assert!(!path.exists());
         assert!(held.local_addr().is_ok());
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn port_held_by_the_system_counts_as_released() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        assert!(super::super::ports::lingering(held.local_addr().unwrap().port()).await);
+        assert!(
+            Listener::local(held.local_addr().unwrap().port())
+                .free()
+                .await
+        );
+        assert!(
+            !Listener::local(server.local_addr().unwrap().port())
+                .free()
+                .await
+        );
     }
 
     #[tokio::test]

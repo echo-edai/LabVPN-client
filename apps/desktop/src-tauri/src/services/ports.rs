@@ -9,27 +9,41 @@ use crate::dto::EngineStatus;
 use crate::error::{CmdResult, CommandError};
 
 /// 混合端口是客户端入口，只允许内部控制端口在冲突时换号。
+/// `follow` 表示系统代理会跟随实际端口，这时可以临时避开系统还没放开的端口。
 pub(super) async fn choose(
-    mixed: u16,
+    mut mixed: u16,
     controller: u16,
     campus_socks: Option<u16>,
     campus_forward: Option<u16>,
     tongji_socks: Option<u16>,
     helper: bool,
-) -> CmdResult<(u16, Vec<String>)> {
+    follow: bool,
+) -> CmdResult<(u16, u16, Vec<String>)> {
     if campus_socks == Some(mixed) || tongji_socks == Some(mixed) {
         return Err(campus_port_conflict(mixed));
     }
     if campus_forward == Some(mixed) {
         return Err(forward_port_conflict(mixed));
     }
-    available(mixed, helper).await.map_err(|err| {
-        CommandError::new(
-            "port",
-            format!("混合代理端口 127.0.0.1:{mixed} 不可用，请释放或在设置中修改 / Mixed proxy port is unavailable; free it or change it in Settings: {err}"),
-        )
-    })?;
     let mut warnings = Vec::new();
+    if let Err(err) = available(mixed, helper).await {
+        if !(follow && lingering(mixed).await) {
+            return Err(CommandError::new(
+                "port",
+                format!("混合代理端口 127.0.0.1:{mixed} 不可用，请释放或在设置中修改 / Mixed proxy port is unavailable; free it or change it in Settings: {err}"),
+            ));
+        }
+        let mut avoid = vec![controller, super::helper::default_port()];
+        avoid.extend(
+            campus_socks
+                .into_iter()
+                .chain(campus_forward)
+                .chain(tongji_socks),
+        );
+        let next = replacement(mixed, &avoid).await?;
+        warnings.push(format!("系统还没放开混合端口 {mixed}，这次改用 {next} / Port {mixed} is still held by the system, using {next} this time"));
+        mixed = next;
+    }
     let controller = pick(
         controller,
         "控制端口 / Controller port",
@@ -43,7 +57,7 @@ pub(super) async fn choose(
         &mut warnings,
     )
     .await?;
-    Ok((controller, warnings))
+    Ok((mixed, controller, warnings))
 }
 
 pub(super) fn campus_port_conflict(port: u16) -> CommandError {
@@ -103,6 +117,12 @@ async fn pick(
         "port",
         format!("{label} {preferred} 及邻近端口不可用 / No available port: {reason}"),
     ))
+}
+
+/// 没有人监听，却绑定不了。macOS 会把 root 用过的端口对普通用户多保留约 30 秒，
+/// 从「所有软件」换成「只有浏览器」时就会遇到。
+pub(super) async fn lingering(port: u16) -> bool {
+    available(port, false).await.is_err() && available(port, true).await.is_ok()
 }
 
 pub(super) async fn available(port: u16, helper: bool) -> io::Result<()> {
@@ -370,7 +390,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let (controller, warnings) = choose(port, port, None, None, None, true).await.unwrap();
+        let (_, controller, warnings) = choose(port, port, None, None, None, true, false)
+            .await
+            .unwrap();
         assert_ne!(port, controller, "同次连接的端口不能重复");
         assert_eq!(warnings.len(), 1);
         assert!(!warnings[0].contains("已被其他程序占用"));
@@ -396,10 +418,35 @@ mod tests {
     async fn busy_mixed_port_fails_without_switching_client_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let error = choose(port, port, None, None, None, true)
+        for (helper, follow) in [(true, false), (false, true)] {
+            let error = choose(port, port, None, None, None, helper, follow)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains(&format!("127.0.0.1:{port}")));
+        }
+    }
+
+    // 现有连接占着的本机端口没有人监听，在 Linux 上也绑定不了，与 macOS 保留 root 端口时相同。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn port_held_by_the_system_is_avoided_only_when_the_proxy_follows() {
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let controller = free_port(&[port]).unwrap();
+        assert!(lingering(port).await);
+        let (mixed, _, warnings) = choose(port, controller, None, None, None, false, true)
             .await
-            .unwrap_err();
-        assert!(error.message.contains(&format!("127.0.0.1:{port}")));
+            .unwrap();
+        assert_ne!(mixed, port);
+        assert_eq!(warnings.len(), 1);
+        assert!(choose(port, controller, None, None, None, false, false)
+            .await
+            .is_err());
+        let (mixed, ..) = choose(port, controller, None, None, None, true, false)
+            .await
+            .unwrap();
+        assert_eq!(mixed, port);
     }
 
     #[tokio::test]
@@ -413,13 +460,14 @@ mod tests {
         } else {
             18000
         };
-        let (controller, warnings) = choose(
+        let (_, controller, warnings) = choose(
             mixed,
             campus,
             Some(campus),
             Some(campus + 1),
             Some(campus + 2),
             true,
+            false,
         )
         .await
         .unwrap();
