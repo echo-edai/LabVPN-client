@@ -2922,12 +2922,11 @@ mod tests {
 
     #[tokio::test]
     async fn no_listener_is_not_a_handshake_timeout() {
-        let port = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // 只绑定、不监听：并行测试启动的子进程会短暂继承刚关闭的监听，让端口看起来仍有人应答。
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
         let error = check_socks5(port).await.unwrap_err();
         assert!(error.contains("没有程序在监听"), "{error}");
     }
