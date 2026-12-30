@@ -19,6 +19,21 @@ use chrono::{Local, NaiveDate};
 
 use crate::dto::LogEntry;
 
+// 进程回收也会在没有 AppState 的低层执行，警告需要进入同一份运行日志。
+static CLEANUP_LOG: std::sync::OnceLock<std::sync::Weak<LogStore>> = std::sync::OnceLock::new();
+
+pub(crate) fn register_cleanup_log(logs: &std::sync::Arc<LogStore>) {
+    let _ = CLEANUP_LOG.set(std::sync::Arc::downgrade(logs));
+}
+
+pub(super) fn cleanup_warning(message: String) {
+    if let Some(logs) = CLEANUP_LOG.get().and_then(std::sync::Weak::upgrade) {
+        logs.warn("cleanup", message);
+    } else {
+        log::warn!("{message}");
+    }
+}
+
 /// 内存保留条数。
 const MAX_ENTRIES: usize = 2000;
 /// 归档文件保留天数。

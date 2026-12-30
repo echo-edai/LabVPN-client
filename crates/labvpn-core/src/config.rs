@@ -536,6 +536,17 @@ pub struct SshProxyConfig {
     pub routes: Vec<SshRoute>,
 }
 
+impl SshProxyConfig {
+    /// 配置了目标才需要加载凭据，空行不算目标。
+    pub fn routes_configured(&self) -> bool {
+        self.enabled
+            && self
+                .routes
+                .iter()
+                .any(|route| !route.value.trim().is_empty())
+    }
+}
+
 impl Default for SshProxyConfig {
     fn default() -> Self {
         Self {

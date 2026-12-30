@@ -73,6 +73,7 @@ impl MihomoApi {
     pub fn new(port: u16, secret: String) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -367,6 +368,75 @@ impl MihomoApi {
             .and_then(serde_json::Value::as_u64)
             .map(|delay| delay as u32)
             .ok_or_else(|| CommandError::new("mihomo", "延迟响应缺少 delay 字段"))
+    }
+
+    /// provider 成员通常不在 /proxies 中。两种请求共用单节点的五秒预算。
+    pub(super) async fn node_delay(
+        &self,
+        name: &str,
+        url: &str,
+        provider: bool,
+    ) -> Result<u32, crate::dto::NodeStatus> {
+        use crate::dto::NodeStatus;
+        let name = encode_segment(name);
+        let provider_path = format!(
+            "/providers/proxies/{}/{name}/healthcheck",
+            labvpn_core::rules::names::PROVIDER_SUB
+        );
+        let proxy_path = format!("/proxies/{name}/delay");
+        let paths = if provider {
+            [&provider_path, &proxy_path]
+        } else {
+            [&proxy_path, &provider_path]
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for path in paths {
+                let response = self
+                    .request(reqwest::Method::GET, path)
+                    .query(&[("url", url), ("timeout", "5000")])
+                    .send()
+                    .await
+                    .map_err(|_| NodeStatus::Error)?;
+                match response.status().as_u16() {
+                    404 => continue,
+                    408 | 504 => return Err(NodeStatus::Timeout),
+                    200 => {
+                        #[derive(serde::Deserialize)]
+                        struct Delay {
+                            delay: u32,
+                        }
+                        let delay = response
+                            .json::<Delay>()
+                            .await
+                            .map_err(|_| NodeStatus::Error)?
+                            .delay;
+                        return if delay == 0 {
+                            Err(NodeStatus::Timeout)
+                        } else {
+                            Ok(delay)
+                        };
+                    }
+                    _ => return Err(NodeStatus::Error),
+                }
+            }
+            Err(NodeStatus::Error)
+        })
+        .await
+        .unwrap_or(Err(NodeStatus::Timeout))
+    }
+
+    /// 只查询一个组，避免每次列节点都反序列化所有历史。
+    pub(super) async fn current(&self, group: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Choice {
+            now: Option<String>,
+        }
+        let path = format!("/proxies/{}", encode_segment(group));
+        tokio::time::timeout(Duration::from_secs(1), self.get_json::<Choice>(&path))
+            .await
+            .ok()?
+            .ok()?
+            .now
     }
 
     /// 读取全部代理组。

@@ -182,6 +182,9 @@ pub struct ProxyProvider {
     pub path: String,
     /// 更新间隔（秒），file 类型为 0
     pub interval: u32,
+    /// 远程订阅公告过滤
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_filter: Option<String>,
     /// 健康检查
     pub health_check: HealthCheck,
 }

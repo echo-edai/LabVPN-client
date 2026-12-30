@@ -10,6 +10,29 @@ use labvpn_core::rules::{names, providers};
 const RULE_SET: &str = "https://example.org/source.list";
 
 #[test]
+fn filtering_notices_only_changes_the_provider_filter() {
+    let mut config = AppConfig::default();
+    config.subscription.enabled = true;
+    config.subscription.url = "https://example.invalid/profile".into();
+    config.subscription.update_interval_hours = 8;
+    let render = |profile| {
+        let ctx = RuntimeContext {
+            profile,
+            ..Default::default()
+        };
+        let generated = generate(&config, &ctx).unwrap();
+        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&generated.yaml).unwrap()
+    };
+    let mut expected = render(ProfileSource::Remote);
+    let provider = &mut expected["proxy-providers"]["sub"];
+    assert_eq!(provider["type"], "http");
+    assert_eq!(provider["interval"], 8 * 3600);
+    assert!(provider.get("exclude-filter").is_none());
+    provider["exclude-filter"] = labvpn_core::subscription::notice_filter().into();
+    assert_eq!(render(ProfileSource::RemoteFiltered), expected);
+}
+
+#[test]
 fn dual_campus_preserves_fudan_and_routes_specific_tongji_resources() {
     let mut config = AppConfig::default();
     config.tongji_vpn.enabled = true;
@@ -106,7 +129,12 @@ fn dual_campus_only_blocks_the_unavailable_school() {
             on_campus,
             ..Default::default()
         };
-        let plan = generate(&config, &ctx).unwrap().plan;
+        let generated = generate(&config, &ctx).unwrap();
+        assert!(!generated
+            .warnings
+            .iter()
+            .any(|line| line.contains("VPN 尚未连接")));
+        let plan = generated.plan;
         let group = |name| plan.groups.iter().find(|g| g.name == name).unwrap().members[0].as_str();
         assert_eq!(group(names::GROUP_CAMPUS), expected_fudan);
         assert_eq!(group(names::GROUP_TONGJI), expected_tongji);

@@ -3,7 +3,6 @@
 //! 菜单只建一次，之后就地更新文字和勾选。Windows 上替换整份菜单会销毁正在显示的那一份。
 //! 状态来自事件而不是查询引擎：引擎启动时会长时间占用自己的锁。
 
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -15,7 +14,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Listener, Manager, Wry};
 use tokio::sync::Notify;
 
-use crate::commands::connect::connect_outcome;
+use crate::commands::connect::{connect_outcome, restart_outcome};
 use crate::dto::ProxyGroupInfo;
 use crate::error::CommandError;
 use crate::events;
@@ -23,6 +22,7 @@ use crate::services::orchestrator;
 use crate::state::AppState;
 
 const TRAY_ID: &str = "main";
+const ID_RESTART: &str = "restart";
 const ID_TOGGLE: &str = "toggle";
 const ID_SHOW: &str = "show";
 const ID_MORE: &str = "more";
@@ -32,8 +32,8 @@ const ID_QUIT: &str = "quit";
 const SEPARATOR: char = '\u{1f}';
 /// 单个代理组最多列出的选项，其余在窗口里选。
 const MAX_CHOICES: usize = 60;
-/// 代理组子菜单插在「状态、校内 VPN、分隔线、连接」之后。
-const FIRST_GROUP: usize = 4;
+/// 代理组子菜单插在「状态、校内 VPN、分隔线、连接、重新连接」之后。
+const FIRST_GROUP: usize = 5;
 /// 一次连接会连发多个状态事件，合并后再更新菜单。
 const SETTLE: Duration = Duration::from_millis(150);
 
@@ -110,6 +110,8 @@ struct View {
     status: String,
     campus: &'static str,
     toggle: &'static str,
+    restart: &'static str,
+    can_restart: bool,
     groups: Vec<GroupView>,
     show: &'static str,
     settings: &'static str,
@@ -148,33 +150,30 @@ fn view(language: Language, now: &Now) -> View {
     let status = match engine.state.as_str() {
         "running" => {
             let mode = if engine.mode.as_deref() == Some("tun") {
-                text("TUN 全流量", "TUN (all traffic)")
+                text("所有软件", "All apps")
             } else {
-                text("系统代理", "System proxy")
+                text("只有浏览器等软件", "Browsers and similar apps only")
             };
-            format!("{} · {mode}", text("核心已启动", "Core running"))
+            format!("{} · {mode}", text("已连接", "Connected"))
         }
         "starting" => text("正在连接…", "Connecting…").to_string(),
         "error" => text("连接异常", "Connection error").to_string(),
         _ => text("未连接", "Disconnected").to_string(),
     };
     let campus = match now.campus {
-        CampusNow::Off => text("校内 VPN：未启用", "Campus VPN: off"),
-        CampusNow::Stopped => text("校内 VPN：未连接", "Campus VPN: not connected"),
-        CampusNow::NotNeeded => text(
-            "校内 VPN：在校内，无需连接",
-            "Campus VPN: not needed on campus",
-        ),
-        CampusNow::SigningIn => text("校内 VPN：正在登录…", "Campus VPN: signing in…"),
-        CampusNow::Ready => text("校内 VPN：已连接", "Campus VPN: connected"),
-        CampusNow::Failed => text("校内 VPN：异常", "Campus VPN: error"),
+        CampusNow::Off => text("校园网：未启用", "Campus: off"),
+        CampusNow::Stopped => text("校园网：未连接", "Campus: not connected"),
+        CampusNow::NotNeeded => text("校园网：在校内，无需连接", "Campus: not needed on campus"),
+        CampusNow::SigningIn => text("校园网：正在登录…", "Campus: signing in…"),
+        CampusNow::Ready => text("校园网：已连接", "Campus: connected"),
+        CampusNow::Failed => text("校园网：异常", "Campus: error"),
         CampusNow::DualReady => text("复旦与同济均可用", "Fudan and Tongji ready"),
         CampusNow::DualPartial => text("双校 VPN 仅一校可用", "Only one campus ready"),
     };
     let toggle = if engine.running {
         text("断开", "Disconnect")
     } else if engine.starting() {
-        text("取消连接", "Cancel connecting")
+        text("取消", "Cancel")
     } else {
         text("连接", "Connect")
     };
@@ -183,6 +182,8 @@ fn view(language: Language, now: &Now) -> View {
         status,
         campus,
         toggle,
+        restart: text("重新连接", "Reconnect"),
+        can_restart: engine.running && !engine.starting(),
         groups: if engine.running {
             group_views(language, &now.groups)
         } else {
@@ -247,6 +248,7 @@ fn group_views(language: Language, groups: &[ProxyGroupInfo]) -> Vec<GroupView> 
 #[derive(Debug, PartialEq, Eq)]
 enum Click {
     Toggle,
+    Restart,
     Show,
     Settings,
     Quit,
@@ -256,6 +258,7 @@ enum Click {
 impl Click {
     fn parse(id: &str) -> Option<Self> {
         match id {
+            ID_RESTART => Some(Self::Restart),
             ID_TOGGLE => Some(Self::Toggle),
             ID_SHOW | ID_MORE => Some(Self::Show),
             ID_SETTINGS => Some(Self::Settings),
@@ -299,6 +302,7 @@ struct Menus {
     status: MenuItem<Wry>,
     campus: MenuItem<Wry>,
     toggle: MenuItem<Wry>,
+    restart: MenuItem<Wry>,
     show: MenuItem<Wry>,
     settings: MenuItem<Wry>,
     quit: MenuItem<Wry>,
@@ -347,6 +351,7 @@ impl Menus {
         let status = item("status", &view.status, false)?;
         let campus = item("campus", view.campus, false)?;
         let toggle = item(ID_TOGGLE, view.toggle, true)?;
+        let restart = item(ID_RESTART, view.restart, view.can_restart)?;
         let show = item(ID_SHOW, view.show, true)?;
         let settings = item(ID_SETTINGS, view.settings, true)?;
         let quit = item(ID_QUIT, view.quit, true)?;
@@ -358,6 +363,7 @@ impl Menus {
                 &campus,
                 &line()?,
                 &toggle,
+                &restart,
                 &line()?,
                 &show,
                 &settings,
@@ -370,6 +376,7 @@ impl Menus {
             status,
             campus,
             toggle,
+            restart,
             show,
             settings,
             quit,
@@ -381,6 +388,8 @@ impl Menus {
         self.status.set_text(&view.status)?;
         self.campus.set_text(view.campus)?;
         self.toggle.set_text(view.toggle)?;
+        self.restart.set_text(view.restart)?;
+        self.restart.set_enabled(view.can_restart)?;
         self.show.set_text(view.show)?;
         self.settings.set_text(view.settings)?;
         self.quit.set_text(view.quit)?;
@@ -575,8 +584,8 @@ fn clicked(app: &AppHandle, click: Click) {
             let _ = app.emit_to("main", events::NAVIGATE_SETTINGS, ());
         }
         Click::Quit => app.exit(0),
-        Click::Toggle => {
-            tauri::async_runtime::spawn(toggle(app.clone()));
+        Click::Toggle | Click::Restart => {
+            tauri::async_runtime::spawn(toggle(app.clone(), click == Click::Restart));
         }
         Click::Select { group, name } => {
             tauri::async_runtime::spawn(select(app.clone(), group, name));
@@ -585,17 +594,22 @@ fn clicked(app: &AppHandle, click: Click) {
 }
 
 /// 已连接时断开，正在连接时取消，否则连接。
-async fn toggle(app: AppHandle) {
+async fn toggle(app: AppHandle, restart: bool) {
     let state = app.state::<AppState>();
     let engine = app.state::<Tray>().engine();
-    if engine.running || engine.starting() {
+    if !restart && (engine.running || engine.starting()) {
         if let Err(err) = orchestrator::disconnect(state.inner()).await {
             report(&app, err);
         }
         return;
     }
-    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
-    match connect_outcome(state.inner()).await {
+    let epoch = state.disconnect_epoch.current();
+    let result = if restart {
+        restart_outcome(state.inner()).await
+    } else {
+        connect_outcome(state.inner()).await
+    };
+    match result {
         Ok(outcome) => {
             // 校内 VPN 失败不会中断连接，但用户要能看到原因。
             if (outcome.vpn.enabled && outcome.vpn.state == "error")
@@ -609,27 +623,25 @@ async fn toggle(app: AppHandle) {
             events::emit(&app, events::TRAY_CONNECTED, outcome);
         }
         // 用户自己取消的连接不是失败。
-        Err(_) if state.disconnect_epoch.load(Ordering::Acquire) != epoch => {}
+        Err(err) if err.code == "lifecycle" && state.disconnect_epoch.current() != epoch => {}
         Err(err) => report(&app, err),
     }
 }
 
 async fn select(app: AppHandle, group: String, name: String) {
     let state = app.state::<AppState>();
-    match state.engine.select_proxy(&group, &name).await {
-        Ok(()) => state
-            .logs
-            .info("engine", format!("切换代理组：{group} -> {name}")),
-        Err(err) => report(&app, err),
+    if let Err(err) = crate::services::nodes::select_group(&state, &group, name).await {
+        report(&app, err);
     }
     refresh(&app);
 }
 
 /// 托盘上看不到失败原因，打开窗口提示。
 fn report(app: &AppHandle, err: CommandError) {
-    app.state::<AppState>()
-        .logs
-        .error("tray", format!("托盘操作失败：{err}"));
+    app.state::<AppState>().logs.error(
+        "tray",
+        format!("托盘操作失败：{}", crate::services::vpn::safe_error(&err)),
+    );
     crate::show_main_window(app);
     events::emit(app, events::TRAY_FAILED, err);
 }
@@ -672,14 +684,14 @@ mod tests {
             (
                 "running",
                 Some("tun"),
-                "核心已启动 · TUN 全流量",
-                "Core running · TUN (all traffic)",
+                "已连接 · 所有软件",
+                "Connected · All apps",
             ),
             (
                 "running",
                 Some("systemProxy"),
-                "核心已启动 · 系统代理",
-                "Core running · System proxy",
+                "已连接 · 只有浏览器等软件",
+                "Connected · Browsers and similar apps only",
             ),
             ("error", None, "连接异常", "Connection error"),
         ] {
@@ -696,7 +708,7 @@ mod tests {
         for (state, zh, en) in [
             ("idle", "连接", "Connect"),
             ("error", "连接", "Connect"),
-            ("starting", "取消连接", "Cancel connecting"),
+            ("starting", "取消", "Cancel"),
             ("running", "断开", "Disconnect"),
         ] {
             let current = now(engine(state, None), CampusNow::Off);
@@ -728,28 +740,24 @@ mod tests {
     #[test]
     fn shows_the_campus_vpn_state() {
         for (campus, zh, en) in [
-            (CampusNow::Off, "校内 VPN：未启用", "Campus VPN: off"),
+            (CampusNow::Off, "校园网：未启用", "Campus: off"),
             (
                 CampusNow::Stopped,
-                "校内 VPN：未连接",
-                "Campus VPN: not connected",
+                "校园网：未连接",
+                "Campus: not connected",
             ),
             (
                 CampusNow::NotNeeded,
-                "校内 VPN：在校内，无需连接",
-                "Campus VPN: not needed on campus",
+                "校园网：在校内，无需连接",
+                "Campus: not needed on campus",
             ),
             (
                 CampusNow::SigningIn,
-                "校内 VPN：正在登录…",
-                "Campus VPN: signing in…",
+                "校园网：正在登录…",
+                "Campus: signing in…",
             ),
-            (
-                CampusNow::Ready,
-                "校内 VPN：已连接",
-                "Campus VPN: connected",
-            ),
-            (CampusNow::Failed, "校内 VPN：异常", "Campus VPN: error"),
+            (CampusNow::Ready, "校园网：已连接", "Campus: connected"),
+            (CampusNow::Failed, "校园网：异常", "Campus: error"),
         ] {
             let current = now(engine("running", Some("tun")), campus);
             assert_eq!(view(Language::ZhCn, &current).campus, zh);
@@ -861,6 +869,7 @@ mod tests {
 
     #[test]
     fn a_click_names_the_action() {
+        assert_eq!(Click::parse(ID_RESTART), Some(Click::Restart));
         assert_eq!(Click::parse(ID_TOGGLE), Some(Click::Toggle));
         assert_eq!(Click::parse(ID_SHOW), Some(Click::Show));
         assert_eq!(Click::parse(ID_MORE), Some(Click::Show));

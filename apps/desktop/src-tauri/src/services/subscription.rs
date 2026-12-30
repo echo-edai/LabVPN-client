@@ -88,8 +88,11 @@ async fn candidate_proxies(
             None
         }
     };
-    let system_proxy =
-        crate::platform::system_proxy_port().map(|port| format!("http://127.0.0.1:{port}"));
+    let system_proxy = tokio::task::spawn_blocking(crate::platform::system_proxy_port)
+        .await
+        .ok()
+        .flatten()
+        .map(|port| format!("http://127.0.0.1:{port}"));
     let custom_proxy = config.fetch_proxy.as_deref().and_then(normalize_proxy);
     let env_proxy = [
         "HTTPS_PROXY",
@@ -258,7 +261,7 @@ fn save_profile(path: &std::path::Path, content: &str) -> CmdResult<()> {
     Ok(())
 }
 
-fn profile_cache_path(paths: &AppPaths, id: &str) -> CmdResult<std::path::PathBuf> {
+pub(super) fn profile_cache_path(paths: &AppPaths, id: &str) -> CmdResult<std::path::PathBuf> {
     let safe = id
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -284,35 +287,35 @@ fn read_cache(path: &std::path::Path) -> CmdResult<Option<String>> {
 }
 
 /// 当前档案、活动缓存和配置一起更新。保存失败时恢复旧缓存。
-fn save_active(
+async fn save_active(
     state: &AppState,
     mut config: AppConfig,
     profile: Option<&PreparedSubscription<'_>>,
     write_named: bool,
 ) -> CmdResult<bool> {
+    state.nodes.wait_cancelled().await;
     let paths = &state.paths;
     std::fs::create_dir_all(&paths.profiles_dir)?;
     let active = &paths.profile_file;
     let old = read_cache(active)?;
     let sub = &mut config.subscription;
     let mut updated = Vec::new();
-    if let Some(profile) = profile {
-        // 切换或刷新后，手动固定的节点可能已经消失。避免代理组退回 DIRECT。
-        let node = &mut config.node_selection;
-        if node.mode == NodeSelectionMode::Manual
-            && !profile.profile.proxy_names.is_empty()
-            && profile.profile.provider_names.is_empty()
-            && !profile
-                .profile
-                .proxy_names
+    let catalog = profile.map(core_sub::Catalog::from_profile).transpose()?;
+    // 切换、删除或刷新后，失效的手动选择回到自动组。
+    let node = &mut config.node_selection;
+    if node.mode == NodeSelectionMode::Manual
+        && !catalog.as_ref().is_some_and(|c| {
+            c.nodes
                 .iter()
-                .any(|name| Some(name) == node.selected.as_ref())
-        {
-            node.mode = NodeSelectionMode::Auto;
-            node.selected = None;
-        }
+                .any(|(name, _)| Some(name) == node.selected.as_ref())
+        })
+    {
+        node.mode = NodeSelectionMode::Auto;
+        node.selected = None;
+    }
+    if let (Some(profile), Some(catalog)) = (profile, catalog.as_ref()) {
         sub.use_remote_provider &= !local_only(&sub.url, profile.format);
-        sub.proxy_count = Some(profile.profile.proxy_count());
+        sub.proxy_count = Some(catalog.nodes.len());
         if write_named {
             let named = profile_cache_path(paths, sub.active_id.as_deref().unwrap_or_default())?;
             let previous = read_cache(&named)?;
@@ -350,6 +353,14 @@ fn save_active(
             }
         }
         return Err(error);
+    }
+    if let Some(catalog) = catalog {
+        if super::nodes::prune(paths, &state.config_snapshot().subscription, &catalog).is_err() {
+            // 活动订阅已提交，缓存写入异常不能阻断核心重载。读取时仍按现存节点过滤。
+            state
+                .logs
+                .warn("nodes", "无法更新测速缓存 / Could not update delay cache");
+        }
     }
     Ok(reload)
 }
@@ -527,7 +538,7 @@ async fn download(
     }
     config.ui.setup_completed = true;
     let info = info_with_summary(&config.subscription, Some(summary));
-    let reload = persist && save_active(state, config, Some(&prepared), true)?;
+    let reload = persist && save_active(state, config, Some(&prepared), true).await?;
     state.logs.info(
         "subscription",
         format!(
@@ -541,9 +552,13 @@ async fn download(
 async fn reload_if_running(state: &AppState) {
     if state.engine.is_running().await {
         if let Err(err) = crate::services::orchestrator::apply_config(state).await {
-            state
-                .logs
-                .warn("subscription", format!("订阅已更新，但重载核心失败：{err}"));
+            state.logs.warn(
+                "subscription",
+                format!(
+                    "订阅已更新，但重载核心失败：{}",
+                    super::vpn::safe_error(&err)
+                ),
+            );
         }
     }
 }
@@ -553,7 +568,13 @@ pub fn node_candidates(paths: &AppPaths) -> CmdResult<Vec<String>> {
     let Some(content) = read_cache(&paths.profile_file)? else {
         return Ok(Vec::new());
     };
-    Ok(core_sub::prepare(&content)?.profile.proxy_names)
+    Ok(
+        core_sub::Catalog::from_profile(&core_sub::prepare(&content)?)?
+            .nodes
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+    )
 }
 
 /// 远程 provider 也需要同步最新导入的节点，避免切换订阅后使用上次的缓存。
@@ -573,17 +594,27 @@ pub async fn runtime_profile(
         ));
     }
     let content = std::fs::read_to_string(&state.paths.profile_file)?;
-    let profile = core_sub::prepare(&content)?;
-    let source = if current.use_remote_provider && !local_only(&current.url, profile.format) {
+    provider_content(&current, &content)
+}
+
+fn provider_content(
+    current: &SubscriptionConfig,
+    content: &str,
+) -> CmdResult<(ProfileSource, String)> {
+    let profile = core_sub::prepare(content)?;
+    let catalog = core_sub::Catalog::from_profile(&profile)?;
+    if catalog.normalized
+        || !current.use_remote_provider
+        || local_only(&current.url, profile.format)
+    {
+        return Ok((ProfileSource::Local, catalog.provider()?));
+    }
+    let source = if catalog.notices.is_empty() {
         ProfileSource::Remote
     } else {
-        ProfileSource::Local
+        ProfileSource::RemoteFiltered
     };
-    let yaml = match profile.yaml {
-        std::borrow::Cow::Borrowed(_) => content,
-        std::borrow::Cow::Owned(converted) => converted,
-    };
-    Ok((source, yaml))
+    Ok((source, profile.yaml.into_owned()))
 }
 
 /// 刷新当前订阅（应用启动/定时任务调用）。
@@ -666,7 +697,7 @@ pub async fn select_saved(state: &AppState, id: &str) -> CmdResult<SubscriptionI
     activate(&mut config.subscription, profile);
     config.ui.setup_completed = true;
     let info = info_with_summary(&config.subscription, Some(prepared.summary()));
-    let reload = save_active(state, config, Some(&prepared), false)?;
+    let reload = save_active(state, config, Some(&prepared), false).await?;
     drop(guard);
     if reload {
         reload_if_running(state).await;
@@ -712,11 +743,12 @@ pub async fn delete_saved(state: &AppState, id: &str) -> CmdResult<ConfigEnvelop
             None
         };
         let prepared = content.as_deref().map(core_sub::prepare).transpose()?;
-        save_active(state, config, prepared.as_ref(), false)?;
+        save_active(state, config, prepared.as_ref(), false).await?;
     } else {
         state.save_config(config)?;
     }
     crate::services::engine::secure_remove(&path);
+    crate::services::engine::secure_remove(&path.with_extension("delays.json"));
     drop(guard);
     if active {
         reload_if_running(state).await;
@@ -739,6 +771,88 @@ pub async fn test_url(state: &AppState, url: &str) -> CmdResult<SubscriptionInfo
 #[cfg(test)]
 mod tests {
     use super::{file_url_to_path, normalize_proxy, percent_decode};
+
+    #[tokio::test]
+    async fn cancel_stalled_subscription_then_reconnect() {
+        use std::sync::Arc;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Mutex,
+            time::{timeout, Duration},
+        };
+
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/profile", server.local_addr().unwrap());
+        let epoch = Arc::new(crate::state::ConnectionEpoch::default());
+        let operation = Arc::new(Mutex::new(()));
+        let connect = || {
+            let (epoch, operation, url) = (epoch.clone(), operation.clone(), url.clone());
+            let expected = epoch.current();
+            tokio::spawn(async move {
+                let _lock = operation.lock().await;
+                epoch
+                    .until(expected, super::fetch_once(&Default::default(), &url, None))
+                    .await
+            })
+        };
+        let first = connect();
+        let (mut silent, _) = server.accept().await.unwrap();
+        assert!(silent.read(&mut [0; 1024]).await.unwrap() > 0);
+        timeout(Duration::from_secs(2), async {
+            epoch.advance();
+            let _disconnect = operation.lock().await;
+            assert!(matches!(first.await.unwrap(), Err(err) if err.code == "lifecycle"));
+        })
+        .await
+        .expect("取消必须立即释放连接事务锁");
+        let next = connect();
+        let (mut socket, _) = server.accept().await.unwrap();
+        assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nproxies: []")
+            .await
+            .unwrap();
+        assert_eq!(next.await.unwrap().unwrap().unwrap().content, "proxies: []");
+    }
+
+    #[test]
+    fn notices_preserve_remote_updates_and_local_filtering() {
+        use labvpn_core::generator::{generate, ProfileSource, RuntimeContext};
+        let mut config = labvpn_core::AppConfig::default();
+        config.subscription.enabled = true;
+        config.subscription.use_remote_provider = true;
+        config.subscription.url = "https://example.invalid/sub".into();
+        config.subscription.update_interval_hours = 7;
+        let notice =
+            "proxies:\n - {name: '剩余流量 1G', type: http, server: 127.0.0.1, port: 80}\n";
+        let node = " - {name: A, type: http, server: 127.0.0.1, port: 80}\n";
+        let yaml = format!("{notice}{node}");
+        for (text, filtered) in [(&yaml[..], true), (notice, false)] {
+            let (profile, _) = super::provider_content(&config.subscription, text).unwrap();
+            let ctx = RuntimeContext {
+                profile,
+                ..Default::default()
+            };
+            let generated = generate(&config, &ctx).unwrap();
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+            let provider = &value["proxy-providers"]["sub"];
+            assert_eq!(provider["type"], "http");
+            assert_eq!(provider["interval"], 7 * 3600);
+            assert_eq!(provider.get("exclude-filter").is_some(), filtered);
+        }
+        assert_eq!(
+            super::provider_content(&config.subscription, &format!("{yaml}{node}"))
+                .unwrap()
+                .0,
+            ProfileSource::Local
+        );
+        config.subscription.use_remote_provider = false;
+        let (profile, content) = super::provider_content(&config.subscription, &yaml).unwrap();
+        assert_eq!(profile, ProfileSource::Local);
+        assert!(!content.contains("剩余流量"));
+    }
 
     #[test]
     fn parses_file_urls() {

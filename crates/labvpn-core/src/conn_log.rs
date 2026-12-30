@@ -111,6 +111,30 @@ pub fn rule_text(kind: &str, payload: &str) -> String {
     }
 }
 
+/// 保留拨号、分流和系统错误，只隐藏 URL 中的凭据、路径及查询。
+pub fn redact_urls(line: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !line.contains("://") {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("://") {
+        out.push_str(&rest[..pos + 3]);
+        rest = &rest[pos + 3..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\'))
+            .unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches([',', ')', ';', '。', '，', '）']);
+        let authority = url.split(['/', '?', '#']).next().unwrap_or_default();
+        out.push_str(authority.rsplit('@').next().unwrap_or_default());
+        out.push_str("/***");
+        rest = &rest[url.len()..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// 是否为连接日志行（TCP/UDP/ICMP）。
 pub fn is_connection_line(line: &str) -> bool {
     line.contains("[TCP]") || line.contains("[UDP]") || line.contains("[ICMP]")
@@ -156,6 +180,24 @@ fn is_ssh(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_hide_credentials_and_keep_dial_errors() {
+        let raw = r#"provider "https://user:pass@host.test:443/secret?key=private" (http://[::1]:8888#secret) i/o timeout"#;
+        let safe = redact_urls(raw);
+        assert_eq!(
+            safe,
+            r#"provider "https://host.test:443/***" (http://[::1]:8888/***) i/o timeout"#
+        );
+        assert_eq!(redact_urls(&safe), safe);
+        for line in [
+            "[TCP] dial 🌍 / A error: connection refused",
+            "Start TUN listening error: permission denied",
+            "[UDP] using 代理[香港]",
+        ] {
+            assert_eq!(redact_urls(line), line);
+        }
+    }
 
     #[test]
     fn classifies_proxy_connection() {

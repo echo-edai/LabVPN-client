@@ -21,4 +21,10 @@ chrono.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_Threading"] }
+windows = { workspace = true, features = [
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+    "Wdk_System_Threading",
+    "Win32_UI_Shell",
+] }

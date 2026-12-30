@@ -43,34 +43,46 @@ struct BuiltRuntime {
 
 /// 连接：检测校园网 → 启动 VPN（必要时）→ 生成配置 → 启动核心 → 切换分组 → 系统代理。
 pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
-    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
-    if !state.startup_ready.load(Ordering::Acquire) || state.exiting.load(Ordering::Acquire) {
-        let detail = state
-            .startup_error
-            .read()
-            .ok()
-            .and_then(|guard| guard.clone());
-        let mut err = CommandError::new("lifecycle", "正在恢复启动环境或退出，请稍后再试");
-        if let Some(detail) = detail {
-            err = err.with_detail(detail);
-        }
-        return Err(err);
-    }
-    if state.disconnect_epoch.load(Ordering::Acquire) != epoch_before {
+    start_locked(state, epoch_before).await
+}
+
+pub(crate) fn check_epoch(state: &AppState, epoch: u64) -> CmdResult<()> {
+    if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch {
         return Err(CommandError::cancelled());
+    }
+    if !state.startup_ready.load(Ordering::Acquire) {
+        return Err(CommandError::new(
+            "lifecycle",
+            "正在清理，请稍后再试 / Cleanup is still in progress",
+        ));
+    }
+    Ok(())
+}
+
+async fn start_locked(state: &AppState, epoch_before: u64) -> CmdResult<ConnectResult> {
+    if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch_before {
+        return Err(CommandError::cancelled());
+    }
+    if !state.startup_ready.load(Ordering::Acquire) {
+        state.logs.info("cleanup", "上次清理未完成，连接前重试");
+        cleanup_locked(state, false, true).await?;
+        check_epoch(state, epoch_before)?;
     }
     state.vpn.allow_sign_in();
     state.tongji.allow_sign_in();
     let result = connect_locked(state, true, epoch_before).await;
-    let still_current = !state.exiting.load(Ordering::Acquire)
-        && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
+    let still_current =
+        !state.exiting.load(Ordering::Acquire) && state.disconnect_epoch.current() == epoch_before;
     state
         .connection_requested
         .store(result.is_ok() && still_current, Ordering::Release);
-    if result.is_err() || !still_current {
-        stop_core(state).await;
-        dual::stop_all(state, &state.config_snapshot()).await;
+    if result.is_err() && still_current {
+        cleanup_locked(state, false, false).await?;
+    }
+    if !still_current {
+        return Err(CommandError::cancelled());
     }
     result
 }
@@ -92,8 +104,13 @@ async fn connect_steps(
     interactive: bool,
     expected_epoch: u64,
 ) -> CmdResult<ConnectResult> {
+    let cancel = &state.disconnect_epoch;
+    cancel
+        .until(expected_epoch, state.nodes.wait_cancelled())
+        .await?;
     let mut config = state.config_snapshot();
     if state.engine.is_running().await {
+        check_epoch(state, expected_epoch)?;
         let engine = state.engine.status().await;
         if engine.state == "error" {
             return Err(CommandError::new(
@@ -104,7 +121,7 @@ async fn connect_steps(
             ));
         }
         let on_campus = if config.campus_vpn.auto_detect_campus {
-            let status = campus::detect(state).await;
+            let status = cancel.until(expected_epoch, campus::detect(state)).await?;
             state.set_last_campus(status.clone()).await;
             events::emit(&state.app, events::CAMPUS_STATUS, status.clone());
             status.on_campus
@@ -145,6 +162,13 @@ async fn connect_steps(
             });
         }
     }
+    check_epoch(state, expected_epoch)?;
+    dual::prepare(state, &config).await;
+    prepare_vpn(state, &config.campus_vpn).await;
+    let (updated, _) = cancel
+        .until(expected_epoch, super::ports::prepare(state, false))
+        .await??;
+    config = updated;
     let errors: Vec<String> = config
         .validate()
         .into_iter()
@@ -158,14 +182,22 @@ async fn connect_steps(
     }
     state.engine.begin_connecting().await;
 
-    let mut warnings: Vec<String> = Vec::new();
-
     // 0) 清理上次异常退出遗留的核心（避免端口被自己的旧进程占用）
-    crate::services::engine::cleanup_stale_core(&state.paths.core_dir);
+    cancel
+        .until(
+            expected_epoch,
+            super::engine::cleanup_stale_core(
+                &state.paths.core_dir,
+                core_bin::resolve_core(&state.app, &state.paths)
+                    .path
+                    .as_deref(),
+            ),
+        )
+        .await??;
 
     // 1) 校园网检测
     let campus_status = if config.campus_vpn.auto_detect_campus {
-        campus::detect(state).await
+        cancel.until(expected_epoch, campus::detect(state)).await?
     } else {
         campus::fallback_status()
     };
@@ -175,53 +207,69 @@ async fn connect_steps(
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
 
     // 2) 先核验固定入口，端口冲突时不要发起新的校内 VPN 登录。
+    check_epoch(state, expected_epoch)?;
     let want_tun = config.engine.tun.enabled;
     let (helper_port, helper_token, helper_ready) =
-        helper_readiness(state, want_tun, interactive, &mut warnings).await;
+        helper_readiness(state, want_tun, interactive, expected_epoch).await?;
     let mode = if helper_ready {
         EngineMode::Tun
     } else {
         EngineMode::SystemProxy
     };
-    // 按需启动的平台没有可安装的服务，原因已在授权失败时给出。
-    if want_tun && !helper_ready && !helper::ON_DEMAND {
-        warnings.push(
-            "TUN 模式需要安装特权 helper（设置页可一键安装）。当前已回退系统代理模式".to_string(),
-        );
-    }
 
     // 先确认自己的旧核心退出，再按实际运行权限探测端口。
     if mode == EngineMode::Tun {
-        helper::stop_core(helper_port, &helper_token).await?;
+        cancel
+            .until(
+                expected_epoch,
+                helper::stop_core(helper_port, &helper_token),
+            )
+            .await??;
     }
-    let (controller, port_warnings) = super::ports::choose(
-        config.engine.mixed_port,
-        config.engine.controller_port,
-        config
-            .campus_vpn
-            .enabled
-            .then_some(config.campus_vpn.socks_port),
-        config
-            .campus_vpn
-            .enabled
-            .then_some(
+    let (controller, port_warnings) = cancel
+        .until(
+            expected_epoch,
+            super::ports::choose(
+                config.engine.mixed_port,
+                config.engine.controller_port,
                 config
                     .campus_vpn
-                    .port_forwarding
-                    .as_ref()
-                    .and_then(|forward| forward.bind_port()),
-            )
-            .flatten(),
-        config.dual_campus().then_some(config.tongji_vpn.socks_port),
-        mode == EngineMode::Tun,
-    )
-    .await?;
-    config.engine.controller_port = controller;
-    warnings.extend(port_warnings);
+                    .enabled
+                    .then_some(config.campus_vpn.socks_port),
+                config
+                    .campus_vpn
+                    .enabled
+                    .then_some(
+                        config
+                            .campus_vpn
+                            .port_forwarding
+                            .as_ref()
+                            .and_then(|forward| forward.bind_port()),
+                    )
+                    .flatten(),
+                config.dual_campus().then_some(config.tongji_vpn.socks_port),
+                mode == EngineMode::Tun,
+            ),
+        )
+        .await??;
+    if controller != config.engine.controller_port {
+        let _profile = cancel
+            .until(expected_epoch, state.subscription_operation.lock())
+            .await?;
+        let mut saved = state.config_snapshot();
+        // 用户可能在授权期间改过设置，不覆盖更新的选择。
+        if saved.engine.controller_port == config.engine.controller_port {
+            saved.engine.controller_port = controller;
+            state.save_config(saved)?;
+        }
+        config.engine.controller_port = controller;
+    }
+    for notice in port_warnings {
+        state.logs.info("ports", notice);
+    }
 
     // 3) 仅连接参数或凭据变化才重新登录，避免无关设置打断校内 SSH。
-    dual::prepare(state, &config).await;
-    prepare_vpn(state, &config.campus_vpn).await;
+    check_epoch(state, expected_epoch)?;
     let vpn_status = if !config.campus_vpn.enabled {
         state.vpn.stop(&config.campus_vpn).await
     } else if skip_vpn {
@@ -241,42 +289,35 @@ async fn connect_steps(
             .await
         {
             Ok(status) => status,
-            Err(err) => {
-                // VPN 失败不阻断整体连接：相关流量会不可达，但其它分流仍可用。
-                warnings.push(format!("校内 VPN 启动失败：{err}"));
-                state.vpn.status(&config.campus_vpn).await
-            }
+            Err(err) if err.code == "cleanup" => return Err(err),
+            Err(_) => state.vpn.status(&config.campus_vpn).await,
         }
     };
 
     // 用户取消复旦认证时不能继续触发第二次登录。
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
-    {
-        dual::stop_all(state, &config).await;
-        return Err(CommandError::cancelled());
-    }
-    let tongji = dual::start(state, &config, interactive, &mut warnings).await;
+    check_epoch(state, expected_epoch)?;
+    let tongji = dual::start(state, &config, interactive).await?;
     // 4) 运行时上下文 + 生成配置
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
-    {
-        dual::stop_all(state, &config).await;
-        return Err(CommandError::cancelled());
+    check_epoch(state, expected_epoch)?;
+    let built = cancel
+        .until(
+            expected_epoch,
+            build_runtime(state, &config, on_campus, mode == EngineMode::Tun),
+        )
+        .await??;
+    let mut generated = generator::generate(&config, &built.context)?;
+    for diagnostic in built.warnings.iter().chain(&generated.warnings) {
+        state
+            .logs
+            .info("orchestrator", super::vpn::safe_error(diagnostic));
     }
-    let built = build_runtime(state, &config, on_campus, mode == EngineMode::Tun).await?;
-    warnings.extend(built.warnings.clone());
-    if vpn_status.state == "error" {
-        if let Some(error) = &vpn_status.last_error {
-            warnings.push(format!("校内 VPN 状态异常：{error}"));
-        }
-    }
-    let generated = generator::generate(&config, &built.context)?;
-    warnings.extend(generated.warnings.clone());
+    // 生成器诊断供预览和日志使用，状态事件及连接结果只携带影响使用的提示。
+    generated.warnings = connection_warnings(&generated.warnings);
 
     // 5) 启动核心
     let resolved = core_bin::resolve_core(&state.app, &state.paths);
     let controller_secret = built.context.controller_secret.clone();
+    check_epoch(state, expected_epoch)?;
     let request = StartRequest {
         generated,
         imported_profile: config.routing.imported_rules.clone(),
@@ -296,13 +337,15 @@ async fn connect_steps(
         assets: built.assets,
         epoch: expected_epoch,
     };
-    let started = state.engine.start(request).await?;
-    for warning in started.warnings {
-        if !warnings.contains(&warning) {
-            warnings.push(warning);
-        }
-    }
+    // 核心句柄和 helper 信息在首次等待前已登记。取消后由持锁的断开流程回收。
+    let started = cancel
+        .until(expected_epoch, state.engine.start(request))
+        .await??;
+    let mut warnings = started.warnings;
     if !config.ui.setup_completed {
+        let _profiles = cancel
+            .until(expected_epoch, state.subscription_operation.lock())
+            .await?;
         let mut updated = state.config_snapshot();
         updated.ui.setup_completed = true;
         if let Err(err) = state.save_config(updated) {
@@ -312,66 +355,101 @@ async fn connect_steps(
         }
     }
 
-    // 6) 校内分组热切换（不重启核心）
-    if tongji.is_some() {
-        if let Err(err) = dual::select_tongji(state, built.context.tongji_running).await {
-            warnings.push(format!(
-                "同济组切换失败 / Tongji route switch failed: {err}"
-            ));
-        }
-    }
-    let primary = if !skip_vpn && config.campus_vpn.enabled && !built.context.vpn_running {
-        dual::unavailable(state, &config).await
-    } else {
-        state
-            .engine
-            .apply_campus_target(skip_vpn || !config.campus_vpn.enabled)
-            .await
-    };
-    if let Err(err) = primary {
-        warnings.push(format!(
-            "校内组切换失败 / Campus route switch failed: {err}"
-        ));
-    }
-
-    // 6.4) 自动模式：显式把总出口切到自动测速组，避免 mihomo 缓存选择残留
-    if config.subscription.enabled && config.node_selection.mode == NodeSelectionMode::Auto {
-        if let Err(err) = state
-            .engine
-            .select_proxy(names::GROUP_PROXY, names::GROUP_AUTO)
-            .await
-        {
-            warnings.push(format!("设置自动选点失败：{err}"));
-        }
-    }
-
-    // 6.5) 手动固定节点：热切换到用户指定节点（自动模式由 mihomo url-test 按自定义间隔测速）
-    if config.subscription.enabled && config.node_selection.mode == NodeSelectionMode::Manual {
-        let selected = config
-            .node_selection
-            .selected
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        if let Some(name) = selected {
-            match state.engine.select_proxy(names::GROUP_PROXY, name).await {
-                Ok(()) => state.logs.info("engine", format!("已固定代理节点：{name}")),
-                Err(err) => warnings.push(format!("切换代理节点失败（{name}）：{err}")),
+    cancel
+        .until(expected_epoch, async {
+            // 6) 校内分组热切换（不重启核心）
+            if tongji.is_some() {
+                if let Err(err) = dual::select_tongji(state, built.context.tongji_running).await {
+                    state.logs.warn("orchestrator", format!("同济组切换失败：{}", super::vpn::safe_error(err)));
+                    warnings.push("同济的校内网站可能打不开，请重新连接 / Tongji sites may be unavailable, please reconnect".into());
+                }
             }
-        }
-    }
+            let primary = if !skip_vpn && config.campus_vpn.enabled && !built.context.vpn_running {
+                dual::unavailable(state, &config).await
+            } else {
+                state
+                    .engine
+                    .apply_campus_target(skip_vpn || !config.campus_vpn.enabled)
+                    .await
+            };
+            if let Err(err) = primary {
+                state.logs.warn("orchestrator", format!("校内组切换失败：{}", super::vpn::safe_error(err)));
+                warnings.push("校内网站可能打不开，请重新连接 / Campus sites may be unavailable, please reconnect".into());
+            }
 
+            if built.context.profile == ProfileSource::None { return; }
+            // 6.4) 自动模式：显式把总出口切到自动测速组，避免 mihomo 缓存选择残留
+            if config.subscription.enabled && config.node_selection.mode == NodeSelectionMode::Auto
+            {
+                if let Err(err) = state
+                    .engine
+                    .select_proxy(names::GROUP_PROXY, names::GROUP_AUTO)
+                    .await
+                {
+                    state.logs.warn("orchestrator", format!("设置自动选点失败：{}", super::vpn::safe_error(err)));
+                    warnings.push("没能自动选节点，请到“节点”里选一个 / Could not pick a node automatically, please choose one under Nodes".into());
+                }
+            }
+
+            // 6.5) 手动固定节点：热切换到用户指定节点（自动模式由 mihomo url-test 按自定义间隔测速）
+            if config.subscription.enabled
+                && config.node_selection.mode == NodeSelectionMode::Manual
+            {
+                let selected = config
+                    .node_selection
+                    .selected
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                if let Some(name) = selected {
+                    match state.engine.select_proxy(names::GROUP_PROXY, name).await {
+                        Ok(()) => state.logs.info("engine", "已应用手动选择的节点"),
+                        Err(err) => {
+                            state.logs.warn("orchestrator", format!("切换代理节点失败：{}", super::vpn::safe_error(err)));
+                            warnings.push("没能切换到你选的节点，请到“节点”里重新选 / Could not switch to your node, please choose again under Nodes".into());
+                        }
+                    }
+                }
+            }
+        })
+        .await?;
+    check_epoch(state, expected_epoch)?;
     // 7) 系统代理
     if mode == EngineMode::SystemProxy && config.engine.system_proxy {
-        if let Err(err) =
-            crate::services::proxy_lease::acquire(&state.paths.data_dir, config.engine.mixed_port)
-        {
-            warnings.push(format!("设置系统代理失败：{err}"));
+        let applied = super::proxy_lease::acquire_for_connection(
+            &state.paths.data_dir,
+            config.engine.mixed_port,
+            cancel,
+            expected_epoch,
+        )
+        .await;
+        check_epoch(state, expected_epoch)?;
+        if let Err(err) = applied {
+            state.logs.warn(
+                "orchestrator",
+                format!("设置系统代理失败：{}", super::vpn::safe_error(err)),
+            );
+            warnings.push("没能修改系统网络设置，浏览器可能用不了 LabVPN，请重新连接 / Could not update network settings, browsers may not use LabVPN, please reconnect".into());
         }
-    } else {
-        let _ = crate::services::proxy_lease::restore(&state.paths.data_dir);
+        let proxy_notes = cancel
+            .until(
+                expected_epoch,
+                tokio::task::spawn_blocking(platform::proxy_warnings),
+            )
+            .await?
+            .unwrap_or_default();
+        if proxy_notes
+            .iter()
+            .any(|note| note.contains("PAC") || note.contains("WPAD"))
+        {
+            warnings.push("电脑开着“自动代理”，有些软件可能不走 LabVPN / Automatic proxy is on, some apps may not use LabVPN".into());
+        }
+        for note in proxy_notes {
+            state.logs.info("orchestrator", note);
+        }
+    } else if let Err(err) = crate::services::proxy_lease::restore(&state.paths.data_dir) {
+        state.logs.warn("orchestrator", super::vpn::safe_error(err));
     }
-    warnings.extend(platform::proxy_warnings());
     let engine_status = state.engine.set_warnings(warnings.clone()).await;
 
     state.logs.info(
@@ -393,55 +471,168 @@ async fn connect_steps(
     })
 }
 
-/// 断开：停核心 → 停 VPN → 恢复系统代理。
+/// 同一问题在生成器和规则计划中可能出现多次，合并成一条可操作的提示。
+fn connection_warnings(notes: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for note in notes {
+        let message = if note.starts_with("TUN 模式不可用") {
+            "没能让所有软件使用 LabVPN，目前只有浏览器等软件可用 / Only browsers and similar apps can use LabVPN for now"
+        } else if note.starts_with("订阅尚未就绪") {
+            "订阅暂时不能用，请到“节点”里更新 / Your subscription is unavailable, update it under Nodes"
+        } else if note.starts_with("SSH 代理缺少") {
+            "SSH 转发还不能用，请检查登录信息 / SSH forwarding is unavailable, check your sign-in details"
+        } else if note.starts_with("SSH 代理已启用但没有绑定") {
+            "SSH 转发还没生效，请添加要通过它访问的地址 / Add destinations to use SSH forwarding"
+        } else if note.starts_with("校内网关没有下发") {
+            "学校没有给这个账号开放校内资源，请确认账号权限 / Your school returned no resources for this account, check its permissions"
+        } else if [
+            "分流档案已损坏",
+            "导入规则未启用",
+            "自定义规则",
+            "忽略非法规则",
+        ]
+        .iter()
+        .any(|prefix| note.starts_with(prefix))
+        {
+            "有几条分流规则没有生效，请检查规则设置 / Some routing rules were skipped, check your rules"
+        } else {
+            continue;
+        };
+        if !warnings.iter().any(|warning| warning == message) {
+            warnings.push(message.to_owned());
+        }
+    }
+    warnings
+}
+
+/// 等连接锁之前先中断认证；后到的断开可以取消一个正在清理的重连。
+async fn interrupt(state: &AppState) -> (u64, tokio::sync::MutexGuard<'_, ()>) {
+    let epoch = state.disconnect_epoch.advance();
+    state.connection_requested.store(false, Ordering::Release);
+    let _cancel = (state.vpn.cancel_inflight(), state.tongji.cancel_inflight());
+    state.nodes.cancel();
+    let lock = state.connection_operation.lock().await;
+    state.connection_requested.store(false, Ordering::Release);
+    (epoch, lock)
+}
+
+/// 断开时只回收本程序的进程，原端口允许被其他服务接管。
 pub async fn disconnect(state: &AppState) -> CmdResult<EngineStatus> {
-    state.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
-    state.connection_requested.store(false, Ordering::Release);
-    state.vpn.cancel_inflight();
-    state.tongji.cancel_inflight();
+    let (_, _operation) = interrupt(state).await;
+    cleanup_locked(state, false, !state.startup_ready.load(Ordering::Acquire)).await
+}
+
+/// 重连全程持有同一把锁，不让监控在两步之间抢先重建。
+pub async fn restart(state: &AppState) -> CmdResult<ConnectResult> {
+    let (epoch, _operation) = interrupt(state).await;
+    let keep = helper::ON_DEMAND && state.config_snapshot().engine.tun.enabled;
+    cleanup_locked(state, keep, !state.startup_ready.load(Ordering::Acquire)).await?;
+    if let Err(err) = check_epoch(state, epoch) {
+        helper::close_temporary(state).await?;
+        return Err(err);
+    }
+    start_locked(state, epoch).await
+}
+
+/// 显式修复入口端口，不发起连接。
+pub async fn repair_ports(state: &AppState) -> CmdResult<OperationResult> {
+    let epoch = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
+    check_epoch(state, epoch)?;
+    let (_, notices) = state
+        .disconnect_epoch
+        .until(epoch, super::ports::prepare(state, true))
+        .await??;
+    let result = OperationResult::ok(if notices.is_empty() {
+        "端口可用 / Ports available"
+    } else {
+        "已修复并保存端口 / Ports repaired and saved"
+    });
+    Ok(result)
+}
+
+/// 启动、断开、退出与重连共享，任何一步失败也要继续回收其他资源。
+pub(super) async fn cleanup_locked(
+    state: &AppState,
+    keep_helper: bool,
+    recovering: bool,
+) -> CmdResult<EngineStatus> {
     state.connection_requested.store(false, Ordering::Release);
-    let config = state.config_snapshot();
-    let status = stop_core(state).await;
-    // stop 仅回收本管理器持有的子进程，外部复用实例保持原样。
-    dual::stop_all(state, &config).await;
-    crate::services::proxy_lease::restore(&state.paths.data_dir)
-        .map_err(|err| CommandError::new("systemProxy", err))?;
-    if status.state == "error" {
-        state.startup_ready.store(false, Ordering::Release);
-        return Err(CommandError::new(
-            "engine",
-            status
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
-        ));
+    let mut errors = vec![];
+    for attempt in 1..=2 {
+        errors.clear();
+        state.logs.info(
+            "cleanup",
+            format!("第 {attempt} 轮，停止测速并恢复系统代理"),
+        );
+        let status = stop_core(state).await;
+        if let Some(err) = &status.last_error {
+            errors.push(err.clone());
+        }
+        let config = state.config_snapshot();
+        state
+            .logs
+            .info("cleanup", "停止两校连接，核实进程和监听端口");
+        let stopped = dual::stop_all(state, &config).await;
+        if let Some(err) = &stopped.last_error {
+            errors.push(err.clone());
+        }
+        if recovering && (helper::is_installed() || keep_helper) {
+            if let Err(err) = super::startup::stop_previous_helper(state).await {
+                errors.push(err.to_string());
+            }
+        }
+        if !keep_helper && status.last_error.is_none() {
+            if let Err(err) = helper::close_temporary(state).await {
+                errors.push(err.to_string());
+            }
+        }
+        super::startup::sweep(state, status.last_error.is_none(), &mut errors).await;
+        if errors.is_empty() {
+            if let Ok(mut last) = state.startup_error.write() {
+                *last = None;
+            }
+            state.startup_ready.store(true, Ordering::Release);
+            state.logs.info("cleanup", "后台清理完成");
+            return Ok(status);
+        }
+        state.logs.warn(
+            "cleanup",
+            format!(
+                "第 {attempt} 轮仍有进程未关闭：{}",
+                super::vpn::safe_error(errors.join(" | "))
+            ),
+        );
     }
-    if !state.startup_ready.load(Ordering::Acquire) {
-        super::startup::recover(state).await?;
+    state.startup_ready.store(false, Ordering::Release);
+    let detail = errors.join(" | ");
+    if let Ok(mut last) = state.startup_error.write() {
+        *last = Some(detail.clone());
     }
-    state.logs.info("orchestrator", "已断开连接");
-    Ok(status)
+    Err(super::child::cleanup_error(detail))
 }
 
 async fn stop_core(state: &AppState) -> EngineStatus {
+    state.nodes.wait_cancelled().await;
     // 先恢复路由入口，再关闭监听端口，缩短断网窗口。
-    if let Err(err) = crate::services::proxy_lease::restore(&state.paths.data_dir) {
-        state
+    let dir = state.paths.data_dir.clone();
+    match tokio::task::spawn_blocking(move || super::proxy_lease::restore(&dir)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => state
             .logs
-            .warn("orchestrator", format!("恢复系统代理失败：{err}"));
+            .warn("cleanup", format!("恢复系统代理失败：{err}")),
+        Err(err) => state
+            .logs
+            .warn("cleanup", format!("恢复系统代理任务失败：{err}")),
     }
-    let status = state.engine.stop().await;
-    status
+    state.engine.stop().await
 }
 
 /// 配置变更后应用（运行中则重启核心）。
 pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> {
-    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
-    {
+    if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch_before {
         return Err(CommandError::cancelled());
     }
     let running = state.engine.is_running().await;
@@ -459,19 +650,16 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
         match connect_locked(state, true, epoch_before).await {
             Ok(result) => {
                 let still_current = !state.exiting.load(Ordering::Acquire)
-                    && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
+                    && state.disconnect_epoch.current() == epoch_before;
                 if !still_current {
-                    state.connection_requested.store(false, Ordering::Release);
-                    stop_core(state).await;
-                    dual::stop_all(state, &state.config_snapshot()).await;
                     return Err(CommandError::cancelled());
                 }
                 Ok(Some(result))
             }
             Err(err) => {
-                state.connection_requested.store(false, Ordering::Release);
-                stop_core(state).await;
-                dual::stop_all(state, &state.config_snapshot()).await;
+                if state.disconnect_epoch.current() == epoch_before {
+                    cleanup_locked(state, false, false).await?;
+                }
                 Err(err)
             }
         }
@@ -512,11 +700,15 @@ pub async fn set_system_proxy(state: &AppState, enabled: bool) -> CmdResult<Oper
 
 /// 独立启动校园 VPN，也与总开关和自动恢复串行。
 pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
-    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
     state.vpn.allow_sign_in();
     state.tongji.allow_sign_in();
-    let config = state.config_snapshot();
+    check_epoch(state, epoch_before)?;
+    let (config, _) = state
+        .disconnect_epoch
+        .until(epoch_before, super::ports::prepare(state, false))
+        .await??;
     if config.campus_vpn.enabled {
         validate_campus_ports(state, &config).await?;
     }
@@ -532,9 +724,7 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
             ));
         }
     }
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
-    {
+    if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch_before {
         return Err(CommandError::cancelled());
     }
     if was_running {
@@ -546,22 +736,17 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
         .vpn
         .start(&config.campus_vpn, &state.secrets, &state.paths, true)
         .await;
-    if state.disconnect_epoch.load(Ordering::Acquire) == epoch_before
-        && !state.exiting.load(Ordering::Acquire)
-    {
-        let mut warnings = Vec::new();
-        dual::start(state, &config, true, &mut warnings).await;
-        for warning in warnings {
-            state.logs.warn("vpn", warning);
-        }
+    if state.disconnect_epoch.current() == epoch_before && !state.exiting.load(Ordering::Acquire) {
+        dual::start(state, &config, true).await?;
     }
     status
 }
 
 /// 托管或端口复用测试，必要时暂时停止核心避免 TUN/系统代理劫持校园登录流量。
 pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> {
-    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
+    check_epoch(state, epoch_before)?;
     let config = state.config_snapshot();
     if !config.campus_vpn.managed {
         validate_campus_ports(state, &config).await?;
@@ -571,9 +756,12 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
             .await;
     }
     let live = state
-        .vpn
-        .live_session(&config.campus_vpn, &state.secrets)
-        .await;
+        .disconnect_epoch
+        .until(
+            epoch_before,
+            state.vpn.live_session(&config.campus_vpn, &state.secrets),
+        )
+        .await?;
     if live == LiveSession::SameSignIn {
         return Ok(crate::dto::VpnTestResult {
             ok: true,
@@ -604,13 +792,12 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
     if replaced {
         state.vpn.stop(&config.campus_vpn).await;
     }
+    check_epoch(state, epoch_before)?;
     let result = state
         .vpn
         .test(&config.campus_vpn, &state.secrets, &state.paths)
         .await;
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != epoch_before
-    {
+    if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch_before {
         return result;
     }
     let restored = if was_running {
@@ -627,7 +814,10 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
     if let Err(err) = restored {
         state.logs.warn(
             "orchestrator",
-            format!("校园 VPN 测试后恢复连接失败：{err}"),
+            format!(
+                "校园 VPN 测试后恢复连接失败：{}",
+                super::vpn::safe_error(&err)
+            ),
         );
     }
     result
@@ -664,7 +854,7 @@ pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::Config
     if config.campus_vpn.managed
         && config.campus_vpn.protocol == labvpn_core::config::CampusVpnProtocol::ATrust
     {
-        state.vpn.cancel_inflight();
+        let _cancel = state.vpn.cancel_inflight();
         let live = state.vpn.status(&config.campus_vpn).await;
         if matches!(live.state.as_str(), "starting" | "running" | "reusing") {
             let _ = state.vpn.stop(&config.campus_vpn).await;
@@ -675,7 +865,7 @@ pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::Config
     }
     state.logs.info(
         "vpn",
-        format!("已清除缓存的 aTrust 登录会话 / Cleared cached aTrust session ({key})"),
+        "已清除缓存的 aTrust 登录会话 / Cleared cached aTrust session",
     );
     Ok(state.config_envelope())
 }
@@ -718,9 +908,9 @@ pub async fn validate_campus_ports(state: &AppState, config: &AppConfig) -> CmdR
 
 /// 独立停止校园 VPN，避免与恢复任务交错。
 pub async fn stop_vpn(state: &AppState) -> VpnStatus {
-    state.vpn.cancel_inflight();
-    state.tongji.cancel_inflight();
+    let cancel = (state.vpn.cancel_inflight(), state.tongji.cancel_inflight());
     let _operation = state.connection_operation.lock().await;
+    drop(cancel);
     let config = state.config_snapshot();
     if config.dual_campus() {
         let _ = dual::select_tongji(state, false).await;
@@ -732,10 +922,11 @@ pub async fn stop_vpn(state: &AppState) -> VpnStatus {
 /// 校园网状态变化后的联动（由轮询任务调用）。
 pub async fn on_campus_changed(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
     let config = state.config_snapshot();
-    if !config.campus_vpn.auto_detect_campus {
+    let cancel = &state.disconnect_epoch;
+    if check_epoch(&state, epoch_before).is_err() || !config.campus_vpn.auto_detect_campus {
         return;
     }
     let Some(status) = state.last_campus().await else {
@@ -747,7 +938,13 @@ pub async fn on_campus_changed(app: &AppHandle) {
     let on_campus = status.on_campus;
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
     if skip_vpn || !config.campus_vpn.enabled {
-        if let Err(err) = state.engine.apply_campus_target(true).await {
+        let Ok(applied) = cancel
+            .until(epoch_before, state.engine.apply_campus_target(true))
+            .await
+        else {
+            return;
+        };
+        if let Err(err) = applied {
             state.logs.warn(
                 "orchestrator",
                 format!("校内组切换失败 / Campus route switch failed: {err}"),
@@ -766,9 +963,36 @@ pub async fn on_campus_changed(app: &AppHandle) {
         return;
     }
 
+    if check_epoch(&state, epoch_before).is_err() {
+        return;
+    }
+    let Ok(prepared) = state
+        .disconnect_epoch
+        .until(epoch_before, super::ports::prepare(&state, false))
+        .await
+    else {
+        return;
+    };
+    let config = match prepared {
+        Ok((config, notices)) if notices.is_empty() => config,
+        Ok(_) => {
+            // 端口变更后必须同步替换运行中的校内出口。
+            rebuild_core(&state, epoch_before).await;
+            return;
+        }
+        Err(err) => {
+            state.logs.warn(
+                "vpn",
+                format!("无法保存新的校内端口：{}", super::vpn::safe_error(err)),
+            );
+            return;
+        }
+    };
     if let Err(err) = validate_campus_ports(&state, &config).await {
         state.logs.warn("vpn", err.to_string());
-        let _ = dual::unavailable(&state, &config).await;
+        let _ = cancel
+            .until(epoch_before, dual::unavailable(&state, &config))
+            .await;
         return;
     }
     let mut current = state.vpn.status(&config.campus_vpn).await;
@@ -784,8 +1008,13 @@ pub async fn on_campus_changed(app: &AppHandle) {
         {
             Ok(status) => current = status,
             Err(err) => {
-                state.logs.warn("vpn", err.to_string());
-                let _ = dual::unavailable(&state, &config).await;
+                state.logs.warn(
+                    "vpn",
+                    format!("校内登录未完成：{}", super::vpn::safe_error(&err)),
+                );
+                let _ = cancel
+                    .until(epoch_before, dual::unavailable(&state, &config))
+                    .await;
                 return;
             }
         }
@@ -801,10 +1030,17 @@ pub async fn on_campus_changed(app: &AppHandle) {
             .logs
             .warn("orchestrator", "校内 VPN 未就绪 / Campus VPN not ready");
     }
-    let applied = if use_direct {
-        dual::unavailable(&state, &config).await
-    } else {
-        state.engine.apply_campus_target(false).await
+    let Ok(applied) = cancel
+        .until(epoch_before, async {
+            if use_direct {
+                dual::unavailable(&state, &config).await
+            } else {
+                state.engine.apply_campus_target(false).await
+            }
+        })
+        .await
+    else {
+        return;
     };
     if let Err(err) = applied {
         state.logs.warn(
@@ -836,42 +1072,62 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
                 resume.reset(std::time::SystemTime::now());
                 continue;
             }
-            let path = tokio::task::spawn_blocking(super::resume::physical_path).await;
-            let Ok(path) = path else {
+            let epoch = state.disconnect_epoch.current();
+            let cancel = &state.disconnect_epoch;
+            if !state.connection_requested.load(Ordering::Acquire) {
+                continue;
+            }
+            let Ok(Ok(path)) = cancel
+                .until(
+                    epoch,
+                    tokio::task::spawn_blocking(super::resume::physical_path),
+                )
+                .await
+            else {
                 continue;
             };
             if !resume.observe(std::time::SystemTime::now(), path) {
                 continue;
             }
-            let alive = state.engine.core_alive().await;
-            let engine = state.engine.status().await;
-            let helper_tun_unhealthy = if alive && engine.tun_enabled {
-                if let Ok(token) = super::helper::ensure_token(&state.paths.token_file) {
-                    super::helper::request(
-                        super::helper::default_port(),
-                        &token,
-                        labvpn_core::ipc::Command::Status,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|resp| resp.status)
-                    .and_then(|status| status.tun_healthy)
-                        == Some(false)
-                } else {
-                    false
-                }
-            } else {
-                false
+            let Ok((alive, tun_inactive, data_failed)) = cancel
+                .until(epoch, async {
+                    let alive = state.engine.core_alive().await;
+                    let engine = state.engine.status().await;
+                    let helper_tun_unhealthy = if alive && engine.tun_enabled {
+                        if let Ok(token) = super::helper::ensure_token(&state.paths.token_file) {
+                            super::helper::request(
+                                super::helper::default_port(),
+                                &token,
+                                labvpn_core::ipc::Command::Status,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|resp| resp.status)
+                            .and_then(|status| status.tun_healthy)
+                                == Some(false)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let tun_inactive = alive
+                        && engine.tun_enabled
+                        && (state.engine.tun_active().await == Some(false) || helper_tun_unhealthy);
+                    let data_failed = if alive && !tun_inactive && resume.needs_check() {
+                        resume.checked(
+                            super::environment::recovery_data_alive(engine.mixed_port).await,
+                        )
+                    } else {
+                        false
+                    };
+                    (alive, tun_inactive, data_failed)
+                })
+                .await
+            else {
+                continue;
             };
-            let tun_inactive = alive
-                && engine.tun_enabled
-                && (state.engine.tun_active().await == Some(false) || helper_tun_unhealthy);
             let tun_failed = resume.checked_tun(tun_inactive);
-            let data_failed = if alive && !tun_inactive && resume.needs_check() {
-                resume.checked(super::environment::recovery_data_alive(engine.mixed_port).await)
-            } else {
-                false
-            };
             if alive && !tun_failed && !data_failed {
                 history.retain(|when| when.elapsed() < WINDOW);
                 continue;
@@ -903,15 +1159,19 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
                 continue;
             }
             resume.reset(std::time::SystemTime::now());
-            let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+            let epoch_before = state.disconnect_epoch.current();
+            if !state.connection_requested.load(Ordering::Acquire) {
+                continue;
+            }
             let result = connect_locked(&state, false, epoch_before).await;
             match result {
                 Ok(_) => state
                     .logs
                     .info("engine", "[核心自动恢复] 恢复完成，TUN/路由已重建"),
-                Err(err) => state
-                    .logs
-                    .error("engine", format!("[核心自动恢复] 恢复失败：{err}")),
+                Err(err) => state.logs.error(
+                    "engine",
+                    format!("[核心自动恢复] 恢复失败：{}", super::vpn::safe_error(&err)),
+                ),
             }
         }
     });
@@ -945,11 +1205,11 @@ async fn helper_readiness(
     state: &AppState,
     want_tun: bool,
     interactive: bool,
-    warnings: &mut Vec<String>,
-) -> (u16, String, bool) {
+    epoch: u64,
+) -> CmdResult<(u16, String, bool)> {
     let port = helper::default_port();
     if !want_tun {
-        return (port, String::new(), false);
+        return Ok((port, String::new(), false));
     }
     let token = match helper::ensure_token(&state.paths.token_file) {
         Ok(token) => token,
@@ -957,31 +1217,38 @@ async fn helper_readiness(
             state
                 .logs
                 .warn("helper", format!("准备 helper 令牌失败：{err}"));
-            return (port, String::new(), false);
+            return Ok((port, String::new(), false));
         }
     };
-    if helper::ON_DEMAND && interactive {
-        let started = helper::install(state).await;
+    #[cfg(not(windows))]
+    let _ = interactive;
+    #[cfg(windows)]
+    if interactive {
+        let started = helper::install_for_connection(state, epoch).await;
+        check_epoch(state, epoch)?;
         if let Err(err) = &started {
-            state.logs.warn("helper", err.to_string());
-            warnings.push(err.to_string());
+            state.logs.warn("helper", super::vpn::safe_error(err));
         }
-        return (port, token, started.is_ok());
+        return Ok((port, token, started.is_ok()));
     }
-    for _ in 0..3 {
-        if let Some(response) = helper::ping(port, &token).await {
-            if labvpn_core::ipc::is_compatible(response.protocol_version) {
-                return (port, token, true);
+    state
+        .disconnect_epoch
+        .until(epoch, async {
+            for _ in 0..3 {
+                if let Some(response) = helper::ping(port, &token).await {
+                    if labvpn_core::ipc::is_compatible(response.protocol_version) {
+                        return (port, token, true);
+                    }
+                    state
+                        .logs
+                        .warn("helper", "特权服务协议不兼容，请在设置中更新特权服务");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            state
-                .logs
-                .warn("helper", "特权服务协议不兼容，请在设置中更新特权服务");
-            warnings.push("特权服务协议不兼容，请在设置中更新 helper 后再使用 TUN；系统代理模式不能接管全部终端流量".to_string());
-            return (port, token, false);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    (port, token, false)
+            (port, token, false)
+        })
+        .await
 }
 
 async fn build_runtime(
@@ -1011,13 +1278,7 @@ async fn build_runtime(
         };
 
     // SSH 运行凭据
-    let ssh_runtime = if config.ssh_proxy.enabled
-        && config
-            .ssh_proxy
-            .routes
-            .iter()
-            .any(|route| !route.value.trim().is_empty())
-    {
+    let ssh_runtime = if config.ssh_proxy.routes_configured() {
         match config.ssh_proxy.auth {
             SshAuth::Password => {
                 let password = config
@@ -1085,7 +1346,10 @@ async fn build_runtime(
     // 显式绑定物理出口网卡：mihomo 的 auto-detect-interface 在 macOS 换网/唤醒后
     // 会出现 `error: interface not found`，所有连接瞬间失败；这里在连接时把当前
     // 物理默认网卡写进配置，避免依赖运行时自动探测。
-    let interface_name = detect_outbound_interface();
+    let interface_name = tokio::task::spawn_blocking(detect_outbound_interface)
+        .await
+        .ok()
+        .flatten();
     if let Some(name) = &interface_name {
         state.logs.info(
             "engine",
@@ -1160,7 +1424,10 @@ async fn resolve_vpn_server_ips(config: &CampusVpnConfig) -> Vec<String> {
             }
             ips
         }
-        Err(_) => Vec::new(),
+        Err(err) => {
+            log::warn!("解析 VPN 服务器地址失败：{err}");
+            Vec::new()
+        }
     }
 }
 
@@ -1195,7 +1462,10 @@ pub async fn preview(state: &AppState) -> CmdResult<crate::dto::PreviewResult> {
     if !built.context.controller_secret.is_empty() {
         yaml = yaml.replace(&built.context.controller_secret, "***REDACTED***");
     }
-    if built.context.profile == ProfileSource::Remote {
+    if matches!(
+        built.context.profile,
+        ProfileSource::Remote | ProfileSource::RemoteFiltered
+    ) {
         let url = config.subscription.url.trim();
         if !url.is_empty() {
             yaml = yaml.replace(url, "***REDACTED***");
@@ -1244,6 +1514,26 @@ pub async fn rule_plan(state: &AppState) -> CmdResult<labvpn_core::rules::RulePl
 #[cfg(test)]
 mod recovery_tests {
     use super::should_recover_core;
+
+    #[test]
+    fn connection_warnings_hide_internal_details_and_merge_rules() {
+        let notes = [
+            "校内端口 123 已换为 124",
+            "复用 SOCKS5",
+            "已预制全面分流",
+            "检测到校园网",
+            "未配置订阅",
+            "自定义规则「private」",
+            "导入规则未启用：private",
+            "订阅尚未就绪",
+        ]
+        .map(String::from);
+        let warnings = super::connection_warnings(&notes);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("有几条分流规则没有生效"));
+        assert!(warnings[1].starts_with("订阅暂时不能用"));
+        assert!(!warnings.join("").contains("private"));
+    }
 
     #[test]
     fn core_recovery_policy() {

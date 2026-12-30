@@ -1,8 +1,7 @@
 //! 按核心的实际运行权限选择 TCP 端口。
 
 use std::io;
-#[cfg(unix)]
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use labvpn_core::config::EngineConfig;
 
@@ -92,7 +91,7 @@ async fn pick(
         match result {
             Ok(()) => {
                 if port != preferred {
-                    warnings.push(format!("{label} {preferred} 暂不可用，本次使用 {port}；原因 / Unavailable, using {port}: {reason}。未确认属于其他软件 / Owner not identified"));
+                    warnings.push(format!("{label} {preferred} 暂不可用，改用 {port}；原因 / Unavailable, using {port}: {reason}。未确认属于其他软件 / Owner not identified"));
                 }
                 return Ok(port);
             }
@@ -106,33 +105,180 @@ async fn pick(
     ))
 }
 
-async fn available(port: u16, helper: bool) -> io::Result<()> {
-    #[cfg(unix)]
-    if helper {
-        let address = SocketAddr::from(([127, 0, 0, 1], port));
-        // 只确认是否有活跃 TCP 监听；TIME_WAIT 和普通用户的权限不等于监听占用。
-        return match tokio::time::timeout(
-            Duration::from_millis(200),
-            tokio::net::TcpStream::connect(address),
-        )
-        .await
-        {
-            Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
-            Ok(Ok(_)) => Err(io::Error::new(
+pub(super) async fn available(port: u16, helper: bool) -> io::Result<()> {
+    available_at(([127, 0, 0, 1], port).into(), helper).await
+}
+
+pub(super) async fn available_at(addr: std::net::SocketAddr, helper: bool) -> io::Result<()> {
+    // 别的线程启动子进程的瞬间会继承探测用的监听，几毫秒后消失。连续几次都被占用才算数。
+    for _ in 0..5 {
+        if check(addr, helper).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    check(addr, helper).await
+}
+
+async fn check(addr: std::net::SocketAddr, helper: bool) -> io::Result<()> {
+    // 通配监听和回环监听可能允许同时绑定，要先试着连接。绑定探测本身会短暂监听，必须放在后面。
+    let mut target = addr;
+    if addr.ip().is_unspecified() {
+        target.set_ip(match addr {
+            std::net::SocketAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            std::net::SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    match tokio::time::timeout(
+        Duration::from_millis(100),
+        tokio::net::TcpStream::connect(target),
+    )
+    .await
+    {
+        Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => {}
+        Ok(Ok(_)) => {
+            return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "检测到 TCP 监听 / TCP listener detected",
-            )),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "监听探测超时 / Listener probe timed out",
-            )),
-        };
+            ))
+        }
+        Ok(Err(err)) => return Err(err),
+        // Windows 的空闲端口常常不及时返回拒绝，由下面的绑定结果决定。
+        Err(_) if cfg!(windows) => {}
+        Err(_) => return Err(io::ErrorKind::TimedOut.into()),
     }
-    // Windows 上没有监听也可能无法在 200ms 内返回拒绝；直接验证是否能绑定。
-    #[cfg(not(unix))]
-    let _ = helper;
-    crate::platform::probe_local_listener(port)
+    // 仅 Unix 提权核心可以忽略当前用户的绑定权限。
+    if cfg!(unix) && helper {
+        return Ok(());
+    }
+    crate::platform::probe_tcp_listener(addr)
+}
+
+/// 选择不与本次其余入口冲突的随机回环端口。禁止动外部复用服务。
+pub(super) fn free_port(reserved: &[u16]) -> CmdResult<u16> {
+    for _ in 0..128 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|err| CommandError::new("port", err.to_string()))?;
+        let port = listener.local_addr()?.port();
+        if !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(CommandError::new(
+        "port",
+        "没有可用端口 / No available port",
+    ))
+}
+
+async fn replacement(port: u16, avoid: &[u16]) -> CmdResult<u16> {
+    if port != 0 {
+        for next in (port..=port.saturating_add(50)).skip(1) {
+            if !avoid.contains(&next) && available(next, false).await.is_ok() {
+                return Ok(next);
+            }
+        }
+    }
+    free_port(avoid)
+}
+
+async fn adjust(
+    config: &mut labvpn_core::AppConfig,
+    all: bool,
+    owned: [Option<u16>; 4],
+) -> CmdResult<Vec<String>> {
+    let dual = config.dual_campus();
+    let first = &mut config.campus_vpn;
+    let second = &mut config.tongji_vpn;
+    let mut reserved = vec![
+        first
+            .port_forwarding
+            .as_ref()
+            .and_then(|p| p.bind_port())
+            .unwrap_or(0),
+        super::helper::default_port(),
+    ];
+    if first.enabled && !first.managed {
+        reserved.push(first.socks_port);
+    }
+    if dual && !second.managed {
+        reserved.push(second.socks_port);
+    }
+    let mut avoid = vec![
+        first.socks_port,
+        second.socks_port,
+        config.engine.mixed_port,
+        config.engine.controller_port,
+    ];
+    avoid.extend(owned.into_iter().flatten());
+    avoid.extend(&reserved);
+    let mut notices = vec![];
+    for (index, (port, eligible, label)) in [
+        (&mut config.engine.mixed_port, all, "混合端口 / Mixed port"),
+        (
+            &mut config.engine.controller_port,
+            all,
+            "控制端口 / Controller port",
+        ),
+        (
+            &mut first.socks_port,
+            first.enabled && first.managed,
+            "校内端口 / Campus port",
+        ),
+        (
+            &mut second.socks_port,
+            dual && second.managed,
+            "同济端口 / Tongji port",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if eligible
+            && (reserved.contains(port)
+                || *port == 0
+                || (owned[index] != Some(*port) && available(*port, false).await.is_err()))
+        {
+            let next = match replacement(*port, &avoid).await {
+                Ok(port) => port,
+                // 自动模式交给管理器回报 portBusy，仍允许其余出口连接。
+                Err(_) if !all => continue,
+                Err(err) => return Err(err),
+            };
+            notices.push(format!(
+                "{label} {port} 不可用，已换为 {next} / Changed to {next}"
+            ));
+            *port = next;
+            avoid.push(next);
+        }
+        if eligible || index < 2 {
+            reserved.push(*port);
+        }
+    }
+    Ok(notices)
+}
+
+/// 持有连接锁，跳过仍由当前管理器持有的监听器；保存成功后再交给生成器。
+pub(super) async fn prepare(
+    state: &crate::state::AppState,
+    all: bool,
+) -> CmdResult<(labvpn_core::AppConfig, Vec<String>)> {
+    let engine = state.engine.status().await;
+    let owned = [
+        engine.running.then_some(engine.mixed_port),
+        engine.running.then_some(engine.controller_port),
+        state.vpn.owned_port().await,
+        state.tongji.owned_port().await,
+    ];
+    let _profiles = state.subscription_operation.lock().await;
+    let mut config = state.config_snapshot();
+    let notices = adjust(&mut config, all, owned).await?;
+    if !notices.is_empty() {
+        state.save_config(config.clone())?;
+        for notice in &notices {
+            state.logs.info("ports", notice);
+        }
+    }
+    Ok((config, notices))
 }
 
 #[cfg(test)]
@@ -142,9 +288,79 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
+    async fn repair_respects_owners_and_both_campuses() {
+        let busy = (0..4)
+            .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+            .collect::<Vec<_>>();
+        let [a, b, c, d] = std::array::from_fn(|i| busy[i].local_addr().unwrap().port());
+        let mut cfg = labvpn_core::AppConfig::default();
+        cfg.engine.mixed_port = a;
+        cfg.engine.controller_port = b;
+        cfg.campus_vpn.socks_port = c;
+        cfg.campus_vpn.enabled = true;
+        cfg.tongji_vpn.enabled = true;
+        cfg.tongji_vpn.socks_port = d;
+        let mut copy = cfg.clone();
+        assert_eq!(adjust(&mut copy, false, [None; 4]).await.unwrap().len(), 2);
+        assert_ne!(copy.campus_vpn.socks_port, copy.tongji_vpn.socks_port);
+        assert_eq!(copy.engine.mixed_port, a);
+        assert!(adjust(&mut cfg, true, [Some(a), Some(b), Some(c), Some(d)])
+            .await
+            .unwrap()
+            .is_empty());
+        cfg.campus_vpn.managed = false;
+        assert_eq!(adjust(&mut cfg, true, [None; 4]).await.unwrap().len(), 3);
+        assert_eq!(cfg.campus_vpn.socks_port, c);
+    }
+
+    #[tokio::test]
+    async fn replacement_skips_reserved_ports_then_falls_back() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let reserved = (port..=port.saturating_add(50)).collect::<Vec<_>>();
+        let random = replacement(port, &reserved).await.unwrap();
+        assert!(!reserved.contains(&random));
+        if let Some(next) = port.checked_add(2) {
+            if available(next, false).await.is_ok() {
+                assert_eq!(replacement(port, &[port + 1]).await.unwrap(), next);
+            }
+        }
+    }
+
+    /// 子进程在 exec 之前会短暂继承探测用的监听，不能因此把空闲端口判为占用。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launching_processes_does_not_make_a_free_port_look_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let port = free_port(&[]).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let spawners: Vec<_> = (0..3)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("/usr/bin/true").status();
+                    }
+                })
+            })
+            .collect();
+        let mut busy = 0;
+        for _ in 0..400 {
+            busy += usize::from(available(port, false).await.is_err());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for spawner in spawners {
+            spawner.join().unwrap();
+        }
+        assert_eq!(busy, 0, "空闲端口被误判为占用的次数");
+    }
+
+    #[tokio::test]
     async fn active_listener_is_unavailable_in_both_modes() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        assert!(available_at(addr, false).await.is_err());
         assert!(available(port, true).await.is_err());
         assert!(available(port, false).await.is_err());
     }

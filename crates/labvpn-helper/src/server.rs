@@ -123,14 +123,21 @@ fn dispatch_connection(stream: TcpStream, token: &str, supervisor: &Arc<Supervis
     }
     let token = token.to_owned();
     let supervisor = Arc::clone(supervisor);
+    // 大配置的读取和反序列化可能慢于后续 StopCore。
+    let order = crate::supervisor::next_generation();
     std::thread::spawn(move || {
-        if let Err(err) = handle(stream, &token, &supervisor) {
+        if let Err(err) = handle(stream, &token, &supervisor, order) {
             logging::warn(format!("请求处理失败: {err}"));
         }
     });
 }
 
-fn handle(mut stream: TcpStream, token: &str, supervisor: &Supervisor) -> io::Result<()> {
+fn handle(
+    mut stream: TcpStream,
+    token: &str,
+    supervisor: &Supervisor,
+    order: u64,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let reader_stream = stream.try_clone()?;
@@ -160,7 +167,7 @@ fn handle(mut stream: TcpStream, token: &str, supervisor: &Supervisor) -> io::Re
         return respond(&mut stream, &Response::failure("认证失败"));
     }
 
-    let (response, shutdown) = dispatch(request.command, supervisor);
+    let (response, shutdown) = dispatch(request.command, supervisor, order);
     respond(&mut stream, &response)?;
     if shutdown {
         logging::info("收到 shutdown，helper 退出");
@@ -182,13 +189,19 @@ fn respond(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
     stream.flush()
 }
 
-fn dispatch(command: Command, supervisor: &Supervisor) -> (Response, bool) {
+fn dispatch(command: Command, supervisor: &Supervisor, order: u64) -> (Response, bool) {
     match command {
-        Command::Ping => (Response::success().with_status(supervisor.status()), false),
+        Command::Ping => (
+            Response {
+                status: supervisor.ping_status(),
+                ..Response::success()
+            },
+            false,
+        ),
         Command::StartCore {
             config_yaml,
             assets,
-        } => match supervisor.start(&config_yaml, &assets) {
+        } => match supervisor.start(order, &config_yaml, &assets) {
             Ok(status) => (Response::success().with_status(status), false),
             Err(err) => (
                 Response::failure(err).with_status(supervisor.status()),
@@ -196,7 +209,7 @@ fn dispatch(command: Command, supervisor: &Supervisor) -> (Response, bool) {
             ),
         },
         Command::StopCore => (
-            match supervisor.stop() {
+            match supervisor.stop_at(order) {
                 Ok(status) => Response::success().with_status(status),
                 Err(err) => Response::failure(err),
             },
@@ -214,8 +227,8 @@ fn dispatch(command: Command, supervisor: &Supervisor) -> (Response, bool) {
             assets,
         } => {
             match supervisor
-                .stop()
-                .and_then(|_| supervisor.start(&config_yaml, &assets))
+                .stop_at(order)
+                .and_then(|_| supervisor.start(order, &config_yaml, &assets))
             {
                 Ok(status) => (Response::success().with_status(status), false),
                 Err(err) => (
@@ -225,7 +238,7 @@ fn dispatch(command: Command, supervisor: &Supervisor) -> (Response, bool) {
             }
         }
         Command::Status => (Response::success().with_status(supervisor.status()), false),
-        Command::Shutdown => match supervisor.stop() {
+        Command::Shutdown => match supervisor.stop_at(order) {
             Ok(_) => (Response::success(), true),
             Err(err) => (Response::failure(err), false),
         },
@@ -387,7 +400,11 @@ mod tests {
         let watcher = unix_signal::SignalWatcher::install().expect("install signal watcher");
 
         supervisor
-            .start("mixed-port: 0\n", &BTreeMap::new())
+            .start(
+                crate::supervisor::next_generation(),
+                "mixed-port: 0\n",
+                &BTreeMap::new(),
+            )
             .expect("start fake core");
         let child_pid = supervisor.status().pid.expect("child pid") as libc::pid_t;
         assert!(supervisor.status().running);

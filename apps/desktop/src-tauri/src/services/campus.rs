@@ -12,17 +12,19 @@ use crate::state::AppState;
 /// 异步执行一次检测。
 pub async fn detect(state: &AppState) -> CampusStatus {
     let config = state.config_snapshot();
-    let input = ProbeInput::for_campus(
-        &config.campus_vpn,
-        platform::default_interface(),
-        platform::wifi_ssid(),
-    );
-    let status = tokio::task::spawn_blocking(move || probe::detect(&input))
-        .await
-        .unwrap_or_else(|err| {
-            log::warn!("校园网探测任务失败: {err}");
-            fallback_status()
-        });
+    let status = tokio::task::spawn_blocking(move || {
+        let input = ProbeInput::for_campus(
+            &config.campus_vpn,
+            platform::default_interface(),
+            platform::wifi_ssid(),
+        );
+        probe::detect(&input)
+    })
+    .await
+    .unwrap_or_else(|err| {
+        log::warn!("校园网探测任务失败: {err}");
+        fallback_status()
+    });
     status.apply_manual_override(state.campus_override())
 }
 

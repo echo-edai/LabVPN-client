@@ -2,13 +2,13 @@
 
 use tauri::State;
 
-use labvpn_core::config::NodeSelectionMode;
 use labvpn_core::probe::CampusStatus;
-use labvpn_core::rules::names;
 
-use crate::dto::{ConnectOutcome, EngineStatus, OperationResult, ProxyGroupInfo};
-use crate::error::{CmdResult, CommandError};
-use crate::services::{campus, orchestrator};
+use crate::dto::{
+    ConnectOutcome, EngineStatus, OperationResult, ProxyGroupInfo, SubscriptionNodes,
+};
+use crate::error::CmdResult;
+use crate::services::{campus, nodes, orchestrator};
 use crate::state::AppState;
 
 fn outcome(result: orchestrator::ConnectResult, campus: Option<CampusStatus>) -> ConnectOutcome {
@@ -44,14 +44,18 @@ pub async fn stop_engine(state: State<'_, AppState>) -> CmdResult<EngineStatus> 
 /// 重启连接。
 #[tauri::command]
 pub async fn restart_engine(state: State<'_, AppState>) -> CmdResult<ConnectOutcome> {
-    state.vpn.allow_sign_in();
-    state.tongji.allow_sign_in();
-    let result = match orchestrator::apply_config(state.inner()).await? {
-        Some(result) => result,
-        None => orchestrator::connect(state.inner()).await?,
-    };
-    let campus = campus::current(state.inner()).await;
-    Ok(outcome(result, Some(campus)))
+    restart_outcome(state.inner()).await
+}
+
+pub(crate) async fn restart_outcome(state: &AppState) -> CmdResult<ConnectOutcome> {
+    let result = orchestrator::restart(state).await?;
+    Ok(outcome(result, Some(campus::current(state).await)))
+}
+
+/// 修复端口并保存，不自动连接。
+#[tauri::command]
+pub async fn repair_ports(state: State<'_, AppState>) -> CmdResult<OperationResult> {
+    orchestrator::repair_ports(state.inner()).await
 }
 
 /// 应用配置变更（运行中则重启核心）。
@@ -85,11 +89,7 @@ pub async fn select_proxy(
     group: String,
     name: String,
 ) -> CmdResult<OperationResult> {
-    state.engine.select_proxy(&group, &name).await?;
-    state
-        .logs
-        .info("engine", format!("切换代理组：{group} -> {name}"));
-    Ok(OperationResult::ok(format!("已切换到 {name}")))
+    nodes::select_group(&state, &group, name).await
 }
 
 /// 延迟测试。
@@ -154,22 +154,32 @@ pub fn get_node_candidates(state: State<'_, AppState>) -> CmdResult<Vec<String>>
 /// 手动固定节点：持久化到配置并立即热切换（无需重启核心）。
 #[tauri::command]
 pub async fn select_node(state: State<'_, AppState>, name: String) -> CmdResult<OperationResult> {
-    let selected = name.trim().to_string();
-    if selected.is_empty() {
-        return Err(CommandError::new("engine", "节点名称不能为空"));
-    }
-    let mut config = state.config_snapshot();
-    config.node_selection.mode = NodeSelectionMode::Manual;
-    config.node_selection.selected = Some(selected.clone());
-    state.save_config(config)?;
-    if state.engine.is_running().await {
-        state
-            .engine
-            .select_proxy(names::GROUP_PROXY, &selected)
-            .await?;
-    }
-    state
-        .logs
-        .info("engine", format!("代理节点已固定为：{selected}"));
-    Ok(OperationResult::ok(format!("已固定节点 {selected}")))
+    nodes::select(state.inner(), Some(name)).await
+}
+
+/// 切换为自动选择最快的节点。
+#[tauri::command]
+pub async fn select_node_auto(state: State<'_, AppState>) -> CmdResult<OperationResult> {
+    nodes::select(state.inner(), None).await
+}
+
+/// 当前订阅的完整节点列表。
+#[tauri::command]
+pub async fn get_subscription_nodes(state: State<'_, AppState>) -> CmdResult<SubscriptionNodes> {
+    nodes::get(state.inner()).await
+}
+
+/// 省略名称时测试全部节点。
+#[tauri::command]
+pub async fn test_subscription_nodes(
+    state: State<'_, AppState>,
+    names: Option<Vec<String>>,
+) -> CmdResult<SubscriptionNodes> {
+    nodes::test(state.inner(), names).await
+}
+
+/// 停止测速并等待临时核心退出。
+#[tauri::command]
+pub async fn cancel_node_test(state: State<'_, AppState>) -> CmdResult<()> {
+    state.nodes.cancel_test().await
 }

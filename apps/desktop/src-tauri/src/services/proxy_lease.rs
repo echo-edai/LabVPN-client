@@ -49,9 +49,36 @@ fn save(data_dir: &Path, lease: &Lease) -> Result<(), String> {
 /// 接管前必须完整记录原值；失败时按同一租约回滚。
 pub fn acquire(data_dir: &Path, port: u16) -> Result<(), String> {
     restore(data_dir)?;
+    apply(data_dir, platform::capture_proxy_settings(port)?, || true)
+}
+
+/// 读取系统服务列表可能很慢，可以放弃等待。已开始的写入必须在连接锁内收尾。
+pub(super) async fn acquire_for_connection(
+    data_dir: &Path,
+    port: u16,
+    cancel: &crate::state::ConnectionEpoch,
+    epoch: u64,
+) -> Result<(), String> {
+    restore(data_dir)?;
+    let settings = cancel
+        .until(
+            epoch,
+            tokio::task::spawn_blocking(move || platform::capture_proxy_settings(port)),
+        )
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())??;
+    apply(data_dir, settings, || cancel.current() == epoch)
+}
+
+fn apply(
+    data_dir: &Path,
+    settings: Vec<ProxySetting>,
+    active: impl Fn() -> bool,
+) -> Result<(), String> {
     let lease = Lease {
         version: 1,
-        settings: platform::capture_proxy_settings(port)?,
+        settings,
     };
     if lease.settings.is_empty() {
         return Err("当前平台没有可安全接管的系统代理设置".to_string());
@@ -68,6 +95,10 @@ pub fn acquire(data_dir: &Path, port: u16) -> Result<(), String> {
                 .filter(|s| matches!(s.key.as_str(), "mode" | "ProxyEnable")),
         )
     {
+        if !active() {
+            // 由排队中的断开流程按租约恢复已经写入的部分。
+            return Err("连接已取消 / Connection cancelled".into());
+        }
         if let Err(err) = platform::write_proxy_setting(setting, &setting.applied) {
             let rollback = restore(data_dir).err().unwrap_or_default();
             return Err(format!("接管失败：{err}；{rollback}"));
@@ -108,7 +139,14 @@ fn restore_with(
     for setting in lease.settings.into_iter().rev() {
         match read(&setting) {
             Ok(current) if current == setting.applied => {
-                if let Err(err) = write(&setting, &setting.before) {
+                let restored = write(&setting, &setting.before).and_then(|()| {
+                    // macOS 关闭空白代理后可能保留禁用的端点，只有原接管值仍生效才重试。
+                    if read(&setting)? == setting.applied {
+                        return Err("写入后未确认恢复 / Proxy restore unconfirmed".into());
+                    }
+                    Ok(())
+                });
+                if let Err(err) = restored {
                     errors.push(format!("{} / {}：{err}", setting.scope, setting.key));
                     pending.push(setting);
                 }
@@ -213,11 +251,18 @@ mod tests {
             },
         )
         .expect("保存租约");
-        let written = Mutex::new(Vec::new());
+        let written = Mutex::new(Vec::<(String, String)>::new());
         assert!(restore_with(
             &dir,
             |item| Ok(if item.key == "external" {
                 "other"
+            } else if written
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(key, _)| key == &item.key)
+            {
+                "off"
             } else {
                 "on"
             }
@@ -242,7 +287,19 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path(&dir)).expect("读取")).expect("解析");
         assert_eq!(pending.settings.len(), 1);
         assert_eq!(pending.settings[0].key, "failed");
-        restore_with(&dir, |_| Ok("on".into()), |_, _| Ok(())).expect("重试成功");
+        // 平台返回成功但实际未改变时，不能删除租约。
+        assert!(restore_with(&dir, |_| Ok("on".into()), |_, _| Ok(())).is_err());
+        assert!(path(&dir).exists());
+        let value = std::cell::Cell::new(false);
+        restore_with(
+            &dir,
+            |_| Ok(if value.get() { "off" } else { "on" }.into()),
+            |_, _| {
+                value.set(true);
+                Ok(())
+            },
+        )
+        .expect("重试成功");
         assert!(!path(&dir).exists());
         std::fs::remove_dir(dir).expect("清理");
     }

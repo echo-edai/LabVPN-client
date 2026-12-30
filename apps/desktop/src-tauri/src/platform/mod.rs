@@ -8,13 +8,15 @@ mod elevation;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[path = "../../../../../crates/sidecar.rs"]
+pub(crate) mod sidecar;
 #[cfg(windows)]
 mod webview2;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]
-pub use elevation::run_as_admin;
+pub use elevation::{run_as_admin, ElevatedProcess};
 #[cfg(windows)]
 pub use webview2::capture_page_requests;
 

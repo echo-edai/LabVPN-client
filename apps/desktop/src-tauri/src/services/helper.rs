@@ -112,10 +112,17 @@ pub async fn request_with_timeout(
     command: Command,
     timeout: Duration,
 ) -> CmdResult<Response> {
-    let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
-    let stream = tokio::time::timeout(timeout, connect)
+    // 同一时限覆盖连接、发送大配置和等待回复。
+    tokio::time::timeout(timeout, exchange(port, token, command))
         .await
-        .map_err(|_| CommandError::new("helper", "连接 helper 超时"))?
+        .map_err(|_| {
+            CommandError::new("helper", "等待 helper 响应超时 / Helper request timed out")
+        })?
+}
+
+async fn exchange(port: u16, token: &str, command: Command) -> CmdResult<Response> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
         .map_err(|err| {
             CommandError::new(
                 "helper",
@@ -133,21 +140,42 @@ pub async fn request_with_timeout(
     writer.write_all(b"\n").await?;
     writer.flush().await?;
 
-    let mut reader = BufReader::new(read_half);
+    use tokio::io::AsyncReadExt;
+    let mut reader = BufReader::new(read_half.take(1024 * 1024));
     let mut line = String::new();
-    tokio::time::timeout(timeout, reader.read_line(&mut line))
-        .await
-        .map_err(|_| CommandError::new("helper", "等待 helper 响应超时"))??;
+    reader.read_line(&mut line).await?;
     if line.trim().is_empty() {
         return Err(CommandError::new("helper", "helper 返回空响应"));
     }
-    let response: Response = serde_json::from_str(line.trim())?;
+    // Response 有兼容旧版的默认值，不能把任意 {"ok":true} 当成认证成功。
+    let value: serde_json::Value = serde_json::from_str(line.trim())?;
+    if !["helperVersion", "protocolVersion", "helperPid", "platform"]
+        .iter()
+        .all(|field| value.get(field).is_some())
+    {
+        return Err(CommandError::new(
+            "helper",
+            "无法识别特权服务响应 / Unrecognized helper response",
+        ));
+    }
+    let response: Response = serde_json::from_value(value)?;
+    if response.helper_pid == 0
+        || response.helper_version.is_empty()
+        || response.protocol_version == 0
+        || response.platform != std::env::consts::OS
+    {
+        return Err(CommandError::new(
+            "helper",
+            "特权服务标识无效 / Invalid helper identity",
+        ));
+    }
     if !response.ok {
         return Err(CommandError::new(
             "helper",
             response
                 .error
-                .clone()
+                .as_ref()
+                .map(super::vpn::safe_error)
                 .unwrap_or_else(|| "helper 返回失败".to_string()),
         ));
     }
@@ -218,26 +246,34 @@ type ExitCheck = Box<dyn Fn() -> Option<u32> + Send + Sync>;
 /// 按需启动：同版本已在运行就直接使用，旧版本先退出，再由 `launch` 请求授权。
 #[cfg(any(windows, test))]
 async fn start_on_demand(
+    cancel: &crate::state::ConnectionEpoch,
+    epoch: u64,
     spec: &HelperSpec,
     token: &str,
     launch: impl FnOnce() -> CmdResult<ExitCheck> + Send + 'static,
 ) -> CmdResult<()> {
-    if platform::probe_local_listener(spec.port).is_err() {
-        match ping(spec.port, token).await {
-            Some(response) if matches_app_version(&response) => return Ok(()),
-            Some(_) => stop(spec.port, token).await?,
-            None => {}
-        }
+    match cancel.until(epoch, authenticated(spec.port, token)).await? {
+        Some(response) if matches_app_version(&response) => return Ok(()),
+        Some(_) => cancel.until(epoch, stop(spec.port, token)).await??,
+        None => {}
     }
     let log = spec.workdir.join("helper.log");
     let offset = std::fs::metadata(&log).map_or(0, |meta| meta.len());
+    if cancel.current() != epoch {
+        return Err(CommandError::cancelled());
+    }
+    // UAC 不可中途丢弃，提权返回时必须拿到子进程句柄。
     let exit_code = tokio::task::spawn_blocking(launch)
         .await
         .map_err(|err| CommandError::new("helper", format!("启动任务失败: {err}")))??;
-    wait_ready(spec.port, token, || {
-        exit_code().map(|code| exit_reason(&log, offset, code))
-    })
-    .await
+    cancel
+        .until(
+            epoch,
+            wait_ready(spec.port, token, || {
+                exit_code().map(|code| exit_reason(&log, offset, code))
+            }),
+        )
+        .await?
 }
 
 /// 提权进程的窗口是隐藏的，失败原因只能从它本次写入的日志里取。
@@ -258,22 +294,173 @@ fn exit_reason(log: &Path, offset: u64, code: u32) -> String {
         .unwrap_or_else(|| format!("进程已退出，退出码 {code}"))
 }
 
-/// 停止 helper 并等端口释放，新的 helper 才能监听同一端口。
-#[cfg(any(windows, test))]
-async fn stop(port: u16, token: &str) -> CmdResult<()> {
-    let stopped = shutdown(port, token).await
-        && tokio::time::timeout(Duration::from_secs(5), async {
-            while platform::probe_local_listener(port).is_err() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
+/// 端口上是谁在回应。
+enum Owner {
+    Ours(Response),
+    /// 没有监听，或者回应的不是本程序的 helper。
+    Other,
+    /// 有监听但一直没有回应，可能是正忙的 helper。
+    Silent,
+}
+
+/// 旧版 helper 的 Ping 要等启停和路由检查，不能因为一次超时就当成别人的服务，否则核心会留在后台。
+async fn identify(port: u16, token: &str) -> Owner {
+    // Windows 连接空闲端口约两秒才返回拒绝，先用绑定确认是否有监听。
+    if platform::probe_local_listener(port).is_ok() {
+        return Owner::Other;
+    }
+    for wait in [400, 1000, 2000] {
+        let ping = exchange(port, token, Command::Ping);
+        match tokio::time::timeout(Duration::from_millis(wait), ping).await {
+            Ok(Ok(response)) => return Owner::Ours(response),
+            Ok(Err(_)) => return Owner::Other,
+            Err(_) => {}
+        }
+    }
+    Owner::Silent
+}
+
+async fn authenticated(port: u16, token: &str) -> Option<Response> {
+    match identify(port, token).await {
+        Owner::Ours(response) => Some(response),
+        Owner::Other | Owner::Silent => None,
+    }
+}
+
+fn cleanup_token(state: &AppState) -> Option<String> {
+    let path = &state.paths.token_file;
+    if !path.exists() {
+        return None;
+    }
+    read_token(path)
+        .map_err(|err| state.logs.warn("cleanup", err.to_string()))
+        .ok()
+}
+
+pub(super) async fn stop_previous_core(state: &AppState) -> CmdResult<()> {
+    let Some(token) = cleanup_token(state) else {
+        return Ok(());
+    };
+    stop_owned_core(default_port(), &token, false)
         .await
-        .is_ok();
-    if !stopped {
-        return Err(CommandError::new(
-            "helper",
-            "正在运行的特权服务未能停止 / The running helper did not stop",
-        ));
+        .map(drop)
+}
+
+/// 仅在确认核心已停止时返回 true，未认证的监听器无需再等端口释放。
+///
+/// `started` 表示核心是本次连接通过这个 helper 启动的，此时没有回应也必须要求它停止。
+pub(super) async fn stop_owned_core(port: u16, token: &str, started: bool) -> CmdResult<bool> {
+    match identify(port, token).await {
+        Owner::Ours(_) => {}
+        Owner::Silent if started => {
+            super::logs::cleanup_warning(format!(
+                "端口 {port} 的 helper 暂时没有回应，继续要求停止核心"
+            ));
+            return stop_core(port, token).await.map(|()| true);
+        }
+        Owner::Other | Owner::Silent => {
+            super::logs::cleanup_warning(format!("端口 {port} 未收到认证成功的 helper 响应，跳过"));
+            return Ok(false);
+        }
+    }
+    if let Err(err) = stop_core(port, token).await {
+        if authenticated(port, token)
+            .await
+            .is_some_and(|r| r.status.is_none_or(|s| s.running))
+        {
+            return Err(err);
+        }
+        super::logs::cleanup_warning(format!("helper 未确认仍有核心运行：{err}"));
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// 已认证的按需 helper 退出后，即使端口立即被其他程序使用也不再干预。
+async fn stop(port: u16, token: &str) -> CmdResult<()> {
+    let acknowledged = shutdown(port, token).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while authenticated(port, token).await.is_some() {
+        if !acknowledged || tokio::time::Instant::now() >= deadline {
+            return Err(CommandError::new(
+                "helper",
+                "正在运行的特权服务未能停止 / The running helper did not stop",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !acknowledged {
+        super::logs::cleanup_warning(format!("helper 未确认退出，端口 {port} 已无认证响应"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+static ELEVATED: std::sync::Mutex<Option<std::sync::Arc<crate::platform::ElevatedProcess>>> =
+    std::sync::Mutex::new(None);
+
+/// 仅关闭按需启动的 helper。认证失败绝不按名称或端口结束进程。
+pub(super) async fn close_temporary(state: &AppState) -> CmdResult<()> {
+    if is_installed() {
+        return Ok(());
+    }
+    let port = default_port();
+    #[cfg(windows)]
+    let process = ELEVATED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let token = cleanup_token(state);
+    #[cfg(windows)]
+    let mut stopped_pid = None;
+    if let Some(token) = token.as_deref() {
+        if let Some(response) = authenticated(port, token).await {
+            state.logs.info("cleanup", "请求临时 helper 退出");
+            let pid = response.helper_pid;
+            stop(port, token).await.map_err(|err| {
+                super::child::cleanup_error(format!("labvpn-helper PID={pid} port={port}: {err}"))
+            })?;
+            #[cfg(windows)]
+            {
+                stopped_pid = Some(pid);
+            }
+        } else {
+            state.logs.warn(
+                "cleanup",
+                format!("端口 {port} 未收到认证成功的 helper 响应，跳过"),
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(process) = process {
+            let pid = process.pid();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while process.is_running() {
+                    // 取消可能早于 UAC 返回后的首次监听。
+                    if stopped_pid != Some(pid) {
+                        if let Some(token) = token.as_deref() {
+                            if authenticated(port, token)
+                                .await
+                                .is_some_and(|r| r.helper_pid == pid)
+                                && shutdown(port, token).await
+                            {
+                                stopped_pid = Some(pid);
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                super::child::cleanup_error(format!("labvpn-helper PID={pid} port={port}"))
+            })?;
+            ELEVATED
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+        }
     }
     Ok(())
 }
@@ -337,6 +524,11 @@ pub async fn install(state: &AppState) -> CmdResult<()> {
 /// 让当前版本的 helper 就绪：未运行时弹出 UAC 启动，主程序退出后它随之退出。
 #[cfg(windows)]
 pub async fn install(state: &AppState) -> CmdResult<()> {
+    install_for_connection(state, state.disconnect_epoch.current()).await
+}
+
+#[cfg(windows)]
+pub(super) async fn install_for_connection(state: &AppState, epoch: u64) -> CmdResult<()> {
     use tauri::Manager;
     let spec = HelperSpec::resolve(state)?;
     let token = ensure_token(&spec.token_file)?;
@@ -347,7 +539,7 @@ pub async fn install(state: &AppState) -> CmdResult<()> {
         .map(|handle| handle.0 as isize);
     let launch = elevated_launch(owner, &spec);
     let logs = std::sync::Arc::clone(&state.logs);
-    start_on_demand(&spec, &token, move || {
+    start_on_demand(&state.disconnect_epoch, epoch, &spec, &token, move || {
         logs.info("helper", "TUN 需要管理员权限，正在请求授权");
         launch()
     })
@@ -372,6 +564,8 @@ fn elevated_launch(
                     "未获得管理员授权：需要 TUN 请重试并在授权窗口选择“是”，不需要可在设置中关闭 / Administrator approval was declined: retry and choose Yes, or turn TUN off in Settings",
                 )
             })?;
+        let process = std::sync::Arc::new(process);
+        *ELEVATED.lock().unwrap_or_else(|err| err.into_inner()) = Some(process.clone());
         Ok(Box::new(move || process.exit_code()) as ExitCheck)
     }
 }
@@ -387,11 +581,7 @@ pub async fn uninstall(state: &AppState) -> CmdResult<()> {
 /// 停止按需启动的 helper。
 #[cfg(windows)]
 pub async fn uninstall(state: &AppState) -> CmdResult<()> {
-    let port = default_port();
-    if platform::probe_local_listener(port).is_ok() {
-        return Ok(());
-    }
-    stop(port, &read_token(&state.paths.token_file)?).await
+    close_temporary(state).await
 }
 
 /// 不安装服务，临时以管理员身份运行。
@@ -576,11 +766,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unrelated_listener_never_receives_stop() {
+        for response in [
+            "HTTP/1.0 200 OK".into(),
+            r#"{"ok":true}"#.into(),
+            serde_json::to_string(&Response::failure("denied")).unwrap(),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Request>(&line).unwrap().command,
+                    Command::Ping
+                );
+                stream
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(stop_owned_core(port, "test-token", true), server);
+            result.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_helper_is_still_asked_to_stop_our_core() {
+        use labvpn_core::ipc::CoreStatus;
+        // silent = 前几次 Ping 不回应的次数。旧版 helper 忙的时候就是这样。
+        for (silent, started, expected) in [(1, false, true), (3, true, true), (3, false, false)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    if held.len() < silent {
+                        held.push(stream);
+                        continue;
+                    }
+                    let mut line = String::new();
+                    if BufReader::new(&mut stream)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap()
+                        == 0
+                    {
+                        continue;
+                    }
+                    let response = Response::success().with_status(CoreStatus::default());
+                    let payload = serde_json::to_string(&response).unwrap() + "\n";
+                    stream.write_all(payload.as_bytes()).await.unwrap();
+                }
+            });
+            let stopped = stop_owned_core(port, "test-token", started).await.unwrap();
+            assert_eq!(stopped, expected, "silent={silent} started={started}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_requires_a_confirmed_running_core() {
+        use labvpn_core::ipc::CoreStatus;
+        for running in [false, true] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = async {
+                for command in [Command::Ping, Command::StopCore, Command::Ping] {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream)
+                        .read_line(&mut line)
+                        .await
+                        .unwrap();
+                    let request: Request = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request.command, command);
+                    assert_eq!(request.token, "test-token");
+                    let response = if command == Command::StopCore {
+                        Response::failure("test failure")
+                    } else {
+                        Response::success().with_status(CoreStatus {
+                            running,
+                            ..Default::default()
+                        })
+                    };
+                    let payload = serde_json::to_string(&response).unwrap() + "\n";
+                    stream.write_all(payload.as_bytes()).await.unwrap();
+                }
+            };
+            let (result, ()) = tokio::join!(stop_owned_core(port, "test-token", true), server);
+            assert_eq!(result.is_err(), running);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_helper_readiness_does_not_wait_for_timeout() {
+        let spec = spec("cancel");
+        let cancel = crate::state::ConnectionEpoch::default();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let attempt = start_on_demand(&cancel, 0, &spec, "test-token", move || {
+            started.send(()).unwrap();
+            Ok(Box::new(|| None))
+        });
+        let interrupt = async {
+            ready.await.unwrap();
+            cancel.advance();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(attempt, interrupt)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().code, "lifecycle");
+        std::fs::remove_dir_all(&spec.workdir).unwrap();
+    }
+
+    #[tokio::test]
     async fn running_helper_of_the_same_version_is_reused() {
         let spec = spec("reuse");
         serve_version(spec.port, env!("CARGO_PKG_VERSION"));
         let launch = || panic!("已经就绪时不应再请求授权");
-        start_on_demand(&spec, "test-token", launch).await.unwrap();
+        start_on_demand(&Default::default(), 0, &spec, "test-token", launch)
+            .await
+            .unwrap();
         std::fs::remove_dir_all(&spec.workdir).unwrap();
     }
 
@@ -594,7 +918,9 @@ mod tests {
             serve_version(port, env!("CARGO_PKG_VERSION"));
             Ok(Box::new(|| None) as ExitCheck)
         };
-        start_on_demand(&spec, "test-token", launch).await.unwrap();
+        start_on_demand(&Default::default(), 0, &spec, "test-token", launch)
+            .await
+            .unwrap();
         std::fs::remove_dir_all(&spec.workdir).unwrap();
     }
 
@@ -610,7 +936,7 @@ mod tests {
             Ok(Box::new(|| Some(1u32)) as ExitCheck)
         };
         let started = std::time::Instant::now();
-        let message = start_on_demand(&spec, "test-token", launch)
+        let message = start_on_demand(&Default::default(), 0, &spec, "test-token", launch)
             .await
             .unwrap_err()
             .to_string();
@@ -618,7 +944,7 @@ mod tests {
         assert!(!message.contains("上一次"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
-        let message = start_on_demand(&spec, "test-token", || {
+        let message = start_on_demand(&Default::default(), 0, &spec, "test-token", || {
             Ok(Box::new(|| Some(7u32)) as ExitCheck)
         })
         .await
@@ -632,7 +958,7 @@ mod tests {
     async fn declined_elevation_is_returned_as_is() {
         let spec = spec("declined");
         let launch = || Err(CommandError::new("helper_declined", "未获得管理员授权"));
-        let error = start_on_demand(&spec, "test-token", launch)
+        let error = start_on_demand(&Default::default(), 0, &spec, "test-token", launch)
             .await
             .unwrap_err();
         assert_eq!(error.code, "helper_declined");
@@ -651,10 +977,13 @@ mod tests {
         std::fs::copy(std::env::var("LABVPN_HELPER_BIN").unwrap(), &spec.helper).unwrap();
         std::fs::write(&spec.token_file, token).unwrap();
 
-        let start = || start_on_demand(&spec, token, elevated_launch(None, &spec));
+        let cancel = Default::default();
+        let start = || start_on_demand(&cancel, 0, &spec, token, elevated_launch(None, &spec));
         start().await.unwrap();
         let reuse = || panic!("已经就绪时不应再请求授权");
-        start_on_demand(&spec, token, reuse).await.unwrap();
+        start_on_demand(&Default::default(), 0, &spec, token, reuse)
+            .await
+            .unwrap();
         stop(spec.port, token).await.unwrap();
 
         let _occupied = std::net::TcpListener::bind(("127.0.0.1", spec.port)).unwrap();

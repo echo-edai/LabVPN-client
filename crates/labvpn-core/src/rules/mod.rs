@@ -12,7 +12,7 @@ pub mod providers;
 use serde::{Deserialize, Serialize};
 
 use crate::campus::{CampusRoutes, School, TONGJI_DOMAIN};
-use crate::config::{defaults, AppConfig, NodeSelectionMode, RoutingPreset};
+use crate::config::{defaults, AppConfig, RoutingPreset};
 use crate::util;
 use providers::enhanced_providers;
 use providers::{
@@ -493,19 +493,12 @@ fn build_groups(config: &AppConfig, ctx: &RuleContext) -> Vec<GroupSpec> {
     }
     // 国外总出口
     if has_sub {
-        match node.mode {
-            NodeSelectionMode::Auto => groups.push(GroupSpec::select_with_providers(
-                names::GROUP_PROXY,
-                &[names::GROUP_AUTO, names::DIRECT],
-                &[names::PROVIDER_SUB],
-            )),
-            // 手动模式：成员为空，仅引用 provider；具体节点由 App 启动后调用 API 固定
-            NodeSelectionMode::Manual => groups.push(GroupSpec::select_with_providers(
-                names::GROUP_PROXY,
-                &[names::DIRECT],
-                &[names::PROVIDER_SUB],
-            )),
-        }
+        // 手动启动也保留自动组，才能通过控制接口随时切回。
+        groups.push(GroupSpec::select_with_providers(
+            names::GROUP_PROXY,
+            &[names::GROUP_AUTO, names::DIRECT],
+            &[names::PROVIDER_SUB],
+        ));
     } else {
         groups.push(GroupSpec::select(names::GROUP_PROXY, &[names::DIRECT]));
     }
@@ -860,7 +853,7 @@ fn collect_warnings(config: &AppConfig, ctx: &RuleContext, warnings: &mut Vec<St
     if !config.campus_vpn.enabled {
         warnings.push("校内 VPN 未启用：10.0.0.0/8 将直连".to_string());
     }
-    if config.ssh_proxy.enabled && !ctx.ssh_configured {
+    if config.ssh_proxy.enabled && !config.ssh_proxy.routes_configured() {
         warnings.push("SSH 代理已启用但没有绑定任何域名/IP，暂不生效".to_string());
     }
     if ctx.on_campus && config.campus_vpn.skip_when_on_campus {
@@ -1193,14 +1186,14 @@ mod tests {
                 .clone()
         };
 
-        // 手动模式：代理组为 select，不再默认指向自动测速组
+        // 手动模式保留自动组，启动后由控制接口选中固定节点
         let mut config = base_config();
         config.node_selection.mode = crate::config::NodeSelectionMode::Manual;
         config.node_selection.selected = Some("香港 01".into());
         let plan = build(&config, &context());
         let proxy = group(&plan, names::GROUP_PROXY);
         assert_eq!(proxy.kind, GroupKind::Select);
-        assert!(!proxy.members.contains(&names::GROUP_AUTO.to_string()));
+        assert!(proxy.members.contains(&names::GROUP_AUTO.to_string()));
         assert!(proxy.providers.contains(&"sub".to_string()));
 
         // 自动模式：自定义测速 URL / 间隔 / 容差进入 url-test 组

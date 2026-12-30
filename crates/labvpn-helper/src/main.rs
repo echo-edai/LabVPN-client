@@ -13,6 +13,8 @@ mod logging;
 mod parent;
 mod server;
 mod service;
+#[path = "../../sidecar.rs"]
+mod sidecar;
 mod supervisor;
 mod tun_guard;
 

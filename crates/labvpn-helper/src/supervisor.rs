@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -25,6 +24,8 @@ pub struct Supervisor {
 }
 
 struct Inner {
+    // 按 accept 顺序作废迟到的启停请求，避免断开后才处理旧 StartCore。
+    last_command: u64,
     child: Option<Child>,
     started_at: Option<Instant>,
     last_error: Option<String>,
@@ -40,7 +41,9 @@ struct Inner {
 impl Supervisor {
     /// 创建托管器（不启动），并清理上次异常退出遗留的核心进程与残留 TUN 路由。
     pub fn new(core_path: PathBuf, workdir: PathBuf) -> Self {
-        cleanup_stale(&workdir);
+        if let Err(error) = cleanup_stale(&workdir, &core_path) {
+            logging::error(&error);
+        }
         tun_guard::cleanup_stale_tun_routes(None);
         let log_path = workdir.join("core.log");
         Self {
@@ -48,6 +51,7 @@ impl Supervisor {
             workdir,
             log_path,
             inner: Mutex::new(Inner {
+                last_command: 0,
                 child: None,
                 started_at: None,
                 last_error: None,
@@ -63,17 +67,19 @@ impl Supervisor {
     /// 启动核心；若已在运行返回错误。
     pub fn start(
         &self,
+        order: u64,
         config_yaml: &str,
         assets: &BTreeMap<String, String>,
     ) -> Result<CoreStatus, String> {
         if config_yaml.len() > MAX_REQUEST_BYTES {
             return Err("配置过大".to_string());
         }
-        let mut inner = self.inner.lock().map_err(|_| "内部锁损坏".to_string())?;
+        let mut inner = self.command(order)?;
         if let Some(child) = inner.child.as_mut() {
             match child.try_wait() {
                 Ok(None) => return Err("核心已在运行，请先停止".to_string()),
-                _ => {
+                Err(err) => return Err(format!("无法核实原核心状态：{err}")),
+                Ok(Some(_)) => {
                     inner.child = None;
                     inner.started_at = None;
                     remove_pid_file(&self.workdir);
@@ -82,6 +88,7 @@ impl Supervisor {
         }
 
         let result = (|| {
+            cleanup_stale(&self.workdir, &self.core_path)?;
             cleanup_sensitive(&mut inner);
             fs::create_dir_all(&self.workdir).map_err(|err| format!("创建工作目录失败: {err}"))?;
             let rules_dir = self.workdir.join("rules");
@@ -174,15 +181,29 @@ impl Supervisor {
             let tun_plan = tun_guard::plan_from_config(config_yaml);
             tun_guard::cleanup_stale_tun_routes(tun_plan.as_ref());
 
-            let child = command
+            let mut child = command
                 .spawn()
                 .map_err(|err| format!("启动核心失败（{}）: {err}", self.core_path.display()))?;
             let pid = child.id();
-            let _ = write_file(
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                if let Err(err) = crate::sidecar::assign_job(child.as_raw_handle()) {
+                    logging::warn(format!(
+                        "加入 Windows Job 失败 pid={pid}，继续使用进程登记：{err}"
+                    ));
+                }
+            }
+            if let Err(err) = write_file(
                 &self.workdir.join("mihomo.pid"),
                 format!("{pid}\n").as_bytes(),
                 false,
-            );
+            ) {
+                terminate(&mut child).map_err(|err| err.to_string())?;
+                return Err(format!(
+                    "核心进程登记失败 / Could not register core process: {err}"
+                ));
+            }
             inner.child = Some(child);
             inner.started_at = Some(Instant::now());
             inner.last_error = None;
@@ -204,9 +225,22 @@ impl Supervisor {
         result
     }
 
+    fn command(&self, order: u64) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
+        let mut inner = self.inner.lock().map_err(|_| "内部锁损坏".to_string())?;
+        if order < inner.last_command {
+            return Err("启停请求已取消 / Superseded core request".into());
+        }
+        inner.last_command = order;
+        Ok(inner)
+    }
+
     /// 停止核心。
     pub fn stop(&self) -> Result<CoreStatus, String> {
-        let mut inner = self.inner.lock().map_err(|_| "内部锁损坏".to_string())?;
+        self.stop_at(next_generation())
+    }
+
+    pub fn stop_at(&self, order: u64) -> Result<CoreStatus, String> {
+        let mut inner = self.command(order)?;
         #[cfg(target_os = "macos")]
         {
             inner.route_guard_ready = false;
@@ -217,16 +251,16 @@ impl Supervisor {
             terminate(child)
                 .map_err(|err| format!("核心停止未确认 / Core stop unconfirmed: {err}"))?;
             inner.child = None;
+            remove_pid_file(&self.workdir);
             logging::info(format!("核心已停止 pid={pid}"));
         }
-        remove_pid_file(&self.workdir);
+        cleanup_stale(&self.workdir, &self.core_path)?;
         cleanup_sensitive(&mut inner);
         inner.started_at = None;
         inner.config_generation = None;
-        // 等待极短窗口让内核摘除 utun，并显式清理残留路由避免重连时出现 file exists
+        // 进程退出后显式清理残留路由。
         #[cfg(target_os = "macos")]
         {
-            std::thread::sleep(std::time::Duration::from_millis(80));
             tun_guard::cleanup_stale_tun_routes(prev_plan.as_ref());
         }
         #[cfg(not(target_os = "macos"))]
@@ -272,6 +306,20 @@ impl Supervisor {
         Some(f(generation, inner.tun_plan.as_ref()?))
     }
 
+    /// Ping 只核实身份和进程状态，不让耗时的启动或路由检查阻塞认证。
+    pub fn ping_status(&self) -> Option<CoreStatus> {
+        let mut inner = self.inner.try_lock().ok()?;
+        let mut status = CoreStatus::default();
+        if let Some(child) = inner.child.as_mut() {
+            if child.try_wait().ok()?.is_none() {
+                status.running = true;
+                status.pid = Some(child.id());
+                status.config_generation = inner.config_generation;
+            }
+        }
+        Some(status)
+    }
+
     /// 查询状态（会顺带回收已退出的子进程）。
     pub fn status(&self) -> CoreStatus {
         match self.inner.lock() {
@@ -307,7 +355,14 @@ fn terminate(child: &mut Child) -> io::Result<()> {
             return Err(err);
         }
     }
-    child.wait().map(|_| ())
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn status_locked(log_path: &Path, inner: &mut Inner) -> CoreStatus {
@@ -423,7 +478,7 @@ fn secure_remove(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn next_generation() -> u64 {
+pub(crate) fn next_generation() -> u64 {
     // 同一 helper 内单调递增，快速重连不会复用路径。
     static GENERATION: AtomicU64 = AtomicU64::new(0);
     GENERATION.fetch_add(1, Ordering::Relaxed) + 1
@@ -476,14 +531,23 @@ fn write_file(path: &Path, content: &[u8], private: bool) -> std::io::Result<()>
 }
 
 /// 清理上次异常退出遗留的核心进程与含密码配置。
-fn cleanup_stale(workdir: &Path) {
+fn cleanup_stale(workdir: &Path, binary: &Path) -> Result<(), String> {
     let pid_file = workdir.join("mihomo.pid");
-    if let Ok(text) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid_alive(pid) && process_is_core(pid) {
-                kill_pid(pid);
-                logging::warn(format!("已清理遗留核心进程 pid={pid}"));
-            }
+    let text = match fs::read_to_string(&pid_file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            logging::warn(format!("无法读取 mihomo.pid：{err}"));
+            String::new()
+        }
+    };
+    if let Ok(pid) = text.trim().parse::<u32>() {
+        if crate::sidecar::retire(pid, binary, workdir, false)
+            .map_err(|e| format!("mihomo pid={pid} 清理失败: {e}"))?
+        {
+            logging::warn(format!("已清理遗留核心进程 pid={pid}"));
+        } else {
+            logging::warn(format!("核心 pid={pid} 已退出或无法确认归属，丢弃登记"));
         }
     }
     remove_pid_file(workdir);
@@ -500,62 +564,11 @@ fn cleanup_stale(workdir: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 fn remove_pid_file(workdir: &Path) {
     let _ = fs::remove_file(workdir.join("mihomo.pid"));
-}
-
-#[cfg(unix)]
-fn process_is_core(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains("mihomo")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn process_is_core(pid: u32) -> bool {
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains("mihomo")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    process_is_core(pid)
-}
-
-#[cfg(unix)]
-fn kill_pid(pid: u32) {
-    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-}
-
-#[cfg(windows)]
-fn kill_pid(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status();
 }
 
 #[cfg(test)]
@@ -698,6 +711,25 @@ mod tests {
     }
 
     #[test]
+    fn late_start_cannot_undo_disconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "labvpn-late-{}-{}",
+            std::process::id(),
+            next_generation()
+        ));
+        let supervisor = Supervisor::new(dir.join("missing"), dir.clone());
+        let start = next_generation();
+        supervisor.stop().unwrap();
+        let error = supervisor
+            .start(start, "test", &BTreeMap::new())
+            .unwrap_err();
+        assert!(error.contains("已取消"));
+        assert!(!dir.exists());
+        let _busy = supervisor.inner.lock().unwrap();
+        assert!(supervisor.ping_status().is_none());
+    }
+
+    #[test]
     fn failed_start_removes_session_secrets() {
         let dir = std::env::temp_dir().join(format!(
             "labvpn-failed-{}-{}",
@@ -706,7 +738,7 @@ mod tests {
         ));
         let supervisor = Supervisor::new(dir.join("missing-core"), dir.clone());
         let assets = BTreeMap::from([("keys/test.pem".into(), "private-test-key".into())]);
-        let result = supervisor.start("test-config", &assets);
+        let result = supervisor.start(next_generation(), "test-config", &assets);
         let retained_key = dir.join("keys/test.pem").exists();
         let retained_config = fs::read_dir(&dir)
             .unwrap()
