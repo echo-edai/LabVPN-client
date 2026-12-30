@@ -204,3 +204,15 @@ test("订阅导入失败保留一个可重试的错误，重试能恢复", async
   assert.equal(app().subscription.proxyCount, 68);
   assert.equal(errors.length, 1);
 });
+
+test("升级后提示更新后台服务，旧服务仍能连接", async (t) => {
+  const { app, serviceOutdated } = await preview(t, "idle&service=v0.4.1");
+  await app().refreshSystemInfo();
+  assert.equal(serviceOutdated(app().system), true);
+  assert.equal(await app().connect() !== false && app().engine.running, true);
+  await app().disconnect();
+  await app().installHelper();
+  assert.equal(serviceOutdated(app().system), false);
+  assert.equal(serviceOutdated({ ...app().system, helperVersion: null }), false);
+  assert.equal(serviceOutdated(null), false);
+});

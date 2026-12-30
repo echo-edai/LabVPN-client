@@ -1,5 +1,6 @@
 import { schoolOf } from "./campus";
-import type { AppConfig, CampusStatus, VpnStatus } from "./types";
+import { APP_VERSION } from "./constants";
+import type { AppConfig, CampusStatus, SystemInfo, VpnStatus } from "./types";
 import { campusFailure } from "./problems";
 
 export function campusRows(config: AppConfig, vpn: VpnStatus | null, tongji: VpnStatus | null,
@@ -26,4 +27,11 @@ export function hasSubscription(config: AppConfig) {
 
 export function hasAccess(config: AppConfig) {
   return hasSubscription(config) || config.campusVpn.enabled || Boolean(config.sshProxy.enabled && config.sshProxy.host);
+}
+
+// 旧版后台服务仍能使用，更新后才有新版的清理能力。
+export function serviceOutdated(system: SystemInfo | null) {
+  const plain = (version?: string | null) => version?.trim().replace(/^v/i, "") ?? "";
+  return Boolean(system?.helperInstalled && plain(system.helperVersion) &&
+    plain(system.helperVersion) !== plain(system.appVersion ?? APP_VERSION));
 }

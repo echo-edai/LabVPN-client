@@ -1,5 +1,6 @@
 import { ShieldCheck } from "lucide-react";
 import { Badge, Button, Card, CardHeader } from "@/components/ui";
+import { serviceOutdated } from "@/lib/access";
 import { APP_VERSION } from "@/lib/constants";
 import { useAppStore } from "@/stores/app";
 
@@ -12,11 +13,7 @@ export function ServiceSettings() {
       ? rawHelperVersion
       : `v${rawHelperVersion}`
     : "—";
-  const helperMismatch = Boolean(
-    system?.helperInstalled &&
-      rawHelperVersion &&
-      rawHelperVersion.replace(/^v/i, "") !== currentVersion.replace(/^v/i, ""),
-  );
+  const helperMismatch = serviceOutdated(system);
   // Windows 不安装系统服务，特权服务按需启动、随主程序退出
   const helperOnDemand = system?.os === "windows";
   return (

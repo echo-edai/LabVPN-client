@@ -284,6 +284,7 @@ let vpn: VpnStatus = {
 
 let campus = campusStatus();
 let installed = scene !== "fresh" && query.get("os") !== "windows";
+let serviceVersion: string = query.get("service") || APP_VERSION;
 let helperRunning = installed;
 let generation = 0;
 let testGeneration = 0;
@@ -480,7 +481,7 @@ const systemInfo = (): SystemInfo => ({
   appVersion: APP_VERSION,
   helperInstalled: installed,
   helperRunning,
-  helperVersion: APP_VERSION,
+  helperVersion: serviceVersion,
   defaultInterface: "en0",
   wifiSsid: schoolOf(config.campusVpn.server) === "tongji" ? "home-wifi" : "fduwireless.1x",
   systemProxyEnabled: false,
@@ -1277,6 +1278,7 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return systemInfo();
     case "install_helper":
       installed = helperRunning = true;
+      serviceVersion = APP_VERSION;
       pushLog("info", "helper", "特权 helper 已安装并启动");
       return operation("特权 helper 安装请求已提交（如弹出系统授权请确认）");
     case "uninstall_helper":

@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 import { Button, Card, Segmented, Switch } from "@/components/ui";
+import { serviceOutdated } from "@/lib/access";
 import { ROUTES } from "@/lib/constants";
 import type { Language, ThemeMode, ThemePreset } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
@@ -20,6 +21,7 @@ export function Preferences() {
   if (!config) return null;
   const all = config.engine.tun.enabled;
   const installed = system?.helperInstalled;
+  const outdated = serviceOutdated(system);
   return (
     <>
       <Card className="space-y-4">
@@ -114,9 +116,11 @@ export function Preferences() {
         {!all && !config.engine.systemProxy && <p className="muted">{t("prefs.manual")}</p>}
         {all && (system?.os === "windows" ? <p className="muted">{t("service.windows")}</p> :
           <div className="flex flex-wrap items-center gap-3">
-            <span role="status">{t(!system ? "common.unknown" : installed ? "prefs.installed" : "prefs.missing")}</span>
-            <Button size="sm" disabled={!system || Boolean(engine?.running || busy)}
-              loading={busy === "helper"} onClick={() => installed ? void uninstallHelper() : void installHelper()}>
+            <span role="status">{t(!system ? "common.unknown" : outdated ? "issue.serviceVersion" : installed ? "prefs.installed" : "prefs.missing")}</span>
+            {outdated && <Button size="sm" variant="primary" disabled={Boolean(engine?.running || busy)}
+              loading={busy === "helper"} onClick={() => void installHelper()}>{t("issue.updateService")}</Button>}
+            <Button size="sm" variant={outdated ? "ghost" : "secondary"} disabled={!system || Boolean(engine?.running || busy)}
+              loading={!outdated && busy === "helper"} onClick={() => installed ? void uninstallHelper() : void installHelper()}>
               {t(installed ? "prefs.remove" : "prefs.install")}
             </Button>
             {engine?.running && <span className="muted">{t("prefs.stopFirst")}</span>}
