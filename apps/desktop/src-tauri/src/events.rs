@@ -17,6 +17,8 @@ pub const VPN_AUTH_DONE: &str = "vpn://auth-done";
 pub const CAMPUS_STATUS: &str = "campus://status";
 /// 一个节点测速完成。
 pub const NODE_DELAY: &str = "nodes://delay";
+/// 配置已保存，无内容。界面据此重新读取。
+pub const CONFIG_CHANGED: &str = "config://changed";
 /// 实时流量
 pub const TRAFFIC: &str = "traffic://update";
 /// 代理组选中项变化

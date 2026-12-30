@@ -49,9 +49,36 @@ fn save(data_dir: &Path, lease: &Lease) -> Result<(), String> {
 /// 接管前必须完整记录原值；失败时按同一租约回滚。
 pub fn acquire(data_dir: &Path, port: u16) -> Result<(), String> {
     restore(data_dir)?;
+    apply(data_dir, platform::capture_proxy_settings(port)?, || true)
+}
+
+/// 读取系统服务列表可能很慢，可以放弃等待。已开始的写入必须在连接锁内收尾。
+pub(super) async fn acquire_for_connection(
+    data_dir: &Path,
+    port: u16,
+    cancel: &crate::state::ConnectionEpoch,
+    epoch: u64,
+) -> Result<(), String> {
+    restore(data_dir)?;
+    let settings = cancel
+        .until(
+            epoch,
+            tokio::task::spawn_blocking(move || platform::capture_proxy_settings(port)),
+        )
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())??;
+    apply(data_dir, settings, || cancel.current() == epoch)
+}
+
+fn apply(
+    data_dir: &Path,
+    settings: Vec<ProxySetting>,
+    active: impl Fn() -> bool,
+) -> Result<(), String> {
     let lease = Lease {
         version: 1,
-        settings: platform::capture_proxy_settings(port)?,
+        settings,
     };
     if lease.settings.is_empty() {
         return Err("当前平台没有可安全接管的系统代理设置".to_string());
@@ -68,6 +95,10 @@ pub fn acquire(data_dir: &Path, port: u16) -> Result<(), String> {
                 .filter(|s| matches!(s.key.as_str(), "mode" | "ProxyEnable")),
         )
     {
+        if !active() {
+            // 由排队中的断开流程按租约恢复已经写入的部分。
+            return Err("连接已取消 / Connection cancelled".into());
+        }
         if let Err(err) = platform::write_proxy_setting(setting, &setting.applied) {
             let rollback = restore(data_dir).err().unwrap_or_default();
             return Err(format!("接管失败：{err}；{rollback}"));

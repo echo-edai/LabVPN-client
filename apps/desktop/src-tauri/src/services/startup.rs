@@ -18,33 +18,36 @@ pub(super) async fn sweep(state: &AppState, core_stopped: bool, errors: &mut Vec
             if let Err(err) =
                 super::child::recover(&paths.vpn_dir, "login-test.pid", None, true).await
             {
-                errors.push(err.to_string());
+                record(state, errors, err);
             }
             continue;
         }
         let binary = vpn::resolve_binary(&state.app, profile, paths);
         if let Err(err) = vpn::cleanup_stale_vpn(&paths.vpn_dir, binary.as_deref()).await {
-            errors.push(err.to_string());
+            record(state, errors, err);
         }
     }
     if core_stopped {
         if let Err(err) = engine::cleanup_stale_core(&state.paths.core_dir, core.as_deref()).await {
-            errors.push(err.to_string());
+            record(state, errors, err);
         }
     }
     if let Err(err) = super::nodes::recover(&state.paths, core.as_deref()).await {
+        record(state, errors, err);
+    }
+}
+
+fn record(state: &AppState, errors: &mut Vec<String>, err: crate::error::CommandError) {
+    if err.code == "cleanup" {
         errors.push(err.to_string());
+    } else {
+        state.logs.warn("cleanup", err.to_string());
     }
 }
 
 /// 已安装的服务保持运行，只停止其核心。
 pub(super) async fn stop_previous_helper(state: &AppState) -> CmdResult<()> {
-    let port = helper::default_port();
-    if crate::platform::probe_local_listener(port).is_err() {
-        let token = helper::read_token(&state.paths.token_file)?;
-        helper::stop_core(port, &token).await?;
-    }
-    Ok(())
+    helper::stop_previous_core(state).await
 }
 
 /// 只在连接事务锁内调用。

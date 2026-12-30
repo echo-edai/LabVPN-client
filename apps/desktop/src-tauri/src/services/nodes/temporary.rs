@@ -29,7 +29,8 @@ pub(super) struct Temporary {
 pub(crate) async fn recover(paths: &AppPaths, binary: Option<&Path>) -> CmdResult<()> {
     let dir = paths.data_dir.join("node-test");
     if dir.is_symlink() {
-        return Err(child::cleanup_error(
+        return Err(CommandError::new(
+            "io",
             "拒绝跟随测速目录链接 / Unsafe test directory",
         ));
     }
@@ -43,7 +44,7 @@ fn clear(dir: &Path) -> CmdResult<()> {
     }
     engine::secure_remove(&dir.join("config.yaml"));
     std::fs::remove_dir_all(dir)
-        .map_err(|err| child::cleanup_error(format!("mihomo 测速目录 / test directory: {err}")))
+        .map_err(|err| CommandError::new("io", format!("mihomo 测速目录 / test directory: {err}")))
 }
 
 impl Temporary {
@@ -52,11 +53,12 @@ impl Temporary {
         binary: &Path,
         catalog: &Catalog,
         interface: Option<&str>,
+        dns: &labvpn_core::config::DnsConfig,
     ) -> CmdResult<Self> {
         let port = ports::free_port(&[])?;
         let secret = uuid::Uuid::new_v4().to_string();
         let config = dir.join("config.yaml");
-        let yaml = catalog.test_config(port, &secret, interface)?;
+        let yaml = catalog.test_config(port, &secret, interface, dns)?;
         std::fs::create_dir_all(&dir)?;
         let spawn = || -> CmdResult<Child> {
             engine::write_private_file(&config, yaml.as_bytes(), true)?;
@@ -127,7 +129,10 @@ impl Temporary {
             &self.dir.join("mihomo.pid"),
         )
         .await?;
-        clear(&self.dir)
+        if let Err(err) = clear(&self.dir) {
+            super::super::logs::cleanup_warning(err.to_string());
+        }
+        Ok(())
     }
 }
 

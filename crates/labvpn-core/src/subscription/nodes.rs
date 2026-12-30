@@ -19,23 +19,33 @@ pub struct Catalog {
     proxies: Vec<Value>,
 }
 
+const PREFIXES: &[&str] = &[
+    "剩余流量",
+    "套餐到期",
+    "到期时间",
+    "过期时间",
+    "距离下次重置",
+    "官网",
+];
+const WORDS: &[&str] = &["traffic", "expire", "expires"];
+
 fn notice(name: &str) -> bool {
     let lower = name.trim_start().to_ascii_lowercase();
-    [
-        "剩余流量",
-        "套餐到期",
-        "到期时间",
-        "过期时间",
-        "距离下次重置",
-        "官网",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-        || ["traffic", "expire", "expires"].iter().any(|prefix| {
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+        || WORDS.iter().any(|prefix| {
             lower
                 .strip_prefix(prefix)
                 .is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_alphabetic()))
         })
+}
+
+/// mihomo 的 regexp2 支持负向前瞻，英文关键词后不能紧接英文字母。
+pub fn notice_filter() -> String {
+    format!(
+        r"^\s*(?:{}|(?i:{})(?![A-Za-z]))",
+        PREFIXES.join("|"),
+        WORDS.join("|")
+    )
 }
 
 impl Catalog {
@@ -79,7 +89,6 @@ impl Catalog {
             }
             if has_nodes && notice(base) {
                 catalog.notices.push(base.to_owned());
-                catalog.normalized = true;
                 continue;
             }
             let mut name = base.to_owned();
@@ -123,13 +132,32 @@ impl Catalog {
         })?)
     }
 
-    /// 临时控制接口只绑定回环，不开启其他入站。DNS 关闭时由系统解析节点域名。
+    /// 仅启用内部域名解析，不开放 DNS 入站；回环节点连解析器也不需要。
     pub fn test_config(
         &self,
         port: u16,
         secret: &str,
         interface: Option<&str>,
+        dns: &crate::config::DnsConfig,
     ) -> CoreResult<String> {
+        let mut resolver = serde_yaml_ng::Mapping::new();
+        let enable = !self.only_loopback();
+        resolver.insert("enable".into(), Value::Bool(enable));
+        if enable {
+            resolver.insert("enhanced-mode".into(), "redir-host".into());
+            resolver.insert(
+                "default-nameserver".into(),
+                serde_yaml_ng::to_value(crate::generator::default_nameservers())?,
+            );
+            resolver.insert(
+                "nameserver".into(),
+                serde_yaml_ng::to_value(&dns.nameservers)?,
+            );
+            resolver.insert(
+                "proxy-server-nameserver".into(),
+                serde_yaml_ng::to_value(&dns.proxy_server_nameservers)?,
+            );
+        }
         let mut config = serde_yaml_ng::Mapping::new();
         for (key, value) in [
             (
@@ -144,10 +172,7 @@ impl Catalog {
                 "tun",
                 serde_yaml_ng::to_value(std::collections::BTreeMap::from([("enable", false)]))?,
             ),
-            (
-                "dns",
-                serde_yaml_ng::to_value(std::collections::BTreeMap::from([("enable", false)]))?,
-            ),
+            ("dns", Value::Mapping(resolver)),
             ("proxies", Value::Sequence(self.proxies.clone())),
         ] {
             config.insert(key.into(), value);
@@ -195,9 +220,12 @@ mod tests {
             names,
             ["📍 / A", "📍 / A-01", "DIRECT-01", "A 官网", "TrafficLight"]
         );
-        let config: Value =
-            serde_yaml_ng::from_str(&catalog.test_config(2345, "secret", Some("en0")).unwrap())
-                .unwrap();
+        let config: Value = serde_yaml_ng::from_str(
+            &catalog
+                .test_config(2345, "secret", Some("en0"), &Default::default())
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(config["mixed-port"].as_u64(), Some(0));
         assert_eq!(
             config["external-controller"].as_str(),
@@ -209,6 +237,37 @@ mod tests {
         assert!(config.get("external-ui").is_none());
         let provider: Value = serde_yaml_ng::from_str(&catalog.provider().unwrap()).unwrap();
         assert_eq!(config["proxies"], provider["proxies"]);
+    }
+
+    #[test]
+    fn test_dns_matches_runtime_without_listening() {
+        let yaml = "proxies: [{name: A, type: http, server: proxy.invalid, port: 80}]";
+        let catalog = Catalog::from_profile(&prepare(yaml).unwrap()).unwrap();
+        let mut config = crate::AppConfig::default();
+        config.routing.dns.nameservers = vec!["127.0.0.2".into()];
+        config.routing.dns.proxy_server_nameservers = vec!["127.0.0.3".into()];
+        let test: Value = serde_yaml_ng::from_str(
+            &catalog
+                .test_config(2345, "secret", None, &config.routing.dns)
+                .unwrap(),
+        )
+        .unwrap();
+        let normal: Value = serde_yaml_ng::from_str(
+            &crate::generator::generate(&config, &Default::default())
+                .unwrap()
+                .yaml,
+        )
+        .unwrap();
+        for key in [
+            "default-nameserver",
+            "nameserver",
+            "proxy-server-nameserver",
+        ] {
+            assert_eq!(test["dns"][key], normal["dns"][key]);
+        }
+        assert_eq!(test["dns"]["enable"], true);
+        assert_eq!(test["dns"]["enhanced-mode"], "redir-host");
+        assert!(test["dns"].get("listen").is_none());
     }
 
     #[test]

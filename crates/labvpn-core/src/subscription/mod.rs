@@ -4,7 +4,7 @@
 
 mod links;
 mod nodes;
-pub use nodes::Catalog;
+pub use nodes::{notice_filter, Catalog};
 
 pub use links::percent_decode;
 

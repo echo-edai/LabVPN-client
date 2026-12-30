@@ -163,7 +163,7 @@ impl EngineManager {
         let mut inner = self.inner.lock().await;
         let cancelled = || {
             let state = self.app.state::<AppState>();
-            state.disconnect_epoch.load(Ordering::Acquire) != request.epoch
+            state.disconnect_epoch.current() != request.epoch
                 || state.exiting.load(Ordering::Acquire)
         };
         if cancelled() {
@@ -235,7 +235,11 @@ impl EngineManager {
             self.logs.info("core", "已通过特权 helper 启动 TUN 核心");
             // 尾部跟随 helper 的 core.log，把连接日志按分类写入日志页
             let conn_path = request.workdir.join("core.log");
-            inner.conn_task = Some(spawn_connection_tail(Arc::clone(&self.logs), conn_path));
+            inner.conn_task = Some(spawn_connection_tail(
+                Arc::clone(&self.logs),
+                conn_path,
+                core_log_offset,
+            ));
         } else {
             let core_path = request.core_path.clone().ok_or_else(|| {
                 CommandError::new(
@@ -679,17 +683,13 @@ impl EngineManager {
         if inner.status.helper_mode && !inner.helper_token.is_empty() && inner.helper_port != 0 {
             let port = inner.helper_port;
             let token = inner.helper_token.clone();
-            match helper::stop_core(port, &token).await {
-                Ok(_) => {
-                    if verify {
-                        if let Err(err) = child::verify("mihomo", pid, &ports).await {
-                            error = Some(err.to_string());
-                        }
+            match helper::stop_owned_core(port, &token, true).await {
+                Ok(stopped) => {
+                    if verify && stopped {
+                        child::verify("mihomo", pid, &ports).await;
                     }
-                    if error.is_none() {
-                        inner.helper_token.clear();
-                        inner.helper_port = 0;
-                    }
+                    inner.helper_token.clear();
+                    inner.helper_port = 0;
                 }
                 Err(err) => {
                     let message = format!("mihomo PID={pid} ports={ports:?} 通过 helper 停止核心未确认，请安全断开重试 / Helper stop unconfirmed; retry safe disconnect: {err}");
@@ -713,10 +713,7 @@ impl EngineManager {
         if error.is_none() {
             inner.verify_ports = false;
             if let Some(pid_file) = inner.pid_file.take() {
-                if let Err(err) = child::remove(&pid_file) {
-                    inner.pid_file = Some(pid_file);
-                    return Some(err.to_string());
-                }
+                child::remove(&pid_file);
             }
         }
         error
@@ -906,7 +903,7 @@ impl EngineManager {
 
 /// 等待规则集下载的上限。镜像太慢时照常进入已连接，由提示说明原因。
 const FORWARDING_TIMEOUT: Duration = Duration::from_secs(20);
-const RULES_LATE: &str = "规则集或订阅下载较慢，核心尚未就绪，暂时打不开网页；下载完成后自动恢复 / Rule sets or the subscription are still downloading; connections will work once they finish";
+const RULES_LATE: &str = "规则或订阅还在下载，网页可能要等一会儿才能打开 / Still downloading rules or your subscription, pages may take a moment to load";
 
 /// TUN 就绪上限：Windows 首次创建网卡要装驱动，Wintun 自身最长等 15 秒。
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -954,15 +951,26 @@ fn detect_tun_init_error(log_path: &Path, offset: u64) -> Option<String> {
         .find(|line| {
             line.contains("Start TUN listening error") || line.contains("configure tun interface")
         })
-        .and_then(conn_log::for_log)
-        .map(|line| line.into_owned())
+        .map(|line| conn_log::redact_urls(line).into_owned())
+}
+
+#[test]
+fn tun_error_retains_system_reason_and_hides_url_path() {
+    let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let old = "Start TUN listening error: old\n";
+    let recent = "Start TUN listening error: permission denied https://u:p@host.test/secret";
+    std::fs::write(&path, format!("{old}{recent}")).unwrap();
+    let error = detect_tun_init_error(&path, old.len() as u64).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(
+        error,
+        "Start TUN listening error: permission denied https://host.test/***"
+    );
 }
 
 /// 把 mihomo 单行日志按「连接分类 / 普通核心日志」写入日志页。
 fn push_mihomo_line(logs: &LogStore, line: &str) {
-    let Some(safe) = conn_log::for_log(line) else {
-        return;
-    };
+    let safe = conn_log::redact_urls(line);
     let line = safe.as_ref();
     if let Some(category) = conn_log::classify(line) {
         logs.info(category.source(), line);
@@ -978,13 +986,14 @@ fn push_mihomo_line(logs: &LogStore, line: &str) {
 /// 尾部跟随 helper 的 `core.log`，只转发本次启动后新增的日志行。
 ///
 /// TUN 模式下 mihomo 由 root helper 托管，stdout 不在 App 手里；连接日志只能从文件读取。
-fn spawn_connection_tail(logs: Arc<LogStore>, path: PathBuf) -> tokio::task::JoinHandle<()> {
+fn spawn_connection_tail(
+    logs: Arc<LogStore>,
+    path: PathBuf,
+    mut offset: u64,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
 
-        let mut offset = std::fs::metadata(&path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
         let mut buffer = String::new();
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1011,6 +1020,10 @@ fn spawn_connection_tail(logs: Arc<LogStore>, path: PathBuf) -> tokio::task::Joi
                 match reader.read_line(&mut buffer).await {
                     Ok(0) => break,
                     Ok(read) => {
+                        // 等待完整行，避免 URL 刚好被一次文件读取截断。
+                        if !buffer.ends_with('\n') {
+                            break;
+                        }
                         offset += read as u64;
                         push_mihomo_line(&logs, buffer.trim_end());
                     }
@@ -1119,11 +1132,12 @@ pub async fn cleanup_stale_core(workdir: &Path, binary: Option<&Path>) -> CmdRes
     let config = workdir.join("config.yaml");
     if config.exists() {
         secure_remove(&config);
-        child::remove(&config)?;
+        child::remove(&config);
     }
     let keys_dir = workdir.join("keys");
     if keys_dir.is_symlink() {
-        return Err(child::cleanup_error(
+        return Err(CommandError::new(
+            "io",
             "拒绝跟随密钥目录链接 / Unsafe key directory",
         ));
     }
@@ -1131,7 +1145,7 @@ pub async fn cleanup_stale_core(workdir: &Path, binary: Option<&Path>) -> CmdRes
         for entry in std::fs::read_dir(&keys_dir)? {
             let path = entry?.path();
             secure_remove(&path);
-            child::remove(&path)?;
+            child::remove(&path);
         }
     }
     Ok(())

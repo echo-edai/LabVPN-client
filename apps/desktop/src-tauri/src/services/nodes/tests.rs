@@ -125,9 +125,10 @@ async fn real_temporary_core_releases_port_and_config() {
         proxy.local_addr().unwrap().port()
     );
     let catalog = Catalog::from_profile(&prepare(&yaml).unwrap()).unwrap();
-    let mut core = temporary::Temporary::start(dir.clone(), &binary, &catalog, None)
-        .await
-        .unwrap();
+    let mut core =
+        temporary::Temporary::start(dir.clone(), &binary, &catalog, None, &Default::default())
+            .await
+            .unwrap();
     let ready = core.ready().await;
     let config_deleted = !dir.join("config.yaml").exists();
     let fake = fake_proxy(proxy);
@@ -142,9 +143,10 @@ async fn real_temporary_core_releases_port_and_config() {
         .unwrap();
     // 同一工作目录连续启停，交替覆盖就绪后退出和启动中取消。
     for index in 1..10 {
-        let mut core = temporary::Temporary::start(dir.clone(), &binary, &catalog, None)
-            .await
-            .unwrap();
+        let mut core =
+            temporary::Temporary::start(dir.clone(), &binary, &catalog, None, &Default::default())
+                .await
+                .unwrap();
         if index % 2 == 0 {
             core.ready().await.unwrap();
         }
@@ -199,6 +201,33 @@ async fn real_provider_selection_and_stale_recovery() {
         "proxies:\n - {{name: '🌍 / A', type: http, server: 127.0.0.1, port: {}}}",
         proxy.local_addr().unwrap().port()
     );
+    let mut yaml = yaml;
+    for name in [
+        "剩余流量 10G",
+        "套餐到期",
+        "到期时间",
+        "过期时间",
+        "距离下次重置",
+        "官网",
+        "  Traffic: 1",
+        "TrafficLight",
+        "EXPirE",
+        "Expires2",
+        "ExpiresNow",
+        "A 官网",
+    ] {
+        yaml.push_str(&format!(
+            "\n - {{name: '{name}', type: http, server: 127.0.0.1, port: {}}}",
+            proxy.local_addr().unwrap().port()
+        ));
+    }
+    let expected = Catalog::from_profile(&prepare(&yaml).unwrap())
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    let filter = labvpn_core::subscription::notice_filter();
     let file = dir.join("config.yaml");
     let port = ports::free_port(&[]).unwrap();
     let token = uuid::Uuid::new_v4().to_string();
@@ -211,6 +240,7 @@ proxy-providers:
   sub:
     type: file
     path: ./sub.yaml
+    exclude-filter: '{filter}'
     health-check: {{enable: false}}
 proxy-groups:
   - {{name: '{}', type: select, proxies: ['{}'], use: [sub]}}
@@ -251,6 +281,14 @@ rules: ['MATCH,REJECT']
     })
     .await
     .unwrap();
+    let group = api
+        .proxy_groups()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|group| group.name == names::GROUP_AUTO)
+        .unwrap();
+    assert_eq!(group.all, expected);
     let fake = fake_proxy(proxy);
     let delay = api.node_delay("🌍 / A", &url, true).await;
     assert!(delay.is_ok(), "{delay:?}");

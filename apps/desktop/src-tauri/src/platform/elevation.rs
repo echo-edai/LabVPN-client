@@ -24,6 +24,12 @@ impl ElevatedProcess {
         unsafe { windows::Win32::System::Threading::GetProcessId(HANDLE(self.0.as_raw_handle())) }
     }
 
+    /// 只把等待超时视为存活。已退出但读不到退出码时也应丢弃句柄。
+    pub fn is_running(&self) -> bool {
+        let handle = HANDLE(self.0.as_raw_handle());
+        unsafe { WaitForSingleObject(handle, 0) == windows::Win32::Foundation::WAIT_TIMEOUT }
+    }
+
     /// 已退出时返回退出码。
     pub fn exit_code(&self) -> Option<u32> {
         let handle = HANDLE(self.0.as_raw_handle());
@@ -36,6 +42,22 @@ impl ElevatedProcess {
         }
         Some(code)
     }
+}
+
+#[test]
+fn exited_handle_is_not_a_running_helper() {
+    let child = crate::platform::hidden_command(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let process = ElevatedProcess(child.into());
+    let handle = HANDLE(process.0.as_raw_handle());
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle, 10_000) },
+        WAIT_OBJECT_0
+    );
+    assert!(!process.is_running());
 }
 
 /// 弹出 UAC 并隐藏窗口启动程序；用户拒绝时返回 `None`。会阻塞到用户作出选择。

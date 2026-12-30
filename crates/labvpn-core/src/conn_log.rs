@@ -111,53 +111,28 @@ pub fn rule_text(kind: &str, payload: &str) -> String {
     }
 }
 
-/// 先过滤再写盘。核心的 provider、测速及拨号错误可能带有订阅 URL 和真实服务器。
-pub fn for_log(line: &str) -> Option<std::borrow::Cow<'_, str>> {
+/// 保留拨号、分流和系统错误，只隐藏 URL 中的凭据、路径及查询。
+pub fn redact_urls(line: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    if is_connection_line(line) && line.contains("-->") {
-        // 保留诊断所需的访问目标和分流组，去掉拨号详情与可能包含地址的节点名。
-        if let Some((route, _)) = line.split_once(" error: ") {
-            if !route.contains("://") {
-                return Some(Cow::Owned(format!("{route} error: connection failed")));
-            }
-        } else if let Some((route, exit)) = line.split_once(" using ") {
-            if !route.contains("://") {
-                if let Some((group, member)) = exit.split_once('[') {
-                    if !matches!(member.trim_end_matches('"'), "DIRECT]" | "🏫 校内 VPN]") {
-                        return Some(Cow::Owned(format!("{route} using {group}")));
-                    }
-                }
-                return Some(Cow::Borrowed(line));
-            }
-        }
+    if !line.contains("://") {
+        return Cow::Borrowed(line);
     }
-    // 非流量日志只保留已知状态，避免将核心原始报错复制到日志与诊断包。
-    for marker in [
-        "Start TUN listening error",
-        "configure tun interface",
-        "interface not found",
-        "address already in use",
-        "permission denied",
-        "Parse config error",
-        "Initial configuration complete",
-        "Mixed(http+socks) proxy listening",
-        "RESTful API listening",
-        "TUN adapter listening",
-        "Start initial provider",
-    ] {
-        if line.contains(marker) {
-            return Some(Cow::Borrowed(marker));
-        }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("://") {
+        out.push_str(&rest[..pos + 3]);
+        rest = &rest[pos + 3..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\'))
+            .unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches([',', ')', ';', '。', '，', '）']);
+        let authority = url.split(['/', '?', '#']).next().unwrap_or_default();
+        out.push_str(authority.rsplit('@').next().unwrap_or_default());
+        out.push_str("/***");
+        rest = &rest[url.len()..];
     }
-    if line.contains("level=error") || line.contains("level=fatal") {
-        return Some(Cow::Borrowed(
-            "level=error 核心操作失败 / Core operation failed",
-        ));
-    }
-    if line.contains("level=warning") {
-        return Some(Cow::Borrowed("level=warning 核心警告 / Core warning"));
-    }
-    None
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// 是否为连接日志行（TCP/UDP/ICMP）。
@@ -207,22 +182,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logs_preserve_routing_without_provider_secrets_or_node_addresses() {
-        for line in [
-            "level=error provider sub https://secret.invalid/path?token=private",
-            "level=warning health check for private.invalid failed",
-            "[TCP] dial 🚀 代理 127.0.0.1:123 --> target.invalid:80 error: dial tcp private.invalid",
-            "[TCP] 127.0.0.1:123 --> target.invalid:80 using 🚀 代理[private.invalid]",
-        ] {
-            let safe = for_log(line).unwrap();
-            assert!(!safe.contains("private") && !safe.contains("secret"));
-            assert_eq!(classify(&safe),classify(line));
-            assert_eq!(for_log(&safe).as_deref(), Some(safe.as_ref()));
-        }
+    fn urls_hide_credentials_and_keep_dial_errors() {
+        let raw = r#"provider "https://user:pass@host.test:443/secret?key=private" (http://[::1]:8888#secret) i/o timeout"#;
+        let safe = redact_urls(raw);
         assert_eq!(
-            for_log("Start TUN listening error: details").as_deref(),
-            Some("Start TUN listening error")
+            safe,
+            r#"provider "https://host.test:443/***" (http://[::1]:8888/***) i/o timeout"#
         );
+        assert_eq!(redact_urls(&safe), safe);
+        for line in [
+            "[TCP] dial 🌍 / A error: connection refused",
+            "Start TUN listening error: permission denied",
+            "[UDP] using 代理[香港]",
+        ] {
+            assert_eq!(redact_urls(line), line);
+        }
     }
 
     #[test]

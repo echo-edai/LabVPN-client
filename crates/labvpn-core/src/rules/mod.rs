@@ -853,7 +853,7 @@ fn collect_warnings(config: &AppConfig, ctx: &RuleContext, warnings: &mut Vec<St
     if !config.campus_vpn.enabled {
         warnings.push("校内 VPN 未启用：10.0.0.0/8 将直连".to_string());
     }
-    if config.ssh_proxy.enabled && !ctx.ssh_configured {
+    if config.ssh_proxy.enabled && !config.ssh_proxy.routes_configured() {
         warnings.push("SSH 代理已启用但没有绑定任何域名/IP，暂不生效".to_string());
     }
     if ctx.on_campus && config.campus_vpn.skip_when_on_campus {

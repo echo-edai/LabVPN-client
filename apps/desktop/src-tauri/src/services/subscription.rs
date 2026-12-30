@@ -88,8 +88,11 @@ async fn candidate_proxies(
             None
         }
     };
-    let system_proxy =
-        crate::platform::system_proxy_port().map(|port| format!("http://127.0.0.1:{port}"));
+    let system_proxy = tokio::task::spawn_blocking(crate::platform::system_proxy_port)
+        .await
+        .ok()
+        .flatten()
+        .map(|port| format!("http://127.0.0.1:{port}"));
     let custom_proxy = config.fetch_proxy.as_deref().and_then(normalize_proxy);
     let env_proxy = [
         "HTTPS_PROXY",
@@ -551,7 +554,10 @@ async fn reload_if_running(state: &AppState) {
         if let Err(err) = crate::services::orchestrator::apply_config(state).await {
             state.logs.warn(
                 "subscription",
-                format!("订阅已更新，但重载核心失败，错误类别={}", err.code),
+                format!(
+                    "订阅已更新，但重载核心失败：{}",
+                    super::vpn::safe_error(&err)
+                ),
             );
         }
     }
@@ -588,21 +594,27 @@ pub async fn runtime_profile(
         ));
     }
     let content = std::fs::read_to_string(&state.paths.profile_file)?;
-    let profile = core_sub::prepare(&content)?;
+    provider_content(&current, &content)
+}
+
+fn provider_content(
+    current: &SubscriptionConfig,
+    content: &str,
+) -> CmdResult<(ProfileSource, String)> {
+    let profile = core_sub::prepare(content)?;
     let catalog = core_sub::Catalog::from_profile(&profile)?;
-    if catalog.normalized {
+    if catalog.normalized
+        || !current.use_remote_provider
+        || local_only(&current.url, profile.format)
+    {
         return Ok((ProfileSource::Local, catalog.provider()?));
     }
-    let source = if current.use_remote_provider && !local_only(&current.url, profile.format) {
+    let source = if catalog.notices.is_empty() {
         ProfileSource::Remote
     } else {
-        ProfileSource::Local
+        ProfileSource::RemoteFiltered
     };
-    let yaml = match profile.yaml {
-        std::borrow::Cow::Borrowed(_) => content,
-        std::borrow::Cow::Owned(converted) => converted,
-    };
-    Ok((source, yaml))
+    Ok((source, profile.yaml.into_owned()))
 }
 
 /// 刷新当前订阅（应用启动/定时任务调用）。
@@ -759,6 +771,88 @@ pub async fn test_url(state: &AppState, url: &str) -> CmdResult<SubscriptionInfo
 #[cfg(test)]
 mod tests {
     use super::{file_url_to_path, normalize_proxy, percent_decode};
+
+    #[tokio::test]
+    async fn cancel_stalled_subscription_then_reconnect() {
+        use std::sync::Arc;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            sync::Mutex,
+            time::{timeout, Duration},
+        };
+
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/profile", server.local_addr().unwrap());
+        let epoch = Arc::new(crate::state::ConnectionEpoch::default());
+        let operation = Arc::new(Mutex::new(()));
+        let connect = || {
+            let (epoch, operation, url) = (epoch.clone(), operation.clone(), url.clone());
+            let expected = epoch.current();
+            tokio::spawn(async move {
+                let _lock = operation.lock().await;
+                epoch
+                    .until(expected, super::fetch_once(&Default::default(), &url, None))
+                    .await
+            })
+        };
+        let first = connect();
+        let (mut silent, _) = server.accept().await.unwrap();
+        assert!(silent.read(&mut [0; 1024]).await.unwrap() > 0);
+        timeout(Duration::from_secs(2), async {
+            epoch.advance();
+            let _disconnect = operation.lock().await;
+            assert!(matches!(first.await.unwrap(), Err(err) if err.code == "lifecycle"));
+        })
+        .await
+        .expect("取消必须立即释放连接事务锁");
+        let next = connect();
+        let (mut socket, _) = server.accept().await.unwrap();
+        assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nproxies: []")
+            .await
+            .unwrap();
+        assert_eq!(next.await.unwrap().unwrap().unwrap().content, "proxies: []");
+    }
+
+    #[test]
+    fn notices_preserve_remote_updates_and_local_filtering() {
+        use labvpn_core::generator::{generate, ProfileSource, RuntimeContext};
+        let mut config = labvpn_core::AppConfig::default();
+        config.subscription.enabled = true;
+        config.subscription.use_remote_provider = true;
+        config.subscription.url = "https://example.invalid/sub".into();
+        config.subscription.update_interval_hours = 7;
+        let notice =
+            "proxies:\n - {name: '剩余流量 1G', type: http, server: 127.0.0.1, port: 80}\n";
+        let node = " - {name: A, type: http, server: 127.0.0.1, port: 80}\n";
+        let yaml = format!("{notice}{node}");
+        for (text, filtered) in [(&yaml[..], true), (notice, false)] {
+            let (profile, _) = super::provider_content(&config.subscription, text).unwrap();
+            let ctx = RuntimeContext {
+                profile,
+                ..Default::default()
+            };
+            let generated = generate(&config, &ctx).unwrap();
+            let value: serde_yaml_ng::Value = serde_yaml_ng::from_str(&generated.yaml).unwrap();
+            let provider = &value["proxy-providers"]["sub"];
+            assert_eq!(provider["type"], "http");
+            assert_eq!(provider["interval"], 7 * 3600);
+            assert_eq!(provider.get("exclude-filter").is_some(), filtered);
+        }
+        assert_eq!(
+            super::provider_content(&config.subscription, &format!("{yaml}{node}"))
+                .unwrap()
+                .0,
+            ProfileSource::Local
+        );
+        config.subscription.use_remote_provider = false;
+        let (profile, content) = super::provider_content(&config.subscription, &yaml).unwrap();
+        assert_eq!(profile, ProfileSource::Local);
+        assert!(!content.contains("剩余流量"));
+    }
 
     #[test]
     fn parses_file_urls() {

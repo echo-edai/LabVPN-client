@@ -1,6 +1,6 @@
 //! 全局应用状态。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,38 @@ use crate::services::engine::EngineManager;
 use crate::services::logs::LogStore;
 use crate::services::secrets::SecretStore;
 use crate::services::vpn::VpnManager;
+
+/// 递增代际并唤醒所有在途等待。先订阅再检查，取消早于订阅也不会漏掉。
+#[derive(Default)]
+pub struct ConnectionEpoch(tokio::sync::watch::Sender<u64>);
+
+impl ConnectionEpoch {
+    pub fn current(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    pub fn advance(&self) -> u64 {
+        let mut next = 0;
+        self.0.send_modify(|value| {
+            next = value.wrapping_add(1);
+            *value = next;
+        });
+        next
+    }
+
+    pub async fn until<T>(
+        &self,
+        epoch: u64,
+        work: impl std::future::Future<Output = T>,
+    ) -> CmdResult<T> {
+        let mut receiver = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = receiver.wait_for(|current| *current != epoch) => Err(crate::error::CommandError::cancelled()),
+            result = work => Ok(result),
+        }
+    }
+}
 
 /// 校园网检测缓存。
 pub struct CampusState {
@@ -61,7 +93,7 @@ pub struct AppState {
     /// 用户期望连接状态，独立于子进程存活状态。
     pub connection_requested: AtomicBool,
     /// 用户主动断开或退出递增代际，阻止在途连接继续拉起内核。
-    pub disconnect_epoch: AtomicU64,
+    pub disconnect_epoch: ConnectionEpoch,
     pub exiting: AtomicBool,
     /// 校园网检测
     pub campus: tokio::sync::Mutex<CampusState>,
@@ -78,6 +110,7 @@ impl AppState {
     pub fn new(app: &AppHandle) -> CmdResult<Self> {
         let paths = AppPaths::init(app)?;
         let logs = Arc::new(LogStore::new(&paths.app_log_file));
+        crate::services::logs::register_cleanup_log(&logs);
         let (config, warnings) = config_service::load(&paths);
         for warning in &warnings {
             logs.warn("config", warning.clone());
@@ -129,7 +162,7 @@ impl AppState {
             startup_ready: AtomicBool::new(false),
             startup_error: RwLock::new(None),
             connection_requested: AtomicBool::new(false),
-            disconnect_epoch: AtomicU64::new(0),
+            disconnect_epoch: ConnectionEpoch::default(),
             exiting: AtomicBool::new(false),
             campus: tokio::sync::Mutex::new(CampusState { last: None }),
             campus_override: RwLock::new(None),
@@ -155,6 +188,8 @@ impl AppState {
         }
         // 语言和校内 VPN 开关会显示在托盘上。
         crate::tray::refresh(&self.app);
+        // 自动换端口、刷新订阅等由后端改动的配置，界面要重新读取，否则下次保存会写回旧值。
+        crate::events::emit(&self.app, crate::events::CONFIG_CHANGED, ());
         Ok(())
     }
 

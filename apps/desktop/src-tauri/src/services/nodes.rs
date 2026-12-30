@@ -5,7 +5,7 @@ mod cache;
 mod temporary;
 
 use std::collections::HashSet;
-use std::sync::{atomic::Ordering, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
@@ -179,8 +179,12 @@ pub(crate) async fn select_group(
 
 /// 热切换成功才写回配置，避免界面显示未生效的选择。
 pub async fn select(state: &AppState, name: Option<String>) -> CmdResult<OperationResult> {
+    let cancel = &state.disconnect_epoch;
+    let epoch = cancel.current();
     let _operation = state.connection_operation.lock().await;
-    let _profile = state.subscription_operation.lock().await;
+    let _profile = cancel
+        .until(epoch, state.subscription_operation.lock())
+        .await?;
     let mut config = state.config_snapshot();
     if let Some(name) = &name {
         if !catalog(&state.paths, &config)?
@@ -197,7 +201,9 @@ pub async fn select(state: &AppState, name: Option<String>) -> CmdResult<Operati
     let next = name.as_deref().unwrap_or(names::GROUP_AUTO);
     let live = state.engine.is_running().await;
     if live {
-        state.engine.select_proxy(names::GROUP_PROXY, next).await?;
+        cancel
+            .until(epoch, state.engine.select_proxy(names::GROUP_PROXY, next))
+            .await??;
     }
     let previous = config
         .node_selection
@@ -244,12 +250,15 @@ fn selection(nodes: &[SubscriptionNode], names: Option<Vec<String>>) -> Vec<(usi
 
 /// 订阅切换、重复请求和取消都有确定的归属；只持久化已完成的结果。
 pub async fn test(state: &AppState, names: Option<Vec<String>>) -> CmdResult<SubscriptionNodes> {
-    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch = state.disconnect_epoch.current();
     let mut cancel = state.nodes.generation.subscribe();
     let initial = *cancel.borrow();
     let operation = state.connection_operation.lock().await;
     orchestrator::check_epoch(state, epoch)?;
-    let profile = state.subscription_operation.lock().await;
+    let profile = state
+        .disconnect_epoch
+        .until(epoch, state.subscription_operation.lock())
+        .await?;
     let mut completion = state
         .nodes
         .running
@@ -262,9 +271,12 @@ pub async fn test(state: &AppState, names: Option<Vec<String>>) -> CmdResult<Sub
     let targets = selection(&result.nodes, names);
     let api = state.engine.forwarding().await.map(|(api, _)| api);
     if targets.is_empty() || cancel.has_changed().unwrap_or(true) {
+        drop(completion);
         drop(profile);
         drop(operation);
-        set_current(api.as_ref(), &mut result).await;
+        if !cancel.has_changed().unwrap_or(true) {
+            set_current(api.as_ref(), &mut result).await;
+        }
         return Ok(result);
     }
     let path = cache::path(&state.paths, &config.subscription)?;
@@ -286,17 +298,11 @@ pub async fn test(state: &AppState, names: Option<Vec<String>>) -> CmdResult<Sub
             api.is_some()
         ),
     );
-    let url = config.node_selection.test_url.trim();
-    let url = if url.is_empty() {
-        defaults::NODE_TEST_URL
-    } else {
-        url
-    };
     let run = run(
         state,
         &catalog,
         api.as_ref(),
-        url,
+        &config,
         targets,
         &mut result,
         &mut cancel,
@@ -328,7 +334,10 @@ pub async fn test(state: &AppState, names: Option<Vec<String>>) -> CmdResult<Sub
         .selected
         .filter(|_| selection.mode == NodeSelectionMode::Manual);
     if *cancel.borrow() == initial {
-        set_current(api.as_ref(), &mut result).await;
+        tokio::select! {
+            _ = cancel.changed() => {}
+            _ = set_current(api.as_ref(), &mut result) => {}
+        }
     }
     Ok(result)
 }
@@ -337,11 +346,17 @@ async fn run(
     state: &AppState,
     catalog: &Catalog,
     live: Option<&MihomoApi>,
-    url: &str,
+    config: &AppConfig,
     targets: Vec<(usize, String)>,
     result: &mut SubscriptionNodes,
     cancel: &mut watch::Receiver<u64>,
 ) -> CmdResult<()> {
+    let url = config.node_selection.test_url.trim();
+    let url = if url.is_empty() {
+        defaults::NODE_TEST_URL
+    } else {
+        url
+    };
     let mut temporary = None;
     if live.is_none() {
         let binary = core_bin::resolve_core(&state.app, &state.paths)
@@ -372,6 +387,7 @@ async fn run(
                 &binary,
                 catalog,
                 interface.as_deref(),
+                &config.routing.dns,
             )
             .await?,
         );
@@ -426,7 +442,7 @@ async fn run(
     };
     if let Some(core) = temporary {
         core.stop().await?;
-        state.logs.info("nodes", "临时测速程序已退出，配置已删除");
+        state.logs.info("nodes", "临时测速程序已退出");
     }
     outcome
 }

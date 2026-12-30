@@ -66,7 +66,7 @@ pub(crate) async fn test(state: &AppState) -> CmdResult<crate::dto::VpnTestResul
     use super::vpn::LiveSession;
     use crate::error::CommandError;
 
-    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
     super::orchestrator::check_epoch(state, epoch)?;
     let config = state.config_snapshot();
@@ -80,7 +80,7 @@ pub(crate) async fn test(state: &AppState) -> CmdResult<crate::dto::VpnTestResul
     let vpn = config.tongji_vpn.connection();
     if vpn.managed {
         for manager in [&state.tongji, &state.vpn] {
-            match manager.live_session(&vpn, &state.secrets).await {
+            match state.disconnect_epoch.until(epoch, manager.live_session(&vpn, &state.secrets)).await? {
                 LiveSession::SameSignIn => return Ok(crate::dto::VpnTestResult {
                     ok: true,
                     message: "同济会话已就绪 / Tongji session is ready".into(),

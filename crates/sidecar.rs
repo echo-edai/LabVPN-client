@@ -34,17 +34,41 @@ pub(crate) fn retire(pid: u32, binary: &Path, dir: &Path, vpn: bool) -> io::Resu
     if pid <= 1 || pid == std::process::id() || pid > i32::MAX as u32 || !dir.is_absolute() {
         return Ok(false);
     }
-    let Some(process) = native::Process::open(pid)? else {
-        return Ok(false);
-    };
-    let Some((exe, args)) = process.identity()? else {
-        return Ok(false);
-    };
-    if !matches(&args, dir, vpn) || (exe != binary && !same_file(&exe, binary)) {
+    if !binary.is_absolute() {
         return Ok(false);
     }
-    process.terminate()?;
-    Ok(true)
+    // 进程退出时可能短暂读不到身份，超过半秒仍不明确就放弃接管。
+    let identify = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let result = native::Process::open(pid).and_then(|process| {
+                let Some(process) = process else {
+                    return Ok(None);
+                };
+                let Some((exe, args)) = process.identity()? else {
+                    return Ok(None);
+                };
+                Ok(
+                    (matches(&args, dir, vpn) && (exe == binary || same_file(&exe, binary)))
+                        .then_some(process),
+                )
+            });
+            match result {
+                Ok(process) => return process,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+    let Some(process) = identify() else {
+        return Ok(false);
+    };
+    match process.terminate() {
+        Err(err) if identify().is_some() => Err(err),
+        _ => Ok(true),
+    }
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -71,10 +95,11 @@ mod native {
         fn alive(&self) -> io::Result<bool> {
             // 信号 0 仅查存活；进程号已排除 0、负数和 init。
             if unsafe { kill(self.0, 0) } == 0 {
-                return Ok(true);
+                return Ok(!zombie(self.0));
             }
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(3) {
+            if matches!(error.raw_os_error(), Some(1 | 3)) {
+                // EPERM / ESRCH
                 Ok(false)
             } else {
                 Err(error)
@@ -103,6 +128,33 @@ mod native {
             }
             Ok(())
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn zombie(pid: i32) -> bool {
+        extern "C" {
+            fn proc_pidinfo(
+                pid: i32,
+                flavor: i32,
+                arg: u64,
+                buf: *mut std::ffi::c_void,
+                size: i32,
+            ) -> i32;
+        }
+        // PROC_PIDTBSDINFO 传 arg=1 才包含僵尸，第二个 u32 为 pbi_status，SZOMB = 5。
+        let mut info = [0u32; 64];
+        let size = std::mem::size_of_val(&info) as i32;
+        let read = unsafe { proc_pidinfo(pid, 3, 1, info.as_mut_ptr().cast(), size) };
+        read >= 8 && info[1] == 5
+    }
+
+    #[cfg(target_os = "linux")]
+    fn zombie(pid: i32) -> bool {
+        std::fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit(|&b| b == b')')
+                .next()
+                .is_some_and(|tail| matches!(tail.get(1), Some(b'Z' | b'X')))
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -186,7 +238,8 @@ mod native {
         Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
         Win32::{
             Foundation::{
-                LocalFree, ERROR_INVALID_PARAMETER, HANDLE, HLOCAL, UNICODE_STRING, WAIT_OBJECT_0,
+                LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, HLOCAL,
+                UNICODE_STRING, WAIT_OBJECT_0,
             },
             System::{JobObjects::*, Threading::*},
             UI::Shell::CommandLineToArgvW,
@@ -238,7 +291,12 @@ mod native {
                     pid,
                 ) {
                     Ok(handle) => Ok(Some(Self(OwnedHandle::from_raw_handle(handle.0)))),
-                    Err(err) if err.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+                    Err(err)
+                        if err.code() == ERROR_INVALID_PARAMETER.to_hresult()
+                            || err.code() == ERROR_ACCESS_DENIED.to_hresult() =>
+                    {
+                        Ok(None)
+                    }
                     Err(err) => Err(error(err)),
                 }
             }
@@ -359,6 +417,24 @@ mod tests {
         .map(OsString::from);
         assert!(matches(&core, dir, false));
         assert!(!matches(&core, Path::new("other"), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreaped_child_counts_as_exited() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let exited = loop {
+            if native::Process::open(child.id()).unwrap().is_none() {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        child.wait().unwrap();
+        assert!(exited, "已退出但未被父进程回收的子进程不再存活");
     }
 
     #[test]

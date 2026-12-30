@@ -181,10 +181,19 @@ pub fn run() {
 async fn shutdown(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         state.exiting.store(true, Ordering::Release);
-        if let Err(err) = services::orchestrator::disconnect(state.inner()).await {
-            state
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            services::orchestrator::disconnect(state.inner()),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => state
                 .logs
-                .error("shutdown", format!("退出清理未完成，下次启动将重试：{err}"));
+                .error("shutdown", format!("退出清理未完成，下次启动将重试：{err}")),
+            Err(_) => state
+                .logs
+                .warn("shutdown", "退出清理超过 15 秒，下次启动将重试"),
         }
     }
     EXIT_CLEANED.store(true, Ordering::Release);
@@ -211,6 +220,8 @@ fn spawn_startup_tasks(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let _operation = state.connection_operation.lock().await;
-        let _ = services::startup::recover(state.inner()).await;
+        if !state.startup_ready.load(Ordering::Acquire) {
+            let _ = services::startup::recover(state.inner()).await;
+        }
     });
 }

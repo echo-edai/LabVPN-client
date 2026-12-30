@@ -3,7 +3,6 @@
 //! 菜单只建一次，之后就地更新文字和勾选。Windows 上替换整份菜单会销毁正在显示的那一份。
 //! 状态来自事件而不是查询引擎：引擎启动时会长时间占用自己的锁。
 
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -604,7 +603,7 @@ async fn toggle(app: AppHandle, restart: bool) {
         }
         return;
     }
-    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
+    let epoch = state.disconnect_epoch.current();
     let result = if restart {
         restart_outcome(state.inner()).await
     } else {
@@ -624,9 +623,7 @@ async fn toggle(app: AppHandle, restart: bool) {
             events::emit(&app, events::TRAY_CONNECTED, outcome);
         }
         // 用户自己取消的连接不是失败。
-        Err(err)
-            if err.code == "lifecycle"
-                && state.disconnect_epoch.load(Ordering::Acquire) != epoch => {}
+        Err(err) if err.code == "lifecycle" && state.disconnect_epoch.current() != epoch => {}
         Err(err) => report(&app, err),
     }
 }
@@ -641,9 +638,10 @@ async fn select(app: AppHandle, group: String, name: String) {
 
 /// 托盘上看不到失败原因，打开窗口提示。
 fn report(app: &AppHandle, err: CommandError) {
-    app.state::<AppState>()
-        .logs
-        .error("tray", format!("托盘操作失败，错误类别={}", err.code));
+    app.state::<AppState>().logs.error(
+        "tray",
+        format!("托盘操作失败：{}", crate::services::vpn::safe_error(&err)),
+    );
     crate::show_main_window(app);
     events::emit(app, events::TRAY_FAILED, err);
 }

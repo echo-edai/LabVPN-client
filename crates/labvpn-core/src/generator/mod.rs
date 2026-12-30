@@ -27,6 +27,8 @@ pub enum ProfileSource {
     None,
     /// mihomo 直接以 http provider 拉取
     Remote,
+    /// 远程订阅包含公告，更新后也保持过滤
+    RemoteFiltered,
     /// 使用应用缓存的本地订阅文件
     Local,
 }
@@ -221,20 +223,15 @@ fn build_rule_context(config: &AppConfig, ctx: &RuntimeContext) -> RuleContext {
         vpn_server_ips: ctx.vpn_server_ips.clone(),
         vpn_process_name: ctx.vpn_process_name.clone(),
         core_process_name: ctx.core_process_name.clone(),
-        ssh_configured: ctx.ssh_runtime.is_some() && ssh_routes_configured(config),
+        ssh_configured: ctx.ssh_runtime.is_some() && config.ssh_proxy.routes_configured(),
         local_subnets: ctx.local_subnets.clone(),
         subscription_available: ctx.profile != ProfileSource::None,
         campus_routes: ctx.campus_routes.clone(),
     }
 }
 
-fn ssh_routes_configured(config: &AppConfig) -> bool {
-    config.ssh_proxy.enabled
-        && config
-            .ssh_proxy
-            .routes
-            .iter()
-            .any(|route| !route.value.trim().is_empty())
+pub(crate) fn default_nameservers() -> Vec<String> {
+    vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()]
 }
 
 fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
@@ -273,7 +270,7 @@ fn build_dns(config: &AppConfig, ctx: &RuntimeContext) -> DnsSection {
         enhanced_mode: if dns.fake_ip { "fake-ip" } else { "redir-host" }.to_string(),
         fake_ip_range: "198.18.0.1/16".to_string(),
         fake_ip_filter,
-        default_nameserver: vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
+        default_nameserver: default_nameservers(),
         nameserver: dns.nameservers.clone(),
         proxy_server_nameserver: dns.proxy_server_nameservers.clone(),
         nameserver_policy,
@@ -379,7 +376,7 @@ fn build_proxies(config: &AppConfig, ctx: &RuntimeContext) -> Vec<ProxyEntry> {
         }
     }
     if let Some(ssh) = &ctx.ssh_runtime {
-        if ssh_routes_configured(config) && !config.ssh_proxy.host.trim().is_empty() {
+        if config.ssh_proxy.routes_configured() && !config.ssh_proxy.host.trim().is_empty() {
             let private_key = ssh
                 .private_key_content
                 .clone()
@@ -417,9 +414,10 @@ fn build_proxy_providers(
             url: None,
             path,
             interval: 0,
+            exclude_filter: None,
             health_check,
         },
-        ProfileSource::Remote => {
+        ProfileSource::Remote | ProfileSource::RemoteFiltered => {
             let url = config.subscription.url.trim().to_string();
             if url.is_empty() {
                 return None;
@@ -430,6 +428,8 @@ fn build_proxy_providers(
                 url: Some(url),
                 path,
                 interval,
+                exclude_filter: (ctx.profile == ProfileSource::RemoteFiltered)
+                    .then(crate::subscription::notice_filter),
                 health_check,
             }
         }
@@ -512,7 +512,7 @@ fn build_sniffer() -> SnifferSection {
 fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
     let mut warnings = Vec::new();
     // 校内连接错误只通过对应学校的 VpnStatus 发送。
-    if config.ssh_proxy.enabled && ctx.ssh_runtime.is_none() {
+    if config.ssh_proxy.routes_configured() && ctx.ssh_runtime.is_none() {
         warnings.push("SSH 代理缺少可用凭据，已跳过该出口".to_string());
     }
     if config.subscription.enabled && ctx.profile == ProfileSource::None {
@@ -554,6 +554,24 @@ mod tests {
         });
         config.routing.custom_rules = vec!["DOMAIN,git.example.com,🚀 代理".into()];
         config
+    }
+
+    #[test]
+    fn ssh_warnings_distinguish_credentials_from_destinations() {
+        let mut config = demo_config();
+        let mut context = demo_context();
+        context.ssh_runtime = None;
+        for expected in ["缺少可用凭据", "没有绑定"] {
+            let generated = generate(&config, &context).unwrap();
+            let notes: Vec<_> = generated
+                .warnings
+                .iter()
+                .filter(|note| note.starts_with("SSH 代理"))
+                .collect();
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].contains(expected));
+            config.ssh_proxy.routes.clear();
+        }
     }
 
     fn demo_context() -> RuntimeContext {
