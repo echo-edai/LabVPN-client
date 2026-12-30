@@ -135,6 +135,7 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
 | macOS / Linux 提示还没安装后台服务 | 先断开，在「设置 → 哪些软件走 LabVPN」选「所有软件（推荐）」，点「安装」并按系统提示授权 |
 | Windows 没能启动特权服务 | 先断开，再在「设置 → 高级设置 → 特权服务（TUN）」点「启动特权服务」。在系统窗口选「是」。若仍失败，查看「高级 → 运行日志」 |
 | 主程序已更新，设置里的特权服务还是旧版 | macOS / Linux 先断开，再到「设置 → 哪些软件走 LabVPN」点「更新后台服务」，按提示授权。版本号在「设置 → 高级设置 → 特权服务（TUN）」 |
+| macOS / Linux 提示后台服务没有在运行 | 点「连接」，按提示重新安装。也可以在「设置 → 哪些软件走 LabVPN」点「重新安装」。v0.4.1 及更早的版本更新后台服务时会把它弄坏。重装后仍不行，在 macOS 的「系统设置 → 通用 → 登录项与扩展」确认没有关掉它 |
 | macOS 安装后仍不可用 | 检查 `/Library/LaunchDaemons/app.labvpn.helper.plist`；`launchctl print system/app.labvpn.helper` |
 | Linux 安装失败 | 需要 `pkexec`/`sudo`；AlmaLinux 可 `sudo dnf install -y polkit` |
 | Windows 断开再连接时弹出管理员授权 | LabVPN 的说明窗口首次确认后不再显示。断开会关闭按需启动的 helper，再连接 TUN 时会再弹 UAC。直接点「重新连接」会复用仍有响应的 helper，不再弹 UAC。拒绝授权时会回退到系统代理模式 |

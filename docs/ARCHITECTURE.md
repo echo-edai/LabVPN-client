@@ -327,6 +327,7 @@ AppConfig {
   | macOS | `/Library/LaunchDaemons/app.labvpn.helper.plist` + `launchctl bootstrap system` | 系统代理模式 |
   | Linux | `/etc/systemd/system/labvpn-helper.service` + `systemctl enable` 和 `systemctl restart` | 系统代理模式 |
   | Windows | 无服务（避免 SCM 复杂度）：按需以 UAC 启动 helper 进程 | 系统代理模式 |
+- **更新 macOS / Linux 服务**（`service.rs`）：新文件先写到安装目录再改名替换。直接覆盖运行中的程序，Linux 会拒绝，macOS 会按旧签名校验并立即结束新进程。程序文件归 root、权限 0755。旧服务退出前 `launchctl bootstrap` 会失败，最多重试 8 秒。界面查到服务已安装却没有响应时，再确认一次，然后提示重新安装。
 - **Windows 按需启动**（`services/helper.rs` + `platform/elevation.rs`）：
   - TUN 已开启、helper 未运行且连接由用户发起时请求授权。断开后，在「设置 → 高级设置 → 特权服务（TUN）」也可点「启动特权服务」或「停止特权服务」。后台自动恢复只使用已在运行的 helper，不弹窗。
   - 启动：`ShellExecuteExW` 的 `runas` 运行随包附带的 `labvpn-helper serve … --parent-pid <主程序进程号>`。参数按 C 运行时规则加引号，安装目录和用户名可以含空格或中文。
