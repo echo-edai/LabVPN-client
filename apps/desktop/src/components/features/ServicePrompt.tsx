@@ -13,7 +13,7 @@ export function ServicePrompt() {
         <Button block onClick={() => void authorize("browser")}>{t(windows ? "issue.browser" : "service.browser")}</Button>
         <Button variant="ghost" size="sm" onClick={() => void authorize("cancel")}>{t("common.cancel")}</Button>
       </>}>
-      {t(windows ? "service.windows" : "service.installHint")}
+      {t(windows ? "service.windows" : system?.helperInstalled ? "service.repairHint" : "service.installHint")}
     </Modal>
   );
 }

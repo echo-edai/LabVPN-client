@@ -52,6 +52,37 @@ test("Windows 只在第一次解释系统授权，断开后再连接直接请求
   assert.equal(app().engine.running, true);
 });
 
+test("后台服务装了却没在运行，点连接会请用户重新安装", async (t) => {
+  const { app } = await preview(t, "idle&service=off");
+  assert.equal(app().system.helperInstalled, true);
+  assert.equal(app().system.helperRunning, false);
+  await app().requestConnection();
+  assert.equal(app().permission, true);
+  assert.equal(app().busy, null);
+  await app().authorize("install");
+  assert.equal(app().system.helperRunning, true);
+  assert.equal(app().engine.mode, "tun");
+});
+
+test("后台服务只是启动得晚，点连接不打扰用户", async (t) => {
+  const { app, useAppStore } = await preview(t, "idle");
+  useAppStore.setState({ system: { ...app().system, helperRunning: false } });
+  await app().requestConnection();
+  assert.equal(app().permission, false);
+  assert.equal(app().engine.running, true);
+});
+
+test("确认后台服务时点取消，不再继续连接", async (t) => {
+  const { app } = await preview(t, "idle&service=off");
+  const pending = app().requestConnection();
+  assert.equal(app().busy, "connect");
+  await app().disconnect();
+  await pending;
+  assert.equal(app().permission, false);
+  assert.equal(app().engine.running, false);
+  assert.equal(app().busy, null);
+});
+
 test("连接中立即取消，迟到的成功或报错都不能覆盖断开状态", async (t) => {
   const { app } = await preview(t, "idle");
   const pending = app().connect();

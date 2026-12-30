@@ -284,8 +284,10 @@ let vpn: VpnStatus = {
 
 let campus = campusStatus();
 let installed = scene !== "fresh" && query.get("os") !== "windows";
-let serviceVersion: string = query.get("service") || APP_VERSION;
-let helperRunning = installed;
+// service=off 表示装过但没在运行，其他值是旧版本号
+const service = query.get("service");
+let serviceVersion: string = service && service !== "off" ? service : APP_VERSION;
+let helperRunning = installed && service !== "off";
 let generation = 0;
 let testGeneration = 0;
 let portBusy = scene === "port-error";

@@ -35,3 +35,8 @@ export function serviceOutdated(system: SystemInfo | null) {
   return Boolean(system?.helperInstalled && plain(system.helperVersion) &&
     plain(system.helperVersion) !== plain(system.appVersion ?? APP_VERSION));
 }
+
+// 装过却没有回应：更新没成功、被系统停用，或文件被清理。Windows 按需启动，不算。
+export function serviceStopped(system: SystemInfo | null) {
+  return Boolean(system && system.os !== "windows" && system.helperInstalled && !system.helperRunning);
+}

@@ -1,6 +1,7 @@
 /** 全局状态（Zustand）：快照、事件订阅、动作与提示。 */
 import { create } from "zustand";
 
+import { serviceStopped } from "@/lib/access";
 import { DEFAULT_THEME_PRESET, EVENTS, MAX_TRAFFIC_POINTS } from "@/lib/constants";
 import { newId } from "@/lib/format";
 import { api, IpcError, isTauri, onEvent } from "@/lib/ipc";
@@ -91,7 +92,7 @@ export interface AppStore {
   failure: Failure | null;
   initError: string;
   permission: boolean;
-  requestConnection: () => void;
+  requestConnection: () => Promise<void>;
   authorize: (choice: "install" | "browser" | "windows" | "cancel") => Promise<void>;
   repair: (failure?: Failure | null) => Promise<void>;
   ready: boolean;
@@ -752,17 +753,29 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   connect: () => runConnection("connect", get, set),
   restart: async () => { await runConnection("restart", get, set); },
 
-  requestConnection: () => {
-    const { engine, system, busy, config } = get();
+  requestConnection: async () => {
+    const { engine, busy, config } = get();
     if (busy || !config) return;
     if (engine?.running) {
       void get().applyConfig();
-    } else if (config.engine.tun.enabled && system && !system.helperRunning &&
-      (system.os === "windows" ? !permissionExplained() : !system.helperInstalled)) {
-      set({ permission: true });
-    } else {
-      void get().connect();
+      return;
     }
+    if (config.engine.tun.enabled) {
+      // 开机时服务可能比界面晚启动，先确认一次再请用户重装。
+      if (serviceStopped(get().system)) {
+        const ticket = ++operation;
+        set({ busy: "connect" });
+        await get().refreshSystemInfo();
+        if (ticket !== operation) return;
+        set({ busy: null });
+      }
+      const { system } = get();
+      if (system && !system.helperRunning && (system.os !== "windows" || !permissionExplained())) {
+        set({ permission: true });
+        return;
+      }
+    }
+    await get().connect();
   },
 
   authorize: async (choice) => {
