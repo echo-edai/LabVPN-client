@@ -32,6 +32,7 @@ sha2 = "0.10.9"
 aes-gcm = "0.10.3"
 getrandom = "0.3.4"
 uuid = { version = "1.28.0", features = ["v4"] }
+dunce = "1.0.5"
 # 网络
 reqwest = { version = "0.12.23", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
 tokio = { version = "1.54.0", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "fs"] }

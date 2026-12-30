@@ -223,6 +223,16 @@ impl MihomoApi {
         Ok(config.tun.enable && config.tun.auto_route)
     }
 
+    /// 运行中改用 gVisor 协议栈，核心会重建 TUN 网卡，其他设置不变。
+    pub async fn use_gvisor_stack(&self) -> CmdResult<()> {
+        self.request(reqwest::Method::PATCH, "/configs")
+            .json(&serde_json::json!({"tun": {"enable": true, "stack": "gvisor"}}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     /// 从认证的回环接口读取真实规则与内联内容。
     pub(super) async fn verify_import(&self, expected: &ExpectedImport) -> CmdResult<ImportStatus> {
         #[derive(serde::Deserialize)]
@@ -654,6 +664,39 @@ mod tests {
         .await;
         assert!(api.wait_tun_ready(Duration::from_secs(3)).await);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn switching_the_stack_keeps_other_tun_settings() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let api = MihomoApi::new(listener.local_addr().unwrap().port(), "test-secret".into());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.contains("}}") {
+                let mut chunk = [0; 1024];
+                let read = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0, "{request}");
+                request.push_str(std::str::from_utf8(&chunk[..read]).unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            request
+        });
+        api.use_gvisor_stack().await.unwrap();
+        let request = server.await.unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("PATCH /configs HTTP/1.1"), "{head}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::json!({"tun": {"enable": true, "stack": "gvisor"}})
+        );
     }
 
     #[tokio::test]

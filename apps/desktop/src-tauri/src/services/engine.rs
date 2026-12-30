@@ -1,5 +1,6 @@
 //! 代理引擎生命周期管理（直接子进程 / 特权 helper 两种模式）。
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -485,15 +486,28 @@ impl EngineManager {
         inner.verify_ports = true;
         // helper 仅在收到当前会话的就绪确认后清理，禁止定时删除新会话文件。
         if request.mode == EngineMode::Tun {
-            if let Err(reason) = wait_tun_ready_or_fail_fast(
-                &api,
-                &core_log_path,
-                core_log_offset,
-                TUN_READY_TIMEOUT,
-                cancelled,
-            )
-            .await
-            {
+            let wait_ready = || {
+                wait_tun_ready_or_fail_fast(
+                    &api,
+                    &core_log_path,
+                    core_log_offset,
+                    TUN_READY_TIMEOUT,
+                    cancelled,
+                )
+            };
+            let mut ready = wait_ready().await;
+            // 防火墙挡住核心时，界面会显示已连接，其他软件却全部超时。
+            if cfg!(windows) && ready.is_ok() && silent(TUN_PROBE).await {
+                self.logs.warn(
+                    "core",
+                    "防火墙挡住了 TUN 的 TCP 连接，已改用不受影响的 gVisor 协议栈 / A firewall blocks TCP on the TUN, switched to the gVisor stack",
+                );
+                ready = match api.use_gvisor_stack().await {
+                    Ok(()) => wait_ready().await,
+                    Err(err) => Err(err.to_string()),
+                };
+            }
+            if let Err(reason) = ready {
                 if cancelled() {
                     let _ = self.cleanup_locked(&mut inner).await;
                     return Err(CommandError::cancelled());
@@ -908,6 +922,18 @@ const RULES_LATE: &str = "规则或订阅还在下载，网页可能要等一会
 /// TUN 就绪上限：Windows 首次创建网卡要装驱动，Wintun 自身最长等 15 秒。
 const TUN_READY_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// 只经过 TUN 的地址（Fake-IP 网段末尾）。核心在本机完成握手，不依赖外网。
+const TUN_PROBE: (Ipv4Addr, u16) = (Ipv4Addr::new(198, 18, 255, 254), 80);
+
+/// 连接是否石沉大海。连上或被拒绝都说明数据包走通了，只有防火墙丢包才会一直没有回应。
+/// Windows 被拒绝后要重试约 2 秒才报错，时限要比它长。
+async fn silent(target: (Ipv4Addr, u16)) -> bool {
+    let connect = tokio::net::TcpStream::connect(target);
+    tokio::time::timeout(Duration::from_secs(3), connect)
+        .await
+        .is_err()
+}
+
 /// 轮询 TUN 是否生效；若 core.log 已报 TUN 监听或路由冲突错误，立即快速失败而非干等超时。
 async fn wait_tun_ready_or_fail_fast(
     api: &MihomoApi,
@@ -952,6 +978,15 @@ fn detect_tun_init_error(log_path: &Path, offset: u64) -> Option<String> {
             line.contains("Start TUN listening error") || line.contains("configure tun interface")
         })
         .map(|line| conn_log::redact_urls(line).into_owned())
+}
+
+#[tokio::test]
+async fn an_answer_or_a_refusal_is_not_silence() {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let target = (Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+    assert!(!silent(target).await);
+    drop(listener);
+    assert!(!silent(target).await);
 }
 
 #[test]

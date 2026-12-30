@@ -39,7 +39,7 @@ fn first_usable(candidates: Vec<(PathBuf, &'static str)>) -> ResolvedBinary {
 
 /// 查找随 App 打包的 sidecar（`Resources/bin/<name>`，自动兼容 `.exe`）。
 pub fn bundled_sidecar(app: &AppHandle, base_name: &str) -> Option<PathBuf> {
-    let dir = app.path().resource_dir().ok()?;
+    let dir = resource_dir(app)?;
     for name in [base_name.to_string(), format!("{base_name}.exe")] {
         let candidate = dir.join("bin").join(&name);
         if is_usable(&candidate) {
@@ -49,10 +49,15 @@ pub fn bundled_sidecar(app: &AppHandle, base_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// App 资源目录。Tauri 在 Windows 上给出带 `\\?\` 前缀的路径，用它启动核心会登记不上防火墙放行规则。
+fn resource_dir(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().resource_dir().ok()?;
+    Some(dunce::simplified(&dir).to_path_buf())
+}
+
 /// 资源目录下的文件。
 fn resource_file(app: &AppHandle, relative: &str) -> Option<PathBuf> {
-    let dir = app.path().resource_dir().ok()?;
-    let candidate = dir.join(relative);
+    let candidate = resource_dir(app)?.join(relative);
     is_usable(&candidate).then_some(candidate)
 }
 

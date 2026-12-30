@@ -252,7 +252,7 @@ dns:
 ```yaml
 tun:
   enable: true
-  stack: mixed            # 三个平台的默认值；异常时可改 gvisor
+  stack: mixed            # 三个平台的默认值；Windows 上被防火墙挡住时自动改用 gvisor
   auto-route: true
   auto-detect-interface: true
   dns-hijack: [any:53, tcp://any:53]
