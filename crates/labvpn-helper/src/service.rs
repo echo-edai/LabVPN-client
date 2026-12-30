@@ -57,10 +57,18 @@ fn platform_install(options: &Options) -> Result<(), String> {
     let _ = std::process::Command::new("launchctl")
         .args(["bootout", &label])
         .output();
-    let output = std::process::Command::new("launchctl")
-        .args(["bootstrap", "system", PLIST_PATH])
-        .output()
-        .map_err(|err| format!("launchctl 执行失败: {err}"))?;
+    // 旧服务完全退出前，bootstrap 会失败。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let output = loop {
+        let output = std::process::Command::new("launchctl")
+            .args(["bootstrap", "system", PLIST_PATH])
+            .output()
+            .map_err(|err| format!("launchctl 执行失败: {err}"))?;
+        if output.status.success() || std::time::Instant::now() >= deadline {
+            break output;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
     if !output.status.success() {
         // 兼容老系统
         let fallback = std::process::Command::new("launchctl")
@@ -229,22 +237,28 @@ fn copy_binaries(install_dir: &Path, options: &Options) -> Result<(PathBuf, Path
     Ok((helper_target, core_target))
 }
 
+/// 先写新文件再改名。直接覆盖运行中的程序，Linux 会拒绝，macOS 会让新程序一启动就被系统结束。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn copy_executable(source: &Path, target: &Path) -> Result<(), String> {
-    std::fs::copy(source, target).map_err(|err| {
-        format!(
-            "复制 {} 到 {} 失败: {err}",
-            source.display(),
-            target.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755))
-            .map_err(|err| format!("设置可执行权限失败: {err}"))?;
-    }
-    Ok(())
+    use std::os::unix::fs::{chown, PermissionsExt};
+    let fresh = target.with_extension("new");
+    let _ = std::fs::remove_file(&fresh);
+    std::fs::copy(source, &fresh)
+        .and_then(|_| {
+            // macOS 复制时会保留原来的所有者，而服务以 root 运行，不能让普通用户改写。
+            if is_elevated() {
+                chown(&fresh, Some(0), Some(0))?;
+            }
+            std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&fresh, target)
+        })
+        .map_err(|err| {
+            format!(
+                "复制 {} 到 {} 失败: {err}",
+                source.display(),
+                target.display()
+            )
+        })
 }
 
 /// 默认核心路径：helper 同目录下的 `mihomo`。
@@ -277,4 +291,32 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn update_does_not_touch_the_running_program() {
+        let dir = std::env::temp_dir().join(format!("labvpn-install-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, target) = (dir.join("source"), dir.join("labvpn-helper"));
+        std::fs::write(&source, "new").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let mut running = std::fs::File::open(&target).unwrap();
+
+        copy_executable(&source, &target).unwrap();
+
+        let mut content = String::new();
+        running.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "old");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

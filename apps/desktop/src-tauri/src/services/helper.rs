@@ -607,7 +607,7 @@ fn elevate(args: &[String]) -> CmdResult<()> {
         let script = shell_join(args);
         let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
         let apple_script = format!(
-            "do shell script \"{escaped}\" with prompt \"LabVPN 需要管理员权限来启用 TUN 模式\" with administrator privileges"
+            "do shell script \"{escaped}\" with prompt \"LabVPN 需要你的允许，才能安装或更改后台服务。\" with administrator privileges"
         );
         let output = platform::hidden_command("osascript")
             .args(["-e", &apple_script])
