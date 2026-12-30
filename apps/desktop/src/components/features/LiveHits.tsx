@@ -112,7 +112,8 @@ export function LiveHits() {
                     </td>
                     <td className="text-right tabular-nums text-ink-soft">{row.connections}</td>
                     <td className="text-right tabular-nums text-ink-muted">
-                      ↓ {formatBytes(row.download)} · ↑ {formatBytes(row.upload)}
+                      <span className="whitespace-nowrap">↓ {formatBytes(row.download)}</span>{" · "}
+                      <span className="whitespace-nowrap">↑ {formatBytes(row.upload)}</span>
                     </td>
                   </tr>
                 );

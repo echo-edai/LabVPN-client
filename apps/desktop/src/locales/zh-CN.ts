@@ -11,7 +11,7 @@ export const zhCN = {
   "environment.campusDns": "校园隧道 DNS 数据往返",
   "settings.cleanLaunchHint": "开机自动启动只打开应用。需要上网时，到首页点“连接”。",
   "settings.conflictsHint":
-    "连接前不再强制退出其他软件。请在总览检查代理环境，并通过系统启动设置停用不需要的自启动项。",
+    "连接前不会强制退出其他软件。到「高级 → 运行日志」可以检查有没有软件冲突，不需要的自启动项请在系统设置里停用。",
   "environment.title": "代理环境与运行检查",
   "environment.subtitle": "运行状态、系统代理和登录启动项集中查看",
   "environment.check": "一键检查网络",

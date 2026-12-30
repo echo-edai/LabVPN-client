@@ -13,7 +13,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "environment.campusDns": "Campus tunnel DNS response",
   "settings.cleanLaunchHint": "Opening LabVPN at sign-in only opens the app. Select Connect on Home when you need it.",
   "settings.conflictsHint":
-    "Connecting no longer forces other apps to quit. Inspect the proxy environment on Overview and manage unwanted login items in system settings.",
+    "Connecting does not force other apps to quit. Check for conflicts under Advanced → Logs, and turn off unwanted login items in system settings.",
   "environment.title": "Proxy environment and runtime",
   "environment.subtitle": "Inspect processes, system proxies and startup services together",
   "environment.check": "Check network",
