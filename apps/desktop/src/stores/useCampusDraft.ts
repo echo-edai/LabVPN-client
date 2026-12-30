@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { campusPasswordKey } from "@/lib/constants";
 import { campusUpdates, changeSchool, schoolDraft, schoolNumberError, tongjiKey, type Choice, type SchoolDraft } from "@/lib/schools";
 import type { CampusVpnConfig } from "@/lib/types";
@@ -11,7 +11,8 @@ export function useCampusDraft() {
   const [draft, setDraft] = useState(() => schoolDraft(config));
   const [dirty, setDirty] = useState(false);
   const [initial, setInitial] = useState(config);
-  useEffect(() => {
+  // 必须同步执行：晚一步就会盖掉用户刚做的选择。
+  useLayoutEffect(() => {
     if (dirty) return;
     setInitial(config);
     setDraft(schoolDraft(config));
