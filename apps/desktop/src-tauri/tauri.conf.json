@@ -59,6 +59,12 @@
       "hardenedRuntime": true,
       "entitlements": "entitlements.plist"
     },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh",
+        "languages": ["SimpChinese", "English"]
+      }
+    },
     "linux": {
       "deb": {
         "depends": [
