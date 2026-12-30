@@ -205,29 +205,36 @@ async fn shutdown(app: &tauri::AppHandle) {
 /// 屏幕放不下默认窗口时缩小到可用区域，避免标题栏和按钮落在屏幕外。
 fn fit_to_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let monitor = match window.current_monitor()? {
-        Some(monitor) => monitor,
-        None => match window.primary_monitor()? {
-            Some(monitor) => monitor,
-            None => return Ok(()),
-        },
+        Some(monitor) => Some(monitor),
+        None => window.primary_monitor()?,
+    };
+    let (Some(monitor), Some(config)) = (monitor, window.config().app.windows.first()) else {
+        return Ok(());
+    };
+    let physical = |size: f64| (size * monitor.scale_factor()) as u32;
+    let frame = if cfg!(target_os = "linux") {
+        // 窗口显示前拿不到边框大小，按常见的标题栏高度估算。
+        PhysicalSize::new(0, physical(40.0))
+    } else {
+        let (inner, outer) = (window.inner_size()?, window.outer_size()?);
+        PhysicalSize::new(
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        )
     };
     let area = monitor.work_area();
-    let (inner, outer) = (window.inner_size()?, window.outer_size()?);
-    let (width, left) = fit(inner.width, outer.width, area.size.width);
-    let (height, top) = fit(inner.height, outer.height, area.size.height);
-    if (width, height) == (inner.width, inner.height) {
+    let wanted = (physical(config.width), physical(config.height));
+    let (width, left) = fit(wanted.0, frame.width, area.size.width);
+    let (height, top) = fit(wanted.1, frame.height, area.size.height);
+    if (width, height) == wanted {
         return Ok(());
     }
-    // 最小尺寸不降下来，系统会把窗口又撑回去
-    if let Some(config) = window.config().app.windows.first() {
-        let scale = monitor.scale_factor();
-        let least =
-            |min: Option<f64>, fitted: u32| fitted.min((min.unwrap_or_default() * scale) as u32);
-        window.set_min_size(Some(PhysicalSize::new(
-            least(config.min_width, width),
-            least(config.min_height, height),
-        )))?;
-    }
+    // 最小尺寸不降下来，系统会把窗口又撑回去。
+    let least = |min: Option<f64>, fitted: u32| fitted.min(physical(min.unwrap_or_default()));
+    window.set_min_size(Some(PhysicalSize::new(
+        least(config.min_width, width),
+        least(config.min_height, height),
+    )))?;
     window.set_size(PhysicalSize::new(width, height))?;
     window.set_position(PhysicalPosition::new(
         area.position.x + left,
@@ -236,9 +243,8 @@ fn fit_to_screen(window: &tauri::WebviewWindow) -> tauri::Result<()> {
 }
 
 /// 一个方向上放得下的内容大小，以及居中后离可用区域边缘的距离。
-fn fit(inner: u32, outer: u32, available: u32) -> (u32, i32) {
-    let frame = outer.saturating_sub(inner);
-    let size = inner.min(available.saturating_sub(frame));
+fn fit(wanted: u32, frame: u32, available: u32) -> (u32, i32) {
+    let size = wanted.min(available.saturating_sub(frame));
     (size, (available.saturating_sub(size + frame) / 2) as i32)
 }
 
@@ -276,12 +282,13 @@ mod tests {
     #[test]
     fn window_shrinks_only_when_the_screen_is_too_small() {
         // 1920×1080：保持默认大小并居中
-        assert_eq!(fit(1200, 1216, 1920), (1200, 352));
-        assert_eq!(fit(800, 839, 1040), (800, 100));
+        assert_eq!(fit(1200, 16, 1920), (1200, 352));
+        assert_eq!(fit(800, 39, 1040), (800, 100));
         // 1366×768 的旧笔记本，任务栏占 40：高度放不下
-        assert_eq!(fit(1200, 1216, 1366), (1200, 75));
-        assert_eq!(fit(800, 839, 728), (689, 0));
-        // 显示比例放大后宽度也放不下
-        assert_eq!(fit(1200, 1216, 1093), (1077, 0));
+        assert_eq!(fit(1200, 16, 1366), (1200, 75));
+        assert_eq!(fit(800, 39, 728), (689, 0));
+        // 1920×1080 放大 150%：物理像素，任务栏占 72
+        assert_eq!(fit(1800, 22, 1920), (1800, 49));
+        assert_eq!(fit(1200, 56, 1008), (952, 0));
     }
 }
