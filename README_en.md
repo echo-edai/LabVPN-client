@@ -12,9 +12,9 @@ LabVPN combines subscription nodes, campus VPN and SSH forwarding in one desktop
 Configure each service separately, then use the routing rules and network dashboard to track where traffic goes.
 The campus VPN supports **Fudan University** (aTrust browser sign-in) and **Tongji University** (MotionPro, account and password).
 
-**LabVPN v0.4.1** introduces **Watermelon King**. The puppy’s ears double as antennas and perk up when the traffic engine starts. Upgrading keeps your saved colors. Choose Watermelon King under Settings → Appearance to see all four [workday illustrations](docs/screenshots/v0.4.1/workday.png).
+**LabVPN v0.5.0** has a new interface: a three-step setup on first launch, then one button to connect. The **Nodes** page lists every node in your subscription and tests them all at once. Disconnecting now closes every background process, so reconnecting starts clean. See the [release notes](docs/RELEASE-v0.5.0.md) (Chinese).
 
-To connect to both schools, enable **Connect Fudan and Tongji together** under Campus VPN. Each school has its own credentials and SOCKS5 port. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
+To use both schools, choose **Both** on the Campus page. Each school has its own sign-in. Tongji domains and `100.64.128.0/17` use Tongji. Other `10.x` destinations default to Fudan unless a more specific rule applies.
 
 Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLinux. **fdu-connect is bundled.**
 
@@ -50,8 +50,11 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
 - **Campus auto-detection**: pings a campus gateway (`10.134.140.1` for Fudan, editable) — on success it
   skips the VPN and connects to campus resources directly; interface-bound probes bypass third-party TUNs.
   Tongji has no built-in probe target, so the VPN always connects unless you add one.
-- **Node selection**: manual pin (hot-switch) or automatic lowest-latency with custom test URL /
-  interval / tolerance (mihomo `url-test`).
+- **Node list and latency test**: see every node in the current subscription and test them all, connected or not.
+  Pin one (hot-switch) or let LabVPN pick the lowest latency with a custom test URL / interval / tolerance
+  (mihomo `url-test`).
+- **Clean disconnect**: disconnecting or quitting closes mihomo, fdu-connect and every other process LabVPN started,
+  and waits for them to exit. Leftovers from a crash are cleaned up at the next launch.
 - **Tray menu** shows the core and campus VPN status. Connect, cancel, disconnect, switch nodes or open settings.
 - **Subscriptions** accept Clash / mihomo YAML, line-separated links and Base64 lists via HTTP, HTTPS or local files.
   LabVPN converts SS, SSR, VMess, VLESS, Trojan and Hysteria 2 links locally. Click Refresh to update the cached nodes.
@@ -61,7 +64,7 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
   campus timeline, and **AI platform egress records** (which exit and node each platform's connections used).
   Data is stored only on your machine (`stats/`, 90-day retention by default).
 - **TUN or system proxy**: a privileged helper runs full-traffic TUN, with graceful fallback. macOS and Linux
-  install it once as a service; Windows asks for one administrator prompt per app session instead.
+  install it once as a service; Windows asks for administrator approval each time you connect after disconnecting.
 - **Interface** supports six themes in light, dark or system mode, in Chinese and English.
 - **Security**: credentials encrypted at rest (AES-256-GCM + machine-bound key, 0600);
   temporary config files containing secrets are overwritten and deleted right after the core starts;
@@ -69,7 +72,7 @@ Built with Tauri 2 + mihomo (Clash.Meta), for macOS / Windows / Ubuntu / AlmaLin
 
 ## Screenshots
 
-![Watermelon King overview](docs/screenshots/v0.4.1/overview-en.png)
+![LabVPN home](docs/screenshots/v0.5.0/home-en.png)
 
 More in [docs/screenshots/](docs/screenshots/).
 

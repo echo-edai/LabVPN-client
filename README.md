@@ -16,9 +16,9 @@ LabVPN 把订阅节点、校内 VPN 和公网 SSH 中转整合进一个桌面客
 > **声明（请先阅读）**：本项目仅供学习交流与技术研究使用，**不提供、不分享任何 VPN / 机场订阅、账号或代理服务**。
 > 使用者需自行准备合法的校园网账号与自己购买/自有的订阅；请遵守学校网络规定与当地法律法规。欢迎 Fork、Issue、PR，一起完善对各校同学的支持。
 
-**v0.4.1** 新增[西瓜大王](docs/RELEASE-v0.4.1.md)主题。小狗的耳朵是天线，连上后两只一起竖起来。已使用旧版的用户可在「设置 → 外观 → 配色风格」选择「西瓜大王」。
+**v0.5.0** 重排了整个界面：第一次打开跟着三步向导走，之后点一下就能连接。「节点」页可以查看订阅里的全部节点并一键测速。断开时关闭所有后台程序，再次连接不会报错。详见[更新说明](docs/RELEASE-v0.5.0.md)。
 
-在「校内 VPN」可开启「复旦与同济同时连接」。两校使用独立账号和端口，同一套规则按域名与网段选择出口。参见[双校配置](docs/USER_GUIDE.md#同时连接复旦和同济)。
+两所学校都用的同学，在「校园网」选「两个都要」，分别登录后按学校域名和网段自动分流。参见[用户指南](docs/USER_GUIDE.md#校园网)。
 
 ## 下载
 
@@ -39,15 +39,13 @@ LabVPN 把订阅节点、校内 VPN 和公网 SSH 中转整合进一个桌面客
 
 ## 界面预览
 
-![西瓜大王 · 总览](docs/screenshots/v0.4.1/overview-light.png)
+![首页](docs/screenshots/v0.5.0/home-light.png)
 
-[深色总览](docs/screenshots/v0.4.1/overview-dark.png) · [西瓜大王的工作日](docs/screenshots/v0.4.1/workday.png)
-
-| 校内 VPN（同济） | 融合与规则 |
+| 第一次打开 | 节点与测速 |
 |---|---|
-| ![校内 VPN](docs/screenshots/motionpro/campus-tongji-light.jpg) | ![融合与规则](docs/screenshots/v0.3.0/rules-light.jpg) |
-| **订阅** | **网络看板** |
-| ![订阅](docs/screenshots/v0.3.0/subscription-dark.jpg) | ![网络看板](docs/screenshots/v0.3.0/analytics-dark.jpg) |
+| ![三步向导](docs/screenshots/v0.5.0/wizard.png) | ![节点与测速](docs/screenshots/v0.5.0/nodes-light.png) |
+| **校园网** | **深色** |
+| ![校园网](docs/screenshots/v0.5.0/campus.png) | ![深色首页](docs/screenshots/v0.5.0/home-dark.png) |
 
 更多截图见 [`docs/screenshots/`](docs/screenshots/)。
 
@@ -70,8 +68,10 @@ LabVPN 把订阅节点、校内 VPN 和公网 SSH 中转整合进一个桌面客
      同济填写统一身份认证的账号和密码（MotionPro，学校官方 VPN 的登录方式）；
      也支持旧版 EasyConnect 账号密码，或复用本机已有的 SOCKS5 服务；
   3. **SSH 转发**：公网 IP + 端口 + 认证方式，绑定需要走 SSH 的域名/CIDR。
-- **节点选择策略**：手动固定节点（热切换）或自动选最低延迟；测速 URL / 间隔 / 容差可自定义，
+- **节点查看与测速**：列出当前订阅的全部节点，连接前后都能一次测完，按延迟排序并标出连不上的节点。
+  可以自动选最低延迟，也可以固定某个节点（热切换）；测速 URL / 间隔 / 容差可自定义，
   自动模式由 mihomo `url-test` 定时切换。
+- **断开即关闭后台**：断开或退出时关闭 mihomo、fdu-connect 等全部进程并确认退出；上次异常退出留下的进程在下次启动时清理。
 - **应用内更新检查**：启动后自动检查 GitHub Release（可关闭），发现新版本时侧边栏显示版本徽标，
   弹窗展示更新说明，可直接下载并打开对应平台的安装包；只比对版本号，不上传本地信息。
 - **融合页**可预览 mihomo 配置、编辑自定义规则和导入 Shadowrocket / Clash 规则文件。分流诊断可对照预计出口和实际链路，实时命中表支持按目标、规则或节点筛选。
@@ -114,7 +114,7 @@ LabVPN 把订阅节点、校内 VPN 和公网 SSH 中转整合进一个桌面客
 | 平台 | 安装包 | TUN | 备注 |
 |---|---|---|---|
 | macOS 12+ | `.dmg` | LaunchDaemon helper（一次授权） | Apple Silicon / Intel；TUN 全流量但不在「系统设置 → VPN」显示（NE 需 Apple 证书，见 issue #7） |
-| Windows 10/11 | `.msi` / `.exe` | 不装服务；每次打开后首次连接时授权一次（UAC） | x64 |
+| Windows 10/11 | `.msi` / `.exe` | 不装服务；断开即关闭，每次重新连接时授权一次（UAC） | x64 |
 | Ubuntu 22.04+ | `.deb` / `.AppImage` | systemd helper | 需 `webkit2gtk-4.1` |
 | AlmaLinux 9+ | `.rpm` | systemd helper | 需 `webkit2gtk-4.1`（AppStream） |
 
