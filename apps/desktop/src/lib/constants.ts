@@ -19,6 +19,7 @@ export const GROUP = {
 
 export const ROUTES = {
   dashboard: "/",
+  wizard: "/setup",
   analytics: "/analytics",
   setupSubscription: "/setup/subscription",
   setupCampus: "/setup/campus",
@@ -42,6 +43,8 @@ export const SECRET_KEYS = {
 /** 事件名（与 Rust events.rs 保持一致）。 */
 export const EVENTS = {
   engineStatus: "engine://status",
+  configChanged: "config://changed",
+  nodeDelay: "nodes://delay",
   vpnStatus: "vpn://status",
   tongjiStatus: "vpn://tongji",
   vpnAuth: "vpn://auth",

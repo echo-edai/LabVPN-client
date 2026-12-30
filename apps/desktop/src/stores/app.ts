@@ -4,7 +4,8 @@ import { create } from "zustand";
 import { DEFAULT_THEME_PRESET, EVENTS, MAX_TRAFFIC_POINTS } from "@/lib/constants";
 import { newId } from "@/lib/format";
 import { api, IpcError, isTauri, onEvent } from "@/lib/ipc";
-import { mockTrafficPoint } from "@/lib/mock";
+import { useNodes } from "./nodes";
+import { failureOf, translateFailure, type Failure } from "@/lib/problems";
 import { normalizeLanguage, translate, wireLanguage, type CanonicalLanguage, type MessageKey } from "@/locales";
 import type {
   AiExposureData,
@@ -79,11 +80,20 @@ function withWireConfig(config: AppConfig): AppConfig {
 
 function runtimeFingerprint(config: AppConfig | null | undefined): string | null {
   if (!config) return null;
-  const { ui: _ui, update: _update, ...rest } = config;
+  const { ui: _ui, update: _update, nodeSelection, subscription, ...network } = config;
+  const { mode: _mode, selected: _selected, ...testing } = nodeSelection;
+  const { profiles: _profiles, lastUpdated: _date, traffic: _traffic, proxyCount: _count, ...source } = subscription;
+  const rest = { network, testing, source };
   return JSON.stringify(rest);
 }
 
 export interface AppStore {
+  failure: Failure | null;
+  initError: string;
+  permission: boolean;
+  requestConnection: () => void;
+  authorize: (choice: "install" | "browser" | "windows" | "cancel") => Promise<void>;
+  repair: (failure?: Failure | null) => Promise<void>;
   ready: boolean;
   loading: boolean;
   busy: string | null;
@@ -146,18 +156,18 @@ export interface AppStore {
   restart: () => Promise<void>;
   refreshCampus: () => Promise<void>;
   setCampusOverride: (value: boolean | null) => Promise<void>;
-  importSubscription: (url: string, name?: string) => Promise<boolean>;
-  addSubscription: (url: string, name?: string) => Promise<boolean>;
+  importSubscription: (url: string, name?: string, onError?: (detail: string) => void) => Promise<boolean>;
+  addSubscription: (url: string, name?: string, onError?: (detail: string) => void) => Promise<boolean>;
   selectSubscription: (id: string) => Promise<boolean>;
   deleteSubscription: (id: string) => Promise<boolean>;
-  testSubscription: (url: string) => Promise<SubscriptionInfo | null>;
+  testSubscription: (url: string, onError?: (detail: string) => void) => Promise<SubscriptionInfo | null>;
   refreshSubscription: () => Promise<void>;
   testVpn: (tongji?: boolean) => Promise<VpnTestResult | null>;
   clearVpnSession: () => Promise<boolean>;
   testSsh: (host: string, port: number) => Promise<SshTestResult | null>;
   selectProxy: (group: string, name: string) => Promise<void>;
   loadNodeCandidates: () => Promise<void>;
-  chooseNode: (name: string) => Promise<boolean>;
+  chooseNode: (name: string | null) => Promise<boolean>;
   loadAnalytics: (range?: "24h" | "7d" | "30d") => Promise<void>;
   loadAiExposure: (range?: "24h" | "7d" | "30d") => Promise<void>;
   updateAiDomains: (domains: string[]) => Promise<boolean>;
@@ -184,11 +194,26 @@ export interface AppStore {
   resetConfig: () => Promise<boolean>;
 }
 
+let operation = 0;
 let initialized = false;
 let initInFlight = false;
 let listenersRegistered = false;
 let mockTrafficTimer: ReturnType<typeof setInterval> | null = null;
 let saveQueue: Promise<unknown> = Promise.resolve();
+let pendingRead: Promise<void> | null = null;
+
+// 写入和读回共用一条队列。开始读取前到达的多次通知只读一次。
+function syncConfig(get: () => AppStore, set: (patch: Partial<AppStore>) => void) {
+  if (pendingRead) return pendingRead;
+  const read = async () => {
+    pendingRead = null;
+    const envelope = await api.getConfig().catch(() => null);
+    if (envelope?.config) set(envelopePatch(envelope, get().language));
+  };
+  pendingRead = saveQueue.then(read, read).catch(() => undefined);
+  saveQueue = pendingRead;
+  return pendingRead;
+}
 
 type Translator = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
@@ -204,7 +229,41 @@ function messageOf(error: unknown): string {
   return String(error);
 }
 
+// 旧版没有双校、更新或测速偏好时，保留原配置并补齐界面读取的字段。
+function normalizeEnvelope(envelope: ConfigEnvelope) {
+  const config = envelope.config;
+  config.subscription.url ??= "";
+  config.campusVpn.probeTargets ??= [];
+  config.campusVpn.customProxyDomains ??= [];
+  config.campusVpn.campusCidrs ??= [];
+  config.campusVpn.loginDomain ??= "";
+  config.campusVpn.keepaliveHost ??= "";
+  config.campusVpn.username ??= "";
+  config.campusVpn.server ??= "";
+  config.routing.extraCampusDomains ??= [];
+  config.routing.customRules ??= [];
+  config.sshProxy.routes ??= [];
+  config.sshProxy.host ??= "";
+  config.sshProxy.username ??= "";
+  config.tongjiVpn ??= { enabled: false, managed: true, username: "", socksPort: 11081, domains: [] };
+  config.update ??= { autoCheck: false, skippedVersion: null };
+  config.nodeSelection ??= { mode: "auto", selected: null, testUrl: "", intervalSeconds: 300, toleranceMs: 50 };
+  config.tongjiVpn.domains ??= [];
+  config.tongjiVpn.username ??= "";
+  envelope.fudanDefaults ??= { ...config.campusVpn, protocol: "atrust", server: "vpn.fudan.edu.cn",
+    username: "", managed: true, port: 443, binaryPath: null, loginDomain: "", portForwarding: null,
+    serverIpOverride: null, customProxyDomains: [], extraArgs: [], totpSecretRef: null };
+  return envelope;
+}
+
+function normalizeSnapshot(snapshot: AppSnapshot) {
+  normalizeEnvelope(snapshot.config);
+  if (snapshot.campus) snapshot.campus.signals ??= [];
+  return snapshot;
+}
+
 function envelopePatch(envelope: ConfigEnvelope, prevLanguage: CanonicalLanguage) {
+  normalizeEnvelope(envelope);
   const themeMode = envelope.config.ui.theme;
   const themePreset = envelope.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
   const language = normalizeLanguage(envelope.config.ui.language);
@@ -231,19 +290,19 @@ function handleValidatedEnvelope(
   set: (partial: Partial<AppStore>) => void,
   options?: { silent?: boolean; secrets?: SecretUpdates },
 ): boolean {
-  const nextFp = runtimeFingerprint(envelope.config);
+  const nextFp = runtimeFingerprint(normalizeEnvelope(envelope).config);
   const running = Boolean(get().engine?.running);
   // 密码不在配置里，运行中改了密码要单独标记为待应用。
   const secretsChanged = running && Object.keys(options?.secrets ?? {}).length > 0;
   const appliedFp = secretsChanged ? "secrets-changed" : get().appliedRuntimeFingerprint;
   set({
     ...envelopePatch(envelope, get().language),
-    busy: null,
+    busy: get().busy === "save" ? null : get().busy,
     saving: false,
     appliedRuntimeFingerprint: appliedFp,
     needsApply: Boolean(running && appliedFp && nextFp && appliedFp !== nextFp),
   });
-  const errors = envelope.validation.filter((issue) => issue.level === "error");
+  const errors = (envelope.validation ?? []).filter((issue) => issue.level === "error");
   if (errors.length > 0) {
     get().pushToast(
       "error",
@@ -261,46 +320,65 @@ function handleValidatedEnvelope(
 
 function handleConnectOutcome(
   outcome: ConnectOutcome,
-  successKey: "toast.connected" | "toast.applied",
   get: () => AppStore,
   set: (partial: Partial<AppStore>) => void,
 ) {
   set({
-    engine: outcome.engine,
-    vpn: outcome.vpn,
-    tongji: outcome.tongji,
+    engine: { ...outcome.engine, warnings: [...new Set([...(outcome.engine.warnings ?? []), ...(outcome.warnings ?? [])])] },
+    vpn: outcome.vpn, tongji: outcome.tongji ?? null,
     campus: outcome.campus ?? get().campus,
-    busy: null,
+    busy: null, failure: null,
   });
-  const failed = [outcome.vpn, outcome.tongji].find((item) => item?.enabled && item.state === "error");
-  const warnings = [...new Set(outcome.warnings.filter(Boolean))];
-  if (failed) {
-    get().pushToast(
-      "error",
-      get().t("toast.vpnError"),
-      failed.lastError ?? warnings[0] ?? get().t("toast.failed"),
-    );
-    const extra = warnings.filter((warning) => warning !== failed.lastError);
-    if (extra.length > 0) {
-      get().pushToast("error", get().t("common.warning"), extra.join("；"));
+}
+
+async function runConnection(
+  mode: "connect" | "apply" | "restart",
+  get: () => AppStore,
+  set: (partial: Partial<AppStore>) => void,
+) {
+  if (get().busy) return false;
+  const ticket = ++operation;
+  set({ busy: mode, failure: null });
+  try {
+    await saveQueue;
+    if (useNodes.getState().data.testing) await useNodes.getState().cancel();
+    if (ticket !== operation) return false;
+    const start = mode === "apply" ? api.applyConfig : mode === "restart" ? api.restartEngine : api.startEngine;
+    const outcome = await start().catch(async (error) => {
+      if (ticket !== operation || translateFailure(failureOf(error)).kind !== "lifecycle") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      return ticket === operation ? start() : null;
+    });
+    if (ticket !== operation) return false;
+    if (!outcome) {
+      set({ busy: null });
+      return false;
     }
-  } else {
-    get().pushToast("success", get().t(successKey));
-    if (warnings.length === 1) {
-      get().pushToast("warn", get().t("common.warning"), warnings[0]);
-    } else if (warnings.length > 1) {
-      get().pushToast("warn", get().t("common.warning"), warnings.join("；"));
-    }
+    return await finishConnect(outcome, get, set, ticket);
+  } catch (error) {
+    if (ticket !== operation) return false;
+    const failure = failureOf(error);
+    set({ busy: null, failure: translateFailure(failure).kind === "cancelled" ? null : failure });
+    void api.engineStatus().then((engine) => {
+      if (ticket === operation) set({ engine });
+    }).catch(() => undefined);
+    void get().refreshSystemInfo();
+    void get().loadLogs();
+    return false;
   }
 }
 
 /** 连接成功后的界面同步，窗口和托盘发起的连接都走这里。 */
-function finishConnect(
+async function finishConnect(
   outcome: ConnectOutcome,
   get: () => AppStore,
   set: (partial: Partial<AppStore>) => void,
+  ticket: number,
 ) {
-  handleConnectOutcome(outcome, "toast.connected", get, set);
+  // 连接可能自动换用空闲端口，后续设置必须沿用后端实际采用的值。
+  await syncConfig(get, set);
+  if (ticket !== operation) return false;
+  handleConnectOutcome(outcome, get, set);
   set({
     appliedRuntimeFingerprint: runtimeFingerprint(get().config),
     needsApply: false,
@@ -308,9 +386,11 @@ function finishConnect(
   void get().refreshSystemInfo();
   void get().loadProxyGroups();
   void get().loadLogs();
+  return true;
 }
 
 export const useAppStore = create<AppStore>()((set, get) => ({
+  failure: null, initError: "", permission: false,
   ready: false,
   loading: true,
   busy: null,
@@ -350,12 +430,14 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   init: async () => {
     if (initialized || initInFlight) return;
     initInFlight = true;
-    set({ loading: true });
+    set({ loading: true, initError: "" });
 
     if (!listenersRegistered) {
       listenersRegistered = true;
+      onEvent(EVENTS.configChanged, () => { void syncConfig(get, set); });
       onEvent<EngineStatus>(EVENTS.engineStatus, (engine) => {
-        set({ engine });
+        if (get().busy === "disconnect" && engine.running) return;
+        set({ engine, ...(engine.state === "starting" ? { failure: null } : {}) });
         if (engine.running) {
           void get().loadProxyGroups();
         } else if (engine.state === "idle" && !get().busy) {
@@ -366,11 +448,18 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       onEvent<VpnStatus>(EVENTS.vpnStatus, (vpn) => set({ vpn }));
       onEvent<VpnStatus>(EVENTS.tongjiStatus, (tongji) => set({ tongji }));
       onEvent<CampusStatus>(EVENTS.campusStatus, (campus) => set({ campus }));
-      onEvent(EVENTS.proxySelected, () => void get().loadProxyGroups());
-      onEvent<ConnectOutcome>(EVENTS.trayConnected, (outcome) => finishConnect(outcome, get, set));
+      onEvent(EVENTS.proxySelected, () => {
+        void get().loadProxyGroups();
+        const { config, engine } = get();
+        const nodes = useNodes.getState();
+        if (config && !nodes.choosing && !nodes.data.testing) void nodes.sync(config, Boolean(engine?.running));
+      });
+      onEvent<ConnectOutcome>(EVENTS.trayConnected, (outcome) => {
+        if (get().busy !== "disconnect") void finishConnect(outcome, get, set, operation);
+      });
       onEvent<{ code: string; message: string; detail?: string }>(EVENTS.trayFailed, (error) => {
         const reason = new IpcError(error.message, error.code, error.detail);
-        get().pushToast("error", get().t("toast.failed"), messageOf(reason));
+        set({ failure: failureOf(reason) });
         void get().refreshSystemInfo();
         void get().loadLogs();
       });
@@ -392,7 +481,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
 
     try {
-      const snapshot = await api.getSnapshot();
+      const snapshot = normalizeSnapshot(await api.getSnapshot());
       const themeMode = snapshot.config.config.ui.theme;
       const themePreset = snapshot.config.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
       const language = normalizeLanguage(snapshot.config.config.ui.language);
@@ -416,20 +505,21 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         subscription: snapshot.subscription,
         system: snapshot.system,
         core: snapshot.core,
-        presets: snapshot.presets,
-        logs: snapshot.logs,
+        presets: snapshot.presets ?? [],
+        logs: snapshot.logs ?? [],
         themeMode,
         themePreset,
         resolvedTheme,
         language,
         t: makeTranslator(language),
-        appliedRuntimeFingerprint: snapshot.engine.running
+        appliedRuntimeFingerprint: snapshot.engine?.running
           ? runtimeFingerprint(snapshot.config.config)
           : null,
         needsApply: false,
       });
 
       if (!isTauri && !mockTrafficTimer) {
+        const { mockTrafficPoint } = await import("@/lib/mock");
         // 浏览器预览：预填历史流量 + 每秒追加，便于图表预览
         const prefill: TrafficPoint[] = [];
         let previous: TrafficPoint | undefined;
@@ -447,19 +537,18 @@ export const useAppStore = create<AppStore>()((set, get) => ({
           }));
         }, 1000);
       }
-      if (snapshot.engine.running) {
+      if (snapshot.engine?.running) {
         void get().loadProxyGroups();
       }
       // 启动后静默检查更新（不打扰用户；失败只在手动检查时提示）。
-      if (snapshot.config.config.update.autoCheck) {
+      if (snapshot.config.config.update?.autoCheck) {
         setTimeout(() => {
           void get().checkUpdate(false);
         }, 3000);
       }
     } catch (error) {
       initialized = false;
-      set({ loading: false, ready: true });
-      get().pushToast("error", get().t("toast.initFailed"), messageOf(error));
+      set({ loading: false, ready: true, initError: failureOf(error).raw });
     } finally {
       initInFlight = false;
     }
@@ -471,7 +560,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     const ownsBusy = !get().busy;
     if (ownsBusy) set({ busy: "refresh" });
     try {
-      const snapshot = await api.getSnapshot();
+      const snapshot = normalizeSnapshot(await api.getSnapshot());
       const language = normalizeLanguage(snapshot.config.config.ui.language);
       const themeMode = snapshot.config.config.ui.theme;
       const themePreset = snapshot.config.config.ui.themePreset ?? DEFAULT_THEME_PRESET;
@@ -492,8 +581,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         subscription: snapshot.subscription,
         system: snapshot.system,
         core: snapshot.core,
-        presets: snapshot.presets,
-        logs: snapshot.logs,
+        presets: snapshot.presets ?? [],
+        logs: snapshot.logs ?? [],
         themeMode,
         themePreset,
         resolvedTheme,
@@ -566,7 +655,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   skipUpdate: async (version) => {
     try {
       const envelope = await api.skipUpdateVersion(version);
-      set({ envelope, config: envelope.config, updateDialogOpen: false });
+      set({ ...envelopePatch(envelope, get().language), updateDialogOpen: false });
       get().pushToast("info", version ? get().t("update.skippedToast", { version }) : get().t("update.resumedToast"));
     } catch (error) {
       get().pushToast("error", get().t("update.checkFailed"), messageOf(error));
@@ -583,7 +672,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         const envelope = await api.saveConfig(withWireConfig(config), secrets);
         return handleValidatedEnvelope(envelope, get, set, { ...options, secrets });
       } catch (error) {
-        set({ saving: false, busy: null });
+        set({ saving: false });
         get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
         return false;
       }
@@ -600,6 +689,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     const run = async () => {
       const base = get().config;
       if (!base) return false;
+      const before = get().needsApply;
       const nextConfig = updater(base);
       const nextThemeMode = nextConfig.ui.theme;
       const nextThemePreset = nextConfig.ui.themePreset ?? get().themePreset;
@@ -629,16 +719,14 @@ export const useAppStore = create<AppStore>()((set, get) => ({
           secrets: options.secrets,
         });
       } catch (error) {
-        set({ saving: false });
-        get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+        const original = get().envelope;
+        set({ saving: false, needsApply: before, ...(original ? envelopePatch(original, get().language) : { config: base }) });
+        get().pushToast("error", get().t("toast.saveFailed"));
         return false;
       }
     };
     const next = saveQueue.then(run, run);
-    saveQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
+    saveQueue = next.then(() => undefined, () => undefined);
     return next;
   },
 
@@ -655,98 +743,100 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
-  applyConfig: async () => {
-    if (get().busy) return false;
-    set({ busy: "apply" });
-    try {
-      const outcome = await api.applyConfig();
-      if (!outcome) {
-        set({ busy: null });
-        return false;
-      }
-      handleConnectOutcome(outcome, "toast.applied", get, set);
-      set({
-        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
-        needsApply: false,
-      });
-      void get().refreshSystemInfo();
-      void get().loadLogs();
-      return true;
-    } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
-      void get().refreshSystemInfo();
-      void get().loadLogs();
-      return false;
+  applyConfig: () => runConnection("apply", get, set),
+  connect: () => runConnection("connect", get, set),
+  restart: async () => { await runConnection("restart", get, set); },
+
+  requestConnection: () => {
+    const { engine, system, busy, config } = get();
+    if (busy || !config) return;
+    if (engine?.running) {
+      void get().applyConfig();
+    } else if (config.engine.tun.enabled && system && !system.helperRunning &&
+      (!system.helperInstalled || system.os === "windows")) {
+      set({ permission: true });
+    } else {
+      void get().connect();
     }
   },
 
-  connect: async () => {
-    if (get().busy) return false;
-    set({ busy: "connect" });
-    try {
-      const outcome = await api.startEngine();
-      finishConnect(outcome, get, set);
-      return true;
-    } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-      void api.engineStatus().then((engine) => set({ engine })).catch(() => undefined);
-      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
-      void get().refreshSystemInfo();
-      void get().loadLogs();
-      return false;
+  authorize: async (choice) => {
+    if (get().busy) return;
+    if (!get().permission && choice === "cancel") return;
+    set({ permission: false });
+    if (choice === "cancel") return;
+    if (choice === "browser") {
+      if (!await get().patchConfig((c) => ({ ...c, engine: {
+        ...c.engine, systemProxy: true, tun: { ...c.engine.tun, enabled: false },
+      } }))) return;
+    } else if (choice === "install") {
+      set({ busy: "helper", failure: null });
+      try {
+        const result = await api.installHelper();
+        if (!result.ok) throw result;
+        await get().refreshSystemInfo();
+        set({ busy: null });
+      } catch (error) {
+        const failure = failureOf(error);
+        if (!failure.code?.startsWith("helper")) failure.code = "helper";
+        set({ busy: null, failure });
+        return;
+      }
     }
+    if (get().engine?.running) await get().restart();
+    else await get().connect();
+  },
+
+  repair: async (failure) => {
+    if (get().busy) return;
+    const action = failure ? translateFailure(failure).action : "restart";
+    if (action === "disconnect") return get().disconnect();
+    if (action === "managed") {
+      const key = failure?.second ? "tongjiVpn" : "campusVpn";
+      const config = get().config!;
+      const needsAccount = (failure?.second || config.campusVpn.protocol !== "atrust") && !config[key].username.trim();
+      const ok = await get().patchConfig((c) => ({ ...c, [key]: { ...c[key], managed: true } }));
+      if (!ok) return;
+      if (needsAccount) {
+        set({ failure: { ...failure, raw: "", code: "incomplete", errorKind: null } });
+        return;
+      }
+    }
+    if (action === "ports") {
+      set({ busy: "repair" });
+      try {
+        const result = await api.repairPorts();
+        if (!result.ok) throw result;
+        const envelope = await api.getConfig();
+        set({ ...envelopePatch(envelope, get().language), busy: null });
+      } catch (error) {
+        set({ failure: failureOf(error), busy: null });
+        return;
+      }
+    }
+    await get().restart();
   },
 
   disconnect: async () => {
-    if (get().busy) return;
-    set({ busy: "disconnect" });
+    if (get().busy === "disconnect") return;
+    // 先让旧连接的返回值失效，不能等待 start_engine 完成才取消。
+    const ticket = ++operation;
+    set({ busy: "disconnect", failure: null, permission: false });
+    const nodes = useNodes.getState();
+    if (nodes.data.testing) void api.cancelNodeTest().catch(() => undefined);
+    nodes.invalidate();
     try {
       const engine = await api.stopEngine();
       set({
-        engine,
-        proxyGroups: [],
-        busy: null,
-        appliedRuntimeFingerprint: null,
-        needsApply: false,
+        engine, vpn: null, tongji: null, traffic: [], proxyGroups: [], busy: null, failure: null,
+        appliedRuntimeFingerprint: null, needsApply: false,
       });
-      get().pushToast("info", get().t("toast.disconnected"));
     } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-      try {
-        const engine = await api.engineStatus();
-        set({ engine, proxyGroups: engine.running ? get().proxyGroups : [] });
-      } catch {
-        // 忽略二次状态同步失败
-      }
+      set({ busy: null, failure: failureOf(error) });
+      void api.engineStatus().then((engine) => {
+        if (ticket === operation) set({ engine });
+      }).catch(() => undefined);
     } finally {
-      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
-      void get().refreshSystemInfo();
-      void get().loadLogs();
-    }
-  },
-
-  restart: async () => {
-    if (get().busy) return;
-    set({ busy: "restart" });
-    try {
-      const outcome = await api.restartEngine();
-      handleConnectOutcome(outcome, "toast.connected", get, set);
-      set({
-        appliedRuntimeFingerprint: runtimeFingerprint(get().config),
-        needsApply: false,
-      });
-      void get().refreshSystemInfo();
-      void get().loadProxyGroups();
-      void get().loadLogs();
-    } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-      void api.engineStatus().then((engine) => set({ engine })).catch(() => undefined);
-      void api.vpnStatus().then((vpn) => set({ vpn })).catch(() => undefined);
       void get().refreshSystemInfo();
       void get().loadLogs();
     }
@@ -771,23 +861,24 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
-  importSubscription: async (url, name) => {
+  importSubscription: async (url, name, onError) => {
     if (get().busy) return false;
     set({ busy: "subscription" });
     try {
+      if (useNodes.getState().data.testing) await useNodes.getState().cancel();
       const subscription = await api.importSubscription(url, name);
       set({ subscription, busy: null });
-      get().pushToast("success", get().t("toast.importOk"));
       await get().refresh();
       return true;
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", get().t("toast.importFailed"), messageOf(error));
+      if (onError) onError(failureOf(error).raw);
+      else get().pushToast("error", get().t("toast.importFailed"), messageOf(error));
       return false;
     }
   },
 
-  addSubscription: async (url, name) => {
+  addSubscription: async (url, name, onError) => {
     if (get().busy) return false;
     set({ busy: "subscription-add" });
     try {
@@ -797,7 +888,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       return true;
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
+      if (onError) onError(failureOf(error).raw);
+      else get().pushToast("error", get().t("toast.saveFailed"), messageOf(error));
       return false;
     }
   },
@@ -806,6 +898,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (get().busy) return false;
     set({ busy: "subscription-select" });
     try {
+      if (useNodes.getState().data.testing) await useNodes.getState().cancel();
       const subscription = await api.selectSubscription(id);
       set({ subscription, busy: null });
       get().pushToast("success", get().t("setupSubscription.switchedToast"));
@@ -822,6 +915,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (get().busy) return false;
     set({ busy: "subscription-delete" });
     try {
+      if (useNodes.getState().data.testing) await useNodes.getState().cancel();
       const envelope = await api.deleteSubscription(id);
       set({ ...envelopePatch(envelope, get().language), busy: null });
       await get().refresh();
@@ -833,7 +927,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     }
   },
 
-  testSubscription: async (url) => {
+  testSubscription: async (url, onError) => {
     if (get().busy) return null;
     set({ busy: "subscription-test" });
     try {
@@ -847,7 +941,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       return info;
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", get().t("toast.testFailed"), messageOf(error));
+      if (onError) onError(failureOf(error).raw);
+      else get().pushToast("error", get().t("toast.testFailed"), messageOf(error));
       return null;
     }
   },
@@ -856,32 +951,33 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (get().busy) return;
     set({ busy: "subscription" });
     try {
+      if (useNodes.getState().data.testing) await useNodes.getState().cancel();
       const subscription = await api.refreshSubscription();
       set({ subscription, busy: null });
       await get().refresh();
       get().pushToast("success", get().t("toast.subscriptionRefreshed"));
     } catch (error) {
       set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
+      get().pushToast("error", get().t("toast.refreshFailed"), messageOf(error));
     }
   },
 
   testVpn: async (tongji = false) => {
     if (get().busy) return null;
+    const ticket = operation;
     set({ busy: "vpn-test" });
     try {
       const result = await api.testVpnConnection(tongji);
-      set({ busy: null });
-      get().pushToast(
-        result.ok ? "success" : "error",
-        result.ok ? get().t("toast.testOk") : get().t("toast.testFailed"),
-        result.message,
-      );
+      if (ticket !== operation) return null;
+      if (result.ok) {
+        const envelope = await api.getConfig().catch(() => null);
+        if (envelope && ticket === operation) set({ envelope });
+      }
       return result;
     } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.testFailed"), messageOf(error));
-      return null;
+      return ticket === operation ? { ok: false, message: failureOf(error).raw, logLines: [] } : null;
+    } finally {
+      if (get().busy === "vpn-test") set({ busy: null });
     }
   },
 
@@ -909,11 +1005,6 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const result = await api.testSsh(host, port);
       set({ busy: null });
-      get().pushToast(
-        result.ok ? "success" : "error",
-        result.ok ? get().t("toast.testOk") : get().t("toast.testFailed"),
-        result.message,
-      );
       return result;
     } catch (error) {
       set({ busy: null });
@@ -966,16 +1057,25 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   chooseNode: async (name) => {
-    try {
-      await api.selectNode(name);
-      await get().loadNodeCandidates();
-      await get().refresh();
-      get().pushToast("success", get().t("nodeSelection.switched"), name);
-      return true;
-    } catch (error) {
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-      return false;
+    if (get().busy || get().saving) return false;
+    const nodes = useNodes.getState();
+    if (nodes.legacy && !name) {
+      const ok = await get().patchConfig((c) => ({ ...c, nodeSelection: { ...c.nodeSelection, mode: "auto", selected: null } }));
+      if (ok && get().engine?.running) await get().applyConfig();
+      if (ok) await nodes.sync(get().config!, Boolean(get().engine?.running));
+      return ok;
     }
+    if (!await nodes.choose(name)) return false;
+    const config = get().config;
+    if (config) {
+      const next = { ...config, nodeSelection: {
+        ...config.nodeSelection, mode: name ? "manual" as const : "auto" as const, selected: name,
+      } };
+      const envelope = get().envelope;
+      set({ config: next, envelope: envelope && { ...envelope, config: next } });
+    }
+    void get().loadProxyGroups();
+    return true;
   },
 
   selectProxy: async (group, name) => {
@@ -1017,7 +1117,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const result = await api.installHelper();
       set({ busy: null });
-      get().pushToast("success", get().t("toast.helperInstalled"), result.message);
+      if (!result.ok) throw result;
+      get().pushToast("success", get().t("toast.helperInstalled"));
       await get().refresh();
     } catch (error) {
       set({ busy: null });
@@ -1030,8 +1131,9 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "helper" });
     try {
       const result = await api.uninstallHelper();
+      if (!result.ok) throw result;
       set({ busy: null });
-      get().pushToast("info", result.message);
+      get().pushToast("info", get().t("toast.done"));
       await get().refresh();
     } catch (error) {
       set({ busy: null });
@@ -1044,8 +1146,9 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "helper" });
     try {
       const result = await api.startHelperElevated();
+      if (!result.ok) throw result;
       set({ busy: null });
-      get().pushToast("info", result.message);
+      get().pushToast("info", get().t("toast.done"));
       await get().refresh();
     } catch (error) {
       set({ busy: null });
@@ -1056,7 +1159,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   setSystemProxy: async (enabled) => {
     try {
       const result = await api.setSystemProxy(enabled);
-      get().pushToast("info", result.message);
+      if (!result.ok) throw result;
+      get().pushToast("info", get().t("toast.done"));
       await get().refresh();
     } catch (error) {
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
@@ -1068,7 +1172,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "autostart" });
     try {
       const result = await api.setAutostart(enabled);
-      get().pushToast("info", result.message);
+      if (!result.ok) throw result;
+      get().pushToast("info", get().t("toast.done"));
     } catch (error) {
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
     } finally {
@@ -1113,8 +1218,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   pushToast: (kind, title, message) => {
-    const item: ToastItem = { id: newId(), kind, title, message };
-    set((state) => ({ toasts: [...state.toasts, item].slice(-4) }));
+    const item: ToastItem = { id: newId(), kind, title, message: kind === "error" ? undefined : message };
+    set((state) => ({ toasts: [...state.toasts.filter((old) => old.title !== title && old.kind !== "error"), item].slice(-2) }));
     setTimeout(() => {
       set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== item.id) }));
     }, 4200);
@@ -1163,9 +1268,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   validateRules: async (rules) => {
     try {
       const result = await api.validateRules(rules);
-      if (result.invalid.length > 0) {
-        get().pushToast("error", get().t("toast.rulesInvalid"), result.warnings[0]);
-      } else {
+      if (!result.invalid.length && !result.warnings?.length) {
         get().pushToast("success", get().t("toast.rulesValid"));
       }
       return result;
@@ -1178,7 +1281,8 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   exportDiagnostics: async () => {
     try {
       const result = await api.exportDiagnostics();
-      get().pushToast("success", get().t("toast.diagnosticsExported"), result.detail ?? undefined);
+      if (!result.ok) throw result;
+      get().pushToast("success", get().t("toast.diagnosticsExported"));
     } catch (error) {
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
     }
@@ -1210,7 +1314,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         ...envelopePatch(envelope, get().language),
         busy: null,
       });
-      get().pushToast("info", get().t("settings.reset"));
+      await get().refresh();
       return true;
     } catch (error) {
       set({ busy: null });

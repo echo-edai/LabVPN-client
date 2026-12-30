@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Info, Loader2, X, XCircle } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 
 import { cn } from "@/lib/cn";
 import { useAppStore } from "@/stores/app";
@@ -47,7 +47,7 @@ export function Badge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium",
+        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[13px] font-medium",
         toneBg[tone],
         toneText[tone],
         className,
@@ -103,7 +103,7 @@ export function ToastHost() {
   const dismiss = useAppStore((state) => state.dismissToast);
   const t = useAppStore((state) => state.t);
   return (
-    <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-[340px] flex-col gap-2">
+    <div aria-live="polite" className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-[340px] flex-col gap-2">
       {toasts.map((toast) => (
         <div
           key={toast.id}
@@ -111,9 +111,9 @@ export function ToastHost() {
         >
           <div className="mt-0.5">{toastIcon[toast.kind]}</div>
           <div className="min-w-0 flex-1">
-            <div className="text-[12.5px] font-semibold text-ink">{toast.title}</div>
+            <div className="text-[13px] font-semibold text-ink">{toast.title}</div>
             {toast.message ? (
-              <div className="mt-0.5 break-words text-[11.5px] leading-4 text-ink-muted">{toast.message}</div>
+              <div className="mt-0.5 break-words text-[13px] leading-4 text-ink-muted">{toast.message}</div>
             ) : null}
           </div>
           <button
@@ -143,15 +143,21 @@ export function Modal({
   footer?: ReactNode;
   onClose: () => void;
 }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const id = useId();
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!open || !dialog) return;
+    dialog.showModal();
+    return () => dialog.close();
+  }, [open]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-6">
-      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm" onClick={onClose} />
-      <div className="animate-fade-up relative w-full max-w-md rounded-2xl border border-line bg-[var(--bg-elev)] p-5 shadow-2xl">
-        <div className="mb-3 text-sm font-semibold text-ink">{title}</div>
-        <div className="text-[12.5px] leading-5 text-ink-soft">{children}</div>
-        {footer ? <div className="mt-5 flex justify-end gap-2">{footer}</div> : null}
-      </div>
-    </div>
+    <dialog ref={ref} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}
+      className="m-auto w-[min(460px,94vw)] rounded-2xl border border-line bg-bg-elev p-6 text-ink shadow-2xl backdrop:bg-black/55">
+      <h2 id={id} className="mb-3 text-lg font-semibold">{title}</h2>
+      <div className="text-sm leading-6 text-ink-soft">{children}</div>
+      {footer ? <div className="mt-5 flex flex-wrap justify-end gap-2">{footer}</div> : null}
+    </dialog>
   );
 }

@@ -7,7 +7,9 @@
  * 3. 前端所有命令都必须在这里有对应实现，保证接口契约清晰。
  */
 import { gatewayOf, schoolOf } from "@/lib/campus";
-import { APP_VERSION, campusPasswordKey, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
+import { translate } from "@/locales";
+import { scene, query, mockNodes, mockTest, stopMockTest, emitMock } from "./mockNodes";
+import { EVENTS, APP_VERSION, campusPasswordKey, campusSessionKey, GROUP, SECRET_KEYS } from "@/lib/constants";
 import type {
   AiDomainSeries,
   AiExposureData,
@@ -38,6 +40,7 @@ import type {
   VpnLogAnalysis,
   VpnStatus,
   VpnTestResult,
+  VpnErrorKind,
   ConnectOutcome,
   UpdateInfo,
   ValidationIssue,
@@ -78,7 +81,7 @@ function defaultConfig(): AppConfig {
     subscription: {
       enabled: true,
       url: "https://sub.example.com/api?token=DEMO-TOKEN",
-      name: "我的机场",
+      name: "主节点池",
       activeId: "sub-demo-1",
       profiles: [
         {
@@ -209,7 +212,7 @@ function defaultConfig(): AppConfig {
       ipv6: false,
       logLevel: "info",
       connectOnLaunch: false,
-      closeOtherProxies: true,
+      closeOtherProxies: false,
     },
     ui: {
       theme: "dark",
@@ -280,6 +283,74 @@ let vpn: VpnStatus = {
 };
 
 let campus = campusStatus();
+let installed = scene !== "fresh" && query.get("os") !== "windows";
+let helperRunning = installed;
+let generation = 0;
+let testGeneration = 0;
+let portBusy = scene === "port-error";
+let failImport = query.get("fault") === "subscription";
+let failOnSwitch = query.get("fault") === "campus";
+let startFailure = query.get("startError");
+
+function subscriptionChanged() {
+  const { selected, mode } = config.nodeSelection;
+  if (mode === "manual" && !mockNodes(config, false).nodes.some((node) => node.name === selected)) {
+    config.nodeSelection = { ...config.nodeSelection, mode: "auto", selected: null };
+  }
+  emitMock(EVENTS.configChanged, null);
+}
+
+function clearProfile() {
+  config.ui.setupCompleted = false;
+  config.ui.setupStep = 0;
+  config.sshProxy.enabled = false;
+  config.campusVpn.username = "";
+  config.campusVpn.customProxyDomains = [];
+  config.routing.extraCampusDomains = [];
+  mockAtrustSessionCached = false;
+  mockSavedSecrets.clear();
+}
+
+function clearSubscription() {
+  config.subscription = { ...config.subscription, enabled: false, name: "", url: "", activeId: null,
+    traffic: null, profiles: [], lastUpdated: null, proxyCount: null };
+}
+
+function mockFailure(kind: VpnErrorKind) {
+  campus = { ...campus, onCampus: false, signals: [], confidence: 0 };
+  vpn = { ...vpn, state: "error", errorKind: kind, lastError: "SOCKS5 127.0.0.1:11080 handshake timeout" };
+  emitMock(EVENTS.vpnStatus, vpn);
+}
+
+if (query.get("theme") === "light") config.ui.theme = "light";
+if (query.get("lang") === "en") {
+  config.ui.language = "en-US";
+  config.subscription.name = translate("en-US", "mock.main");
+  config.subscription.profiles?.forEach((p, i) => { p.name = translate("en-US", i ? "mock.backup" : "mock.main"); });
+}
+if (scene === "fresh" || scene === "no-sub") clearSubscription();
+if (scene === "fresh") {
+  clearProfile();
+  campus = { ...campus, onCampus: false, signals: [], confidence: 0 };
+}
+if (["fresh", "idle", "connecting", "port-error", "testing"].includes(scene)) {
+  engine = { ...engine, running: false, mode: null, state: scene === "connecting" ? "starting" : "idle",
+    pid: null, startedAt: null, tunEnabled: false, helperMode: false };
+  vpn = { ...vpn, state: "stopped", pid: null, message: null };
+}
+if (portBusy) engine = { ...engine, state: "error", lastError: "Port 7897 already in use" };
+if (scene === "dual" || scene === "sign-in") {
+  config.tongjiVpn = { ...config.tongjiVpn, enabled: true, username: "student" };
+  mockSavedSecrets.add(mockTongjiPasswordKey);
+}
+if (scene === "reuse") {
+  config.campusVpn.managed = false;
+  vpn.managed = false;
+  mockFailure("reuseUnavailable");
+}
+if (scene === "campus-error") mockFailure("timeout");
+let rejected = scene === "sign-in";
+
 
 const presets: PresetInfo[] = [
   {
@@ -396,16 +467,16 @@ const subscriptionInfo = (): SubscriptionInfo => ({
   traffic: config.subscription.traffic,
   warnings: [],
   format: "Clash / mihomo 配置",
-  localOnly: false,
-  proxyNames: ["🇭🇰 香港 01", "🇯🇵 日本 01", "🇸🇬 新加坡 01", "🇺🇸 美国 01", "🇹🇼 台湾 01"],
+  localOnly: config.subscription.url.startsWith("file://"),
+  proxyNames: mockNodes(config, engine.running).nodes.map((node) => node.name),
 });
 
 const systemInfo = (): SystemInfo => ({
-  os: "macos",
+  os: query.get("os") || "macos",
   arch: "aarch64",
   appVersion: APP_VERSION,
-  helperInstalled: true,
-  helperRunning: true,
+  helperInstalled: installed,
+  helperRunning,
   helperVersion: APP_VERSION,
   defaultInterface: "en0",
   wifiSsid: schoolOf(config.campusVpn.server) === "tongji" ? "home-wifi" : "fduwireless.1x",
@@ -482,6 +553,7 @@ const envelope = (): ConfigEnvelope => ({
 function mockTongji(): VpnStatus | null {
   const second = config.tongjiVpn;
   if (!second.enabled || !config.campusVpn.enabled) return null;
+  if (rejected && engine.running) return { ...vpn, state: "error", errorKind: "signIn", lastError: "Login rejected" };
   return {
     enabled: true, managed: second.managed, socksPort: second.socksPort,
     state: engine.running ? (second.managed ? "running" : "reusing") : "stopped",
@@ -709,7 +781,21 @@ function mockAnalytics(range: string): AnalyticsData {
 }
 
 export async function mockInvoke(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
-  await delay(120 + Math.random() * 180);
+  const request = generation;
+  const testTicket = testGeneration;
+  if (["cancel_node_test", "start_engine", "stop_engine", "restart_engine", "apply_config",
+    "import_subscription", "select_subscription", "delete_subscription", "refresh_subscription", "reset_config"].includes(cmd)) {
+    // 已排队但还未开始的测速也必须失效。
+    testGeneration++;
+    stopMockTest();
+  }
+  if (cmd === "stop_engine" || cmd === "restart_engine") {
+    generation++;
+  }
+  await delay(cmd === "stop_engine" ? 320 : 90);
+  if (scene === "legacy" && ["get_subscription_nodes", "test_subscription_nodes", "select_node_auto", "repair_ports"].includes(cmd)) {
+    throw new Error("Command " + cmd + " not found");
+  }
   switch (cmd) {
     case "check_update": {
       // 浏览器预览：固定返回一个可更新版本，便于走查更新弹窗与设置页。
@@ -734,10 +820,17 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       config.update.skippedVersion = String(args?.version ?? "");
       return envelope();
     }
-    case "get_snapshot":
-      return snapshot();
+    case "get_snapshot": {
+      if (scene === "init-error") throw new Error("Snapshot unavailable");
+      const result = structuredClone(snapshot());
+      if (scene === "legacy") {
+        Reflect.deleteProperty(result.config, "fudanDefaults");
+        for (const key of ["update", "nodeSelection", "tongjiVpn"]) Reflect.deleteProperty(result.config.config, key);
+      }
+      return result;
+    }
     case "get_config":
-      return envelope();
+      return structuredClone(envelope());
     case "save_config": {
       const incoming = (args?.config ?? config) as AppConfig;
       config = { ...incoming };
@@ -748,17 +841,19 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         pushLog("info", "config", `密钥已更新：${key}`);
       }
       pushLog("info", "config", "配置已保存");
-      return envelope();
+      emitMock(EVENTS.configChanged, null);
+      return structuredClone(envelope());
     }
     case "save_and_apply":
       return envelope();
     case "reset_config": {
       config = defaultConfig();
-      config.ui.setupCompleted = false;
+      clearProfile();
+      clearSubscription();
       return envelope();
     }
     case "export_config":
-      return JSON.stringify(config, null, 2);
+      return JSON.stringify(config, (key, value) => key === "url" && value ? "***" : value, 2);
     case "import_config": {
       const json = String(args?.json ?? "{}");
       config = JSON.parse(json) as AppConfig;
@@ -844,38 +939,74 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     }
     case "live_hits":
       return engine.running ? liveHits : [];
-    case "start_engine": {
-      runningRouting = config.routing;
-      engine = {
-        ...engine,
-        state: "running",
-        running: true,
-        mode: config.engine.tun.enabled ? "tun" : "systemProxy",
-        startedAt: now(),
-        pid: 51234,
-      };
-      if (config.campusVpn.managed && config.campusVpn.protocol === "atrust") {
-        mockAtrustSessionCached = true;
+    case "start_engine":
+    case "restart_engine":
+    case "apply_config": {
+      if (cmd === "apply_config" && !engine.running) return null;
+      const run = cmd === "restart_engine" ? request + 1 : request;
+      if (run !== generation) throw { code: "cancelled", message: "cancelled" };
+      engine = { ...engine, running: false, state: "starting", lastError: null };
+      emitMock(EVENTS.engineStatus, engine);
+      await delay(1500);
+      if (run !== generation) throw { code: "cancelled", message: "cancelled" };
+      if (startFailure) {
+        const code = startFailure;
+        startFailure = null;
+        engine = { ...engine, state: "error", lastError: "Preview failure" };
+        throw { code, message: engine.lastError };
       }
-      vpn = { ...vpn, state: "running" };
-      pushLog("info", "orchestrator", "连接完成：mode=tun 校内=true");
+      if (portBusy) {
+        engine = { ...engine, state: "error", lastError: "Port 7897 already in use" };
+        throw { code: "port", message: engine.lastError };
+      }
+      if (query.get("fault") === "move") {
+        config.campusVpn = { ...config.campusVpn, socksPort: 12345 };
+        config.engine = { ...config.engine, controllerPort: 12346 };
+      }
+      config.ui.setupCompleted = true;
+      emitMock(EVENTS.configChanged, null);
+      runningRouting = config.routing;
+      const tun = config.engine.tun.enabled;
+      if (tun && query.get("os") === "windows") helperRunning = true;
+      engine = { ...engine, state: "running", running: true, mode: tun ? "tun" : "systemProxy",
+        tunEnabled: tun, helperMode: tun, startedAt: now(), pid: 51234, mixedPort: config.engine.mixedPort };
+      const primary = config.campusVpn;
+      if (primary.managed && primary.protocol === "atrust") mockAtrustSessionCached = true;
+      rejected = false;
+      vpn = { ...vpn, state: primary.enabled ? "running" : "disabled", enabled: primary.enabled,
+        managed: primary.managed, errorKind: null, lastError: null, message: null };
+      emitMock(EVENTS.engineStatus, engine);
+      emitMock(EVENTS.vpnStatus, vpn);
+      emitMock(EVENTS.tongjiStatus, mockTongji());
       return outcome(true);
     }
     case "stop_engine": {
-      engine = { ...engine, state: "idle", running: false, mode: null, pid: null, startedAt: null };
-      vpn = { ...vpn, state: "stopped" };
-      pushLog("info", "orchestrator", "已断开连接");
+      if (query.get("os") === "windows") helperRunning = false;
+      engine = { ...engine, state: "idle", running: false, mode: null, pid: null, startedAt: null, lastError: null };
+      vpn = { ...vpn, state: "stopped", lastError: null, errorKind: null, message: null, pid: null };
+      emitMock(EVENTS.engineStatus, engine);
+      emitMock(EVENTS.vpnStatus, vpn);
+      emitMock(EVENTS.tongjiStatus, mockTongji());
       return engine;
     }
-    case "restart_engine":
-      runningRouting = config.routing;
-      pushLog("info", "orchestrator", "正在重连…");
-      return outcome(true);
-    case "apply_config":
-      if (!engine.running) return null;
-      runningRouting = config.routing;
-      pushLog("info", "config", "配置已应用");
-      return outcome(true);
+    case "repair_ports":
+      portBusy = false;
+      config.engine = { ...config.engine, mixedPort: 7898 };
+      emitMock(EVENTS.configChanged, null);
+      return operation("OK");
+    case "get_subscription_nodes":
+      return mockNodes(config, engine.running);
+    case "test_subscription_nodes":
+      if (testTicket !== testGeneration) return mockNodes(config, engine.running);
+      return mockTest(config, engine.running, args?.names as string[] | undefined);
+    case "cancel_node_test":
+      stopMockTest();
+      return;
+    case "select_node_auto":
+      config.nodeSelection = { ...config.nodeSelection, mode: "auto", selected: null };
+      emitMock(EVENTS.configChanged, null);
+      emitMock(EVENTS.proxySelected, null);
+      return operation("OK");
     case "engine_status":
       return engine;
     case "get_proxy_groups":
@@ -896,6 +1027,13 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
       return ["🇭🇰 香港 01", "🇯🇵 日本 02", "🇺🇸 美国 03", "🇸🇬 新加坡 04"];
     case "select_node": {
       const name = String(args?.name ?? "");
+      config.nodeSelection = { ...config.nodeSelection, selected: name, mode: "manual" };
+      emitMock(EVENTS.configChanged, null);
+      emitMock(EVENTS.proxySelected, null);
+      if (failOnSwitch) {
+        failOnSwitch = false;
+        setTimeout(() => { if (engine.running) mockFailure("exited"); }, 1200);
+      }
       pushLog("info", "engine", `代理节点已固定为：${name}`);
       return operation(`已固定节点 ${name}`);
     }
@@ -927,9 +1065,14 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "detect_campus_now":
       return operation("已刷新校园网状态");
     case "import_subscription": {
+      if (failImport) {
+        failImport = false;
+        throw new Error("Subscription request timed out");
+      }
       const request = (args?.request ?? {}) as { url?: string; name?: string };
       const url = (request.url ?? config.subscription.url).trim();
-      const name = request.name?.trim() || config.subscription.name || "我的订阅";
+      if (!/^(https?:\/\/[^/\s]+|file:\/\/\/.+)/i.test(url)) throw new Error("Invalid URL");
+      const name = request.name?.trim() || config.subscription.name || translate(config.ui.language, "mock.default");
       const existing = (config.subscription.profiles ?? []).find((p) => p.url.trim() === url);
       const id = existing?.id ?? `sub-${Math.abs([...url].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7))}`;
       const nextProfile = {
@@ -954,11 +1097,12 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         proxyCount: 68,
       };
       pushLog("info", "subscription", "订阅已导入：68 个节点");
+      subscriptionChanged();
       return subscriptionInfo();
     }
     case "add_subscription": {
       const url = String(args?.url ?? "").trim();
-      const name = String(args?.name ?? "").trim() || "新订阅";
+      const name = String(args?.name ?? "").trim() || translate(config.ui.language, "mock.default");
       const id = `sub-${Math.abs([...url].reduce((a, c) => (a * 31 + c.charCodeAt(0)) | 0, 7))}`;
       const profiles = [...(config.subscription.profiles ?? [])];
       if (!profiles.some((p) => p.url.trim() === url)) {
@@ -981,11 +1125,12 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
           url: target.url,
           name: target.name,
           enabled: true,
-          proxyCount: target.proxyCount,
+          proxyCount: target.proxyCount ?? 68,
           lastUpdated: target.lastUpdated,
           traffic: target.traffic,
         };
       }
+      subscriptionChanged();
       return subscriptionInfo();
     }
     case "delete_subscription": {
@@ -997,19 +1142,22 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
         profiles: remaining,
         activeId: next?.id ?? null,
         url: next?.url ?? "",
-        name: next?.name ?? "我的订阅",
+        name: next?.name ?? translate(config.ui.language, "mock.default"),
         enabled: Boolean(next),
         proxyCount: next?.proxyCount ?? null,
         lastUpdated: next?.lastUpdated ?? null,
         traffic: next?.traffic ?? null,
       };
+      subscriptionChanged();
       return envelope();
     }
     case "test_subscription":
-      return subscriptionInfo();
+      return { ...subscriptionInfo(), proxyCount: 68 };
     case "refresh_subscription": {
       config.subscription.lastUpdated = now();
+      config.subscription.proxyCount ||= 68;
       pushLog("info", "subscription", "订阅已刷新：68 个节点");
+      subscriptionChanged();
       return subscriptionInfo();
     }
     case "get_subscription":
@@ -1055,6 +1203,8 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     }
     case "test_vpn_connection": {
       await delay(500);
+      if (request !== generation) throw new Error("cancelled");
+      if (args?.tongji && !rejected) return { ok: true, message: "OK", logLines: [] };
       if (args?.tongji) {
         return { ok: false, message: "浏览器预览不连接同济 VPN / Use the desktop app to test Tongji VPN", logLines: [] };
       }
@@ -1123,11 +1273,14 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "get_system_info":
       return systemInfo();
     case "install_helper":
+      installed = helperRunning = true;
       pushLog("info", "helper", "特权 helper 已安装并启动");
       return operation("特权 helper 安装请求已提交（如弹出系统授权请确认）");
     case "uninstall_helper":
+      installed = helperRunning = false;
       return operation("helper 卸载请求已提交");
     case "start_helper_elevated":
+      helperRunning = true;
       return operation("已请求以管理员身份启动 helper");
     case "set_system_proxy":
       return operation(args?.enabled ? "系统代理已开启" : "系统代理已关闭");

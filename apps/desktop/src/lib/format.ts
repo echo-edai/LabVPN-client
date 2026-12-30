@@ -1,11 +1,11 @@
 /** 格式化工具。 */
-import { normalizeLanguage } from "@/locales";
-import type { Language } from "@/lib/types";
+import { normalizeLanguage, translate } from "@/locales";
+import type { Language, TrafficInfo } from "@/lib/types";
 
 export function formatBytes(bytes: number, digits = 1): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const index = clamp(Math.floor(Math.log(bytes) / Math.log(1024)), 0, units.length - 1);
   const value = bytes / 1024 ** index;
   return `${value.toFixed(index === 0 ? 0 : digits)} ${units[index]}`;
 }
@@ -16,18 +16,10 @@ export function formatSpeed(bytesPerSecond: number): string {
 
 export function formatDuration(totalSeconds: number, language?: Language): string {
   if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return "—";
-  const isEn = normalizeLanguage(language) === "en-US";
-  const seconds = Math.floor(totalSeconds % 60);
-  const minutes = Math.floor((totalSeconds / 60) % 60);
-  const hours = Math.floor(totalSeconds / 3600);
-  if (isEn) {
-    if (hours > 0) return `${hours}h ${minutes}m`;
-    if (minutes > 0) return `${minutes}m ${seconds}s`;
-    return `${seconds}s`;
-  }
-  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
-  if (minutes > 0) return `${minutes} 分 ${seconds} 秒`;
-  return `${seconds} 秒`;
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor(totalSeconds / 60) % 60;
+  const s = Math.floor(totalSeconds) % 60;
+  return translate(normalizeLanguage(language), h ? "format.durationH" : m ? "format.durationM" : "format.durationS", { h, m, s });
 }
 
 export function formatPercent(ratio: number): string {
@@ -39,50 +31,35 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-export interface TrafficUsage {
-  used: number;
-  total: number;
-  ratio: number;
-  expireText: string;
-}
-
-export function trafficUsage(
-  traffic: { upload: number; download: number; total: number; expire: number | null } | null,
-  language?: Language,
-): TrafficUsage | null {
-  if (!traffic) return null;
-  const isEn = normalizeLanguage(language) === "en-US";
-  const used = traffic.upload + traffic.download;
-  const ratio = traffic.total > 0 ? used / traffic.total : 0;
-  let expireText = isEn ? "No expiration" : "长期有效";
-  if (traffic.expire) {
-    const expireDate = new Date(traffic.expire * 1000);
-    const days = Math.ceil((expireDate.getTime() - Date.now()) / 86_400_000);
-    expireText = isEn
-      ? days > 0
-        ? `${expireDate.toLocaleDateString()} · ${days}d left`
-        : `${expireDate.toLocaleDateString()} · Expired`
-      : days > 0
-        ? `${expireDate.toLocaleDateString()} · 剩余 ${days} 天`
-        : `${expireDate.toLocaleDateString()} · 已过期`;
-  }
-  return { used, total: traffic.total, ratio, expireText };
+export function trafficUsage(traffic: TrafficInfo | null, language?: Language, now = Date.now()) {
+  const lang = normalizeLanguage(language);
+  const valid = (n?: number) => n && Number.isFinite(n) && n > 0 ? n : 0;
+  const used = valid(traffic?.upload) + valid(traffic?.download);
+  const total = valid(traffic?.total);
+  const left = Math.max(0, total - used);
+  const days = traffic?.expire && valid(traffic.expire) ? (traffic.expire * 1000 - now) / 86_400_000 : null;
+  return {
+    used, total, left,
+    ratio: total ? left / total : null,
+    remaining: translate(lang, total ? "format.remaining" : traffic ? "format.used" : "format.unknown", {
+      left: formatBytes(left), total: formatBytes(total), used: formatBytes(used),
+    }),
+    expireText: translate(lang, days === null ? "format.noExpiry" : days <= 0 ? "format.expired"
+      : days < 1 ? "format.today" : days === 1 ? "format.tomorrow" : "format.expires", { days: Math.ceil(days ?? 0) }),
+    expired: days !== null && days <= 0,
+  };
 }
 
 export function relativeTime(input: string | null | undefined, language?: Language): string {
-  const isEn = normalizeLanguage(language) === "en-US";
-  if (!input) return isEn ? "Never" : "从未";
-  const time = new Date(input).getTime();
-  if (Number.isNaN(time)) return input;
-  const diff = Date.now() - time;
-  const minutes = Math.round(diff / 60_000);
-  if (minutes < 1) return isEn ? "Just now" : "刚刚";
-  if (minutes < 60) return isEn ? `${minutes}m ago` : `${minutes} 分钟前`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return isEn ? `${hours}h ago` : `${hours} 小时前`;
-  const days = Math.round(hours / 24);
-  if (days < 30) return isEn ? `${days}d ago` : `${days} 天前`;
-  return new Date(time).toLocaleDateString();
+  const lang = normalizeLanguage(language);
+  const time = Date.parse(input ?? "");
+  if (!Number.isFinite(time)) return translate(lang, "format.never");
+  const minutes = Math.floor((Date.now() - time) / 60_000);
+  if (minutes < 1) return translate(lang, "format.now");
+  if (minutes < 60) return translate(lang, "format.minutes", { n: minutes });
+  if (minutes < 1440) return translate(lang, "format.hours", { n: Math.floor(minutes / 60) });
+  if (minutes < 43200) return translate(lang, "format.days", { n: Math.floor(minutes / 1440) });
+  return new Date(time).toLocaleDateString(lang);
 }
 
 const SUBSCRIPTION_FORMAT_EN: Record<string, string> = {
@@ -106,7 +83,7 @@ export function subscriptionFormatLabel(
 }
 
 export function formatClock(ts: string): string {
-  return ts.length > 8 ? ts.slice(-8) : ts;
+  return ts?.match(/(?:T|^| )(\d{2}:\d{2}:\d{2})/)?.[1] ?? ts ?? "—";
 }
 
 export function truncateMiddle(input: string, max = 42): string {

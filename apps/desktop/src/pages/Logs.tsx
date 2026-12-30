@@ -1,45 +1,13 @@
-import { Activity, Copy, Eraser, RefreshCw, ScrollText, Search } from "lucide-react";
+import { Copy, Eraser, RefreshCw, ScrollText, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Button, Card, EmptyState, Segmented, TextInput, type SegmentedOption } from "@/components/ui";
 import { cn } from "@/lib/cn";
-import { api } from "@/lib/ipc";
-import type { VpnLogAnalysis } from "@/lib/types";
+import { VpnAnalysis } from "@/components/features/VpnAnalysis";
+import { RuntimeDetails } from "@/components/features/RuntimeDetails";
+import { CORE_SOURCES, CONN_SOURCES, sourceLabel, levelColor, type LogTab, type ConnFilter } from "@/lib/logs";
 import { useAppStore } from "@/stores/app";
-
-/** 日志页来源切换：校内 VPN 单独一页，便于定位 RVPN 侧问题。 */
-type LogTab = "all" | "vpn" | "conn" | "core" | "engine" | "other";
-type ConnFilter = "all" | "proxy" | "campus" | "direct" | "ssh";
-
-const CORE_SOURCES = ["vpn", "core", "engine"] as const;
-
-const CONN_SOURCES: Record<Exclude<ConnFilter, "all">, string> = {
-  proxy: "conn-proxy",
-  campus: "conn-campus",
-  direct: "conn-direct",
-  ssh: "conn-ssh",
-};
-
-const sourceLabel = (
-  source: string,
-  translate: (key: "logs.tabVpn" | "logs.connProxy" | "logs.connCampus" | "logs.connDirect" | "logs.connSsh") => string,
-) => {
-  const labels: Record<string, string> = {
-    vpn: translate("logs.tabVpn"),
-    "conn-proxy": translate("logs.connProxy"),
-    "conn-campus": translate("logs.connCampus"),
-    "conn-direct": translate("logs.connDirect"),
-    "conn-ssh": translate("logs.connSsh"),
-  };
-  return labels[source] ?? source;
-};
-
-const levelColor: Record<string, string> = {
-  info: "text-ink-muted",
-  warn: "text-[var(--warn)]",
-  error: "text-[var(--err)]",
-};
 
 export function Logs() {
   const t = useAppStore((state) => state.t);
@@ -51,8 +19,6 @@ export function Logs() {
   const [connFilter, setConnFilter] = useState<ConnFilter>("all");
   const [level, setLevel] = useState<"all" | "info" | "warn" | "error">("all");
   const [query, setQuery] = useState("");
-  const [analysis, setAnalysis] = useState<VpnLogAnalysis | null>(null);
-  const [analyzing, setAnalyzing] = useState(false);
 
   useEffect(() => {
     void loadLogs(500);
@@ -99,18 +65,6 @@ export function Logs() {
 
   const reversed = useMemo(() => [...filtered].reverse(), [filtered]);
 
-  const runAnalysis = async () => {
-    setAnalyzing(true);
-    try {
-      const result = await api.analyzeVpnLogs();
-      setAnalysis(result);
-    } catch (error) {
-      pushToast("error", error instanceof Error ? error.message : t("logs.analysisFailed"));
-    } finally {
-      setAnalyzing(false);
-    }
-  };
-
   const copyAll = async () => {
     const text = filtered
       .map((entry) => `[${entry.ts}] [${entry.level}] [${entry.source}] ${entry.message}`)
@@ -126,8 +80,7 @@ export function Logs() {
   return (
     <>
       <PageHeader
-        eyebrow="OBSERVABILITY"
-        title={t("logs.title")}
+        title={t("nav.logs")}
         subtitle={t("logs.subtitle")}
         actions={
           <>
@@ -147,11 +100,11 @@ export function Logs() {
       <Card className="p-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <Segmented size="sm" value={tab} onChange={setTab} options={tabs} />
-          <span className="text-[10.5px] text-ink-muted">{t("logs.countUnit", { count: filtered.length })}</span>
+          <span className="text-[13px] text-ink-muted">{t("logs.countUnit", { count: filtered.length })}</span>
         </div>
 
         {tab === "conn" && (
-          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-line/60 bg-card-strong/40 px-3 py-2 text-[10.5px] text-ink-muted">
+          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-line/60 bg-card-strong/40 px-3 py-2 text-[13px] text-ink-muted">
             <Segmented
               size="sm"
               value={connFilter}
@@ -174,7 +127,7 @@ export function Logs() {
             <TextInput
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={t("logs.searchPlaceholder")}
+              placeholder={t("logs.searchPlaceholder")} aria-label={t("logs.searchPlaceholder")}
               className="pl-8"
             />
           </div>
@@ -183,104 +136,26 @@ export function Logs() {
             onChange={setLevel}
             options={[
               { value: "all", label: t("logs.levelAll") },
-              { value: "info", label: "info" },
-              { value: "warn", label: "warn" },
-              { value: "error", label: "error" },
+              { value: "info", label: t("logs.info") },
+              { value: "warn", label: t("logs.warn") },
+              { value: "error", label: t("logs.error") },
             ]}
           />
         </div>
 
-        {tab === "vpn" && (
-          <div className="mb-3 space-y-2 rounded-lg border border-line/60 bg-card-strong/40 px-3 py-2 text-[10.5px] leading-relaxed text-ink-muted">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>{t("logs.vpnHint")}</span>
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<Activity size={13} />}
-                loading={analyzing}
-                onClick={() => void runAnalysis()}
-              >
-                {t("logs.analyzeVpn")}
-              </Button>
-            </div>
-            {analysis && (
-              <div className="space-y-2 rounded-lg border border-line/70 bg-card/70 p-3 font-sans text-[11.5px] leading-relaxed text-ink-soft">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-ink">{t("logs.analysisTitle")}</span>
-                  <button
-                    type="button"
-                    className="text-[10.5px] text-ink-muted hover:text-ink"
-                    onClick={() => setAnalysis(null)}
-                  >
-                    ✕
-                  </button>
-                </div>
-                <div>
-                  {t("logs.analysisSummary", {
-                    sessions: analysis.sessions,
-                    ok: analysis.keepaliveOk,
-                    fail: analysis.keepaliveFail,
-                    windows: analysis.failureWindows.length,
-                  })}
-                </div>
-                <div>
-                  <div className="mb-0.5 font-medium text-ink">{t("logs.analysisFindings")}</div>
-                  <ul className="list-disc space-y-0.5 pl-4">
-                    {analysis.findings.map((finding) => (
-                      <li key={finding}>{finding}</li>
-                    ))}
-                  </ul>
-                </div>
-                {analysis.topErrors.length > 0 && (
-                  <div>
-                    <div className="mb-0.5 font-medium text-ink">{t("logs.analysisTopErrors")}</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {analysis.topErrors.map(([name, count]) => (
-                        <span
-                          key={name}
-                          className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10px]"
-                        >
-                          {name} × {count}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {analysis.failureWindows.length > 0 && (
-                  <div>
-                    <div className="mb-0.5 font-medium text-ink">{t("logs.analysisWindows")}</div>
-                    <ul className="space-y-0.5 font-mono text-[10px]">
-                      {analysis.failureWindows.slice(0, 5).map((win) => (
-                        <li key={`${win.start}-${win.end}`}>
-                          {t("logs.windowDetail", {
-                            start: win.start,
-                            end: win.end,
-                            secs: win.durationSecs,
-                            keepalive: win.keepaliveFail,
-                            dial: win.dialErrors,
-                          })}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {tab === "vpn" && <VpnAnalysis />}
 
         {filtered.length === 0 ? (
           <EmptyState icon={<ScrollText size={22} />} title={t("logs.empty")} />
         ) : (
-          <div className="scroll-slim max-h-[calc(100vh-320px)] space-y-0.5 overflow-y-auto pr-1 font-mono text-[11px] leading-5">
+          <div className="scroll-slim max-h-[calc(100vh-320px)] space-y-0.5 overflow-y-auto pr-1 font-mono text-[13px] leading-5">
             {reversed.map((entry) => (
               <div key={entry.id} className="flex gap-2 rounded px-2 py-0.5 hover:bg-card">
                 <span className="shrink-0 text-ink-muted">{entry.ts}</span>
                 <span className={cn("w-[44px] shrink-0 uppercase", levelColor[entry.level] ?? "text-ink-muted")}>
                   {entry.level}
                 </span>
-                <span className="w-[86px] shrink-0 truncate text-brand/80">
+                <span className="w-[86px] shrink-0 truncate text-brand">
                   {sourceLabel(entry.source, t)}
                 </span>
                 <span className="min-w-0 flex-1 break-words text-ink-soft">{entry.message}</span>
@@ -288,8 +163,9 @@ export function Logs() {
             ))}
           </div>
         )}
-        <p className="mt-3 text-[10px] leading-relaxed text-ink-muted">{t("logs.retentionHint")}</p>
+        <p className="mt-3 text-[13px] leading-relaxed text-ink-muted">{t("logs.retentionHint")}</p>
       </Card>
+      <RuntimeDetails />
     </>
   );
 }

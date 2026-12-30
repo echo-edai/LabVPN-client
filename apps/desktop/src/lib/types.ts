@@ -379,6 +379,7 @@ export interface EngineStatus {
 export type VpnState = "disabled" | "stopped" | "detecting" | "starting" | "running" | "reusing" | "error";
 
 export interface VpnStatus {
+  errorKind?: VpnErrorKind | null;
   enabled: boolean;
   state: VpnState;
   managed: boolean;
@@ -620,4 +621,35 @@ export interface EnvironmentReport {
   environmentKeys: string[];
   warnings: string[];
   checks: { name: string; ok: boolean | null; elapsedMs: number; detail: string }[];
+}
+
+export type VpnErrorKind =
+  | "reuseUnavailable" | "portBusy" | "signIn" | "cancelled"
+  | "timeout" | "network" | "exited" | "unknown";
+
+export type NodeStatus = "unknown" | "testing" | "ok" | "timeout" | "error";
+
+export interface SubscriptionNode {
+  name: string;
+  protocol: string;
+  status: NodeStatus;
+  delay: number | null;
+  testedAt: string | null;
+}
+
+export interface SubscriptionNodes {
+  subscriptionId: string | null;
+  nodes: SubscriptionNode[];
+  notices: string[];
+  mode: NodeSelectionMode;
+  current: string | null;
+  testing: boolean;
+  lastTestedAt: string | null;
+}
+
+export interface NodeDelayEvent {
+  subscriptionId: string | null;
+  node: SubscriptionNode;
+  done: number;
+  total: number;
 }

@@ -1,56 +1,21 @@
-import { Activity, Clock, Cpu, Globe2, GraduationCap, Plus, RefreshCw, ShieldCheck, TerminalSquare, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-
+import { Activity, Cpu, Globe2, GraduationCap, RefreshCw, TerminalSquare } from "lucide-react";
+import { useEffect, useMemo } from "react";
+import { AiExposure } from "@/components/features/AiExposure";
+import { TrafficChart } from "@/components/features/TrafficChart";
+import { TrafficHistory } from "@/components/features/TrafficHistory";
 import { PageHeader } from "@/components/layout/PageHeader";
-import { Badge, Button, Card, CardHeader, EmptyState, Progress, Segmented, TextInput } from "@/components/ui";
+import { Badge, Button, Card, Progress, Segmented } from "@/components/ui";
 import { formatBytes, relativeTime } from "@/lib/format";
 import { useAppStore } from "@/stores/app";
 
 type Range = "24h" | "7d" | "30d";
 
-const CATEGORY_COLORS: Record<string, string> = {
-  school: "var(--ok)",
-  overseas: "var(--brand)",
-  direct: "var(--accent)",
-  ssh: "var(--warn)",
-  other: "var(--ink-muted)",
-};
-
 export function Analytics() {
-  const t = useAppStore((state) => state.t);
-  const analytics = useAppStore((state) => state.analytics);
-  const aiExposure = useAppStore((state) => state.aiExposure);
-  const loadAiExposure = useAppStore((state) => state.loadAiExposure);
-  const range = useAppStore((state) => state.analyticsRange);
-  const loadAnalytics = useAppStore((state) => state.loadAnalytics);
-  const updateAiDomains = useAppStore((state) => state.updateAiDomains);
-  const engine = useAppStore((state) => state.engine);
-  const [aiInput, setAiInput] = useState("");
-  const [aiSaving, setAiSaving] = useState(false);
-  const [selectedDomain, setSelectedDomain] = useState("");
-
+  const { t, analytics, language, engine, analyticsRange: range, loadAnalytics, loadAiExposure } = useAppStore();
   useEffect(() => {
     void loadAnalytics();
     void loadAiExposure();
   }, [loadAnalytics, loadAiExposure]);
-
-  useEffect(() => {
-    if (aiExposure && !aiExposure.domains.includes(selectedDomain)) {
-      setSelectedDomain(aiExposure.domains[0] ?? "");
-    }
-  }, [aiExposure, selectedDomain]);
-
-  const categories = useMemo(
-    () =>
-      [
-        { key: "school", label: t("analytics.school") },
-        { key: "overseas", label: t("analytics.overseas") },
-        { key: "direct", label: t("analytics.direct") },
-        { key: "ssh", label: t("analytics.ssh") },
-        { key: "other", label: t("analytics.other") },
-      ] as const,
-    [t],
-  );
 
   const totals = analytics?.totals;
   const grand = useMemo(
@@ -61,104 +26,10 @@ export function Analytics() {
     [totals],
   );
 
-  const buckets = analytics?.buckets ?? [];
-  const chart = useMemo(() => {
-    if (buckets.length === 0) return null;
-    const maxValue = Math.max(
-      1,
-      ...buckets.map((bucket) =>
-        categories.reduce((sum, category) => sum + bucket[category.key].up + bucket[category.key].down, 0),
-      ),
-    );
-    const width = 900;
-    const height = 150;
-    return buckets.map((bucket, index) => {
-      const x = (width / buckets.length) * index + 1;
-      let cursor = height;
-      const segments = categories.map((category) => {
-        const value = bucket[category.key].up + bucket[category.key].down;
-        const barHeight = maxValue === 0 ? 0 : (value / maxValue) * (height - 12);
-        const y = cursor - barHeight;
-        cursor = y;
-        return { key: category.key, y, height: barHeight };
-      });
-      return { x, segments };
-    });
-  }, [buckets, categories]);
-
-  const { proxyIps, directIps } = useMemo(() => {
-    const egress = analytics?.egress ?? [];
-    return {
-      proxyIps: egress.filter((item) => item.route === "proxy").slice(-5).reverse(),
-      directIps: egress.filter((item) => item.route === "direct").slice(-4).reverse(),
-    };
-  }, [analytics?.egress]);
-
-  const seriesByDomain = useMemo(() => {
-    const map = new Map<string, NonNullable<typeof aiExposure>["series"][number]>();
-    for (const item of aiExposure?.series ?? []) {
-      map.set(item.domain, item);
-    }
-    return map;
-  }, [aiExposure]);
-
-  const timeline = useMemo(() => {
-    const series = seriesByDomain.get(selectedDomain);
-    const segments = series?.segments ?? [];
-    if (!series || segments.length === 0) return null;
-    const routes = [...new Set(segments.map((segment) => segment.node))];
-    const updatedSec = aiExposure?.updatedAt ? Math.floor(new Date(aiExposure.updatedAt).getTime() / 1000) : 0;
-    const nowTs = Math.max(
-      Number.isFinite(updatedSec) ? updatedSec : 0,
-      ...segments.map((segment) => segment.lastTs),
-      Math.floor(Date.now() / 1000),
-    );
-    const startTs = Math.min(...segments.map((segment) => segment.firstTs));
-    const span = Math.max(60, nowTs - startTs);
-    const width = 640;
-    const rowHeight = 30;
-    const chartHeight = routes.length * rowHeight + 20;
-    const timelineStart = 175;
-    const timelineWidth = width - timelineStart - 12;
-    const lastSegment = segments[segments.length - 1];
-    return {
-      series,
-      segments,
-      routes,
-      startTs,
-      span,
-      width,
-      rowHeight,
-      chartHeight,
-      timelineStart,
-      timelineWidth,
-      lastSegment,
-      recentRecords: series.records.slice(0, 20),
-    };
-  }, [aiExposure?.updatedAt, selectedDomain, seriesByDomain]);
-
-  const aiDomains = analytics?.aiDomains ?? [];
-
-  const addAiDomain = async () => {
-    const value = aiInput.trim().toLowerCase();
-    if (!value) return;
-    setAiSaving(true);
-    const ok = await updateAiDomains([...aiDomains, value]);
-    setAiSaving(false);
-    if (ok) setAiInput("");
-  };
-
-  const removeAiDomain = async (domain: string) => {
-    setAiSaving(true);
-    await updateAiDomains(aiDomains.filter((item) => item !== domain));
-    setAiSaving(false);
-  };
-
   return (
     <>
       <PageHeader
-        eyebrow={t("analytics.eyebrow")}
-        title={t("analytics.title")}
+        title={t("nav.analytics")}
         subtitle={t("analytics.subtitle")}
         actions={
           <div className="flex items-center gap-2">
@@ -185,9 +56,9 @@ export function Analytics() {
             { value: "30d", label: t("analytics.range30d") },
           ]}
         />
-        <div className="text-[10.5px] text-ink-muted">
+        <div className="text-[13px] text-ink-muted">
           {t("analytics.localOnly")}
-          {analytics ? ` · ${t("analytics.updatedAt")} ${relativeTime(analytics.updatedAt)}` : ""}
+          {analytics ? ` · ${t("analytics.updatedAt")} ${relativeTime(analytics.updatedAt, language)}` : ""}
         </div>
       </div>
 
@@ -202,7 +73,7 @@ export function Analytics() {
           const total = value.up + value.down;
           return (
             <Card key={item.key} className="p-3.5">
-              <div className="flex items-center gap-2 text-[11px] text-ink-muted">
+              <div className="flex items-center gap-2 text-[13px] text-ink-muted">
                 <item.icon size={13} style={{ color: item.color }} />
                 {item.label}
               </div>
@@ -215,281 +86,10 @@ export function Analytics() {
         })}
       </div>
 
-      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-3">
-        <Card className="xl:col-span-2">
-          <CardHeader title={t("analytics.trafficTrend")} subtitle={t("analytics.trafficHint")} icon={<Activity size={15} />} />
-          {chart && chart.length > 0 ? (
-            <>
-              <svg viewBox={`0 0 900 160`} className="h-[170px] w-full" preserveAspectRatio="none">
-                {[0.25, 0.5, 0.75].map((ratio) => (
-                  <line key={ratio} x1="0" x2="900" y1={150 * ratio} y2={150 * ratio} stroke="var(--line)" strokeDasharray="3 5" />
-                ))}
-                {chart.map((bar, index) => (
-                  <g key={index}>
-                    {bar.segments.map((segment) => (
-                      <rect
-                        key={segment.key}
-                        x={bar.x}
-                        y={segment.y}
-                        width={Math.max(1.5, 900 / chart.length - 3)}
-                        height={segment.height}
-                        fill={CATEGORY_COLORS[segment.key]}
-                        opacity={0.85}
-                        rx={1}
-                      />
-                    ))}
-                  </g>
-                ))}
-              </svg>
-              <div className="mt-2 flex flex-wrap gap-3 text-[10.5px] text-ink-muted">
-                {categories.map((category) => (
-                  <span key={category.key} className="inline-flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full" style={{ background: CATEGORY_COLORS[category.key] }} />
-                    {category.label}
-                  </span>
-                ))}
-                <span className="ml-auto">
-                  {analytics?.granularity === "hour" ? t("analytics.perHour") : t("analytics.perDay")}
-                </span>
-              </div>
-            </>
-          ) : (
-            <EmptyState icon={<Activity size={22} />} title={t("analytics.noData")} hint={t("analytics.noDataHint")} />
-          )}
-        </Card>
-
-        <Card>
-          <CardHeader title={t("analytics.egressTitle")} subtitle={t("analytics.egressHint")} icon={<ShieldCheck size={15} />} />
-          <div className="space-y-3">
-            <div>
-              <div className="text-[11px] font-medium text-ink-soft">{t("analytics.directIp")}</div>
-              <div className="mt-1 space-y-1">
-                {directIps.map((item) => (
-                  <div key={`${item.ts}-${item.ip}`} className="flex items-center justify-between text-[11px]">
-                    <span className="font-mono text-ink">{item.ip}</span>
-                    <span className="text-ink-muted">{relativeTime(new Date(item.ts * 1000).toISOString())}</span>
-                  </div>
-                ))}
-                {directIps.length === 0 ? <div className="text-[10.5px] text-ink-muted">—</div> : null}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-ink-soft">{t("analytics.proxyIp")}</div>
-              <div className="mt-1 space-y-1">
-                {proxyIps.map((item) => (
-                  <div key={`${item.ts}-${item.ip}`} className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="truncate font-mono text-ink">{item.ip}</span>
-                    <span className="shrink-0 text-ink-muted">{relativeTime(new Date(item.ts * 1000).toISOString())}</span>
-                  </div>
-                ))}
-                {proxyIps.length === 0 ? <div className="text-[10.5px] text-ink-muted">—</div> : null}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] font-medium text-ink-soft">{t("analytics.campusTimeline")}</div>
-              <div className="mt-1 flex flex-wrap gap-1">
-                {(analytics?.campus ?? []).slice(-8).map((point) => (
-                  <Badge key={point.ts} tone={point.onCampus ? "ok" : "muted"}>
-                    {point.onCampus ? t("status.onCampus") : t("status.offCampus")}
-                  </Badge>
-                ))}
-                {(analytics?.campus ?? []).length === 0 ? <span className="text-[10.5px] text-ink-muted">—</span> : null}
-              </div>
-            </div>
-          </div>
-        </Card>
-      </div>
-
-      <div className="mt-4">
-        <Card>
-          <CardHeader
-            title={t("analytics.aiExposureTitle")}
-            subtitle={t("analytics.aiExposureHint")}
-            icon={<Globe2 size={15} />}
-            actions={
-              <Button size="sm" variant="secondary" icon={<RefreshCw size={12} />} onClick={() => void loadAiExposure()}>
-                {t("common.refresh")}
-              </Button>
-            }
-          />
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[200px_minmax(0,1fr)]">
-            <div className="space-y-1">
-              {(aiExposure?.domains ?? []).map((domain) => {
-                const series = seriesByDomain.get(domain);
-                const recordCount = series?.records.length ?? 0;
-                return (
-                  <button
-                    key={domain}
-                    type="button"
-                    aria-pressed={selectedDomain === domain}
-                    onClick={() => setSelectedDomain(domain)}
-                    className={`flex w-full items-center justify-between gap-1 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition ${
-                      selectedDomain === domain
-                        ? "bg-[var(--brand-soft)] font-medium text-brand"
-                        : "text-ink-soft hover:bg-card"
-                    }`}
-                  >
-                    <span className="truncate font-mono">{domain}</span>
-                    <span className="shrink-0 text-[10px] text-ink-muted">
-                      {recordCount || "—"}
-                    </span>
-                  </button>
-                );
-              })}
-              {(aiExposure?.domains ?? []).length === 0 ? (
-                <div className="text-[11px] text-ink-muted">{t("analytics.noAiDomains")}</div>
-              ) : null}
-            </div>
-
-            <div className="min-w-0">
-              {!timeline ? (
-                <EmptyState icon={<Clock size={22} />} title={t("analytics.aiNoRecords")} />
-              ) : (
-                <>
-                  <div className="mb-2 flex flex-wrap items-center gap-3 text-[10.5px] text-ink-muted">
-                    <Badge tone="brand" className="!text-[10px]">
-                      {selectedDomain}
-                    </Badge>
-                    <span>
-                      {t("analytics.aiLastRoute")}:{" "}
-                      <span className="break-all font-mono text-ink">
-                        {timeline.lastSegment.node ?? t("common.unknown")}
-                      </span>
-                    </span>
-                    <span>
-                      {t("analytics.aiRouteCount")}: <span className="text-ink">{timeline.routes.length}</span>
-                    </span>
-                    <span>
-                      {t("analytics.aiRecordCount")}: <span className="text-ink">{timeline.series.records.length}</span>
-                    </span>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <svg
-                      aria-hidden="true"
-                      viewBox={`0 0 ${timeline.width} ${timeline.chartHeight}`}
-                      className="h-auto w-full min-w-[520px]"
-                    >
-                      <defs>
-                        <clipPath id="route-label-clip">
-                          <rect width={timeline.timelineStart - 8} height={timeline.chartHeight} />
-                        </clipPath>
-                      </defs>
-                      {timeline.routes.map((node, index) => (
-                        <g key={JSON.stringify(node)}>
-                          <text
-                            x={0}
-                            y={index * timeline.rowHeight + 14}
-                            fontSize="10"
-                            fill="var(--ink-soft)"
-                            clipPath="url(#route-label-clip)"
-                          >
-                            {node ?? t("common.unknown")}
-                          </text>
-                          {timeline.segments
-                            .filter((segment) => segment.node === node)
-                            .map((segment) => {
-                              const x =
-                                timeline.timelineStart +
-                                ((segment.firstTs - timeline.startTs) / timeline.span) * timeline.timelineWidth;
-                              const segmentWidth = Math.max(
-                                2,
-                                ((segment.lastTs - segment.firstTs) / timeline.span) * timeline.timelineWidth,
-                              );
-                              return (
-                                <rect
-                                  key={segment.firstTs}
-                                  x={x}
-                                  y={index * timeline.rowHeight + 4}
-                                  width={segmentWidth}
-                                  height={timeline.rowHeight - 12}
-                                  rx={2}
-                                  fill="var(--brand)"
-                                  opacity={0.85}
-                                >
-                                  <title>
-                                    {`${node ?? t("common.unknown")}
-${new Date(
-                                      segment.firstTs * 1000,
-                                    ).toLocaleString()} → ${new Date(segment.lastTs * 1000).toLocaleString()} · ${t("analytics.aiRecordCount")}: ${segment.count}`}
-                                  </title>
-                                </rect>
-                              );
-                            })}
-                        </g>
-                      ))}
-                      <line
-                        x1={timeline.timelineStart}
-                        x2={timeline.width}
-                        y1={timeline.chartHeight - 10}
-                        y2={timeline.chartHeight - 10}
-                        stroke="var(--line)"
-                        strokeDasharray="3 4"
-                      />
-                      <text x={timeline.timelineStart} y={timeline.chartHeight - 1} fontSize="9" fill="var(--ink-muted)">
-                        {new Date(timeline.startTs * 1000).toLocaleDateString()}
-                      </text>
-                      <text
-                        x={timeline.width - 12}
-                        y={timeline.chartHeight - 1}
-                        textAnchor="end"
-                        fontSize="9"
-                        fill="var(--ink-muted)"
-                      >
-                        {t("analytics.now")}
-                      </text>
-                    </svg>
-                  </div>
-                  <div className="mt-2 max-h-[150px] space-y-1 overflow-y-auto scroll-slim pr-1">
-                    {timeline.recentRecords.map((record) => (
-                      <div
-                        key={JSON.stringify([record.ts, record.node, record.host])}
-                        className="grid items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] sm:grid-cols-[auto_minmax(0,1fr)_minmax(0,1fr)] sm:gap-3"
-                      >
-                        <span className="text-ink-muted">
-                          {new Date(record.ts * 1000).toLocaleString()}
-                        </span>
-                        <span className="break-all font-mono text-ink">
-                          {record.node ?? t("common.unknown")}
-                        </span>
-                        <span className="break-all font-mono text-ink-muted sm:text-right">
-                          {record.host}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            <TextInput
-              value={aiInput}
-              onChange={(event) => setAiInput(event.target.value)}
-              placeholder="example.com"
-              aria-label={t("analytics.addDomain")}
-              className="min-w-[180px] flex-1 font-mono text-[12px]"
-            />
-            <Button
-              size="md"
-              variant="secondary"
-              icon={<Plus size={13} />}
-              disabled={aiSaving || !aiInput.trim()}
-              onClick={() => void addAiDomain()}
-            >
-              {t("common.add")}
-            </Button>
-            <Button
-              size="md"
-              variant="secondary"
-              icon={<X size={13} />}
-              disabled={aiSaving || !selectedDomain}
-              onClick={() => void removeAiDomain(selectedDomain)}
-            >
-              {t("analytics.removeDomain")}
-            </Button>
-          </div>
-        </Card>
-
+      <div className="mt-4 space-y-4">
+        <TrafficChart />
+        <TrafficHistory />
+        <AiExposure />
       </div>
     </>
   );

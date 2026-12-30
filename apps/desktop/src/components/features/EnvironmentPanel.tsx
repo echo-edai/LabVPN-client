@@ -1,18 +1,13 @@
+import { TechnicalDetails } from "./TechnicalDetails";
+import { EnvironmentDetails } from "./EnvironmentDetails";
 import { Activity, ExternalLink, Power, ScanLine, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { Badge, Button, Card, CardHeader, TextInput } from "@/components/ui";
-import { api, IpcError } from "@/lib/ipc";
+import { Button, Card, CardHeader, TextInput } from "@/components/ui";
+import { failureOf } from "@/lib/problems";
+import { api } from "@/lib/ipc";
 import type { EnvironmentReport } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
-
-function formatIpcError(error: unknown): string {
-  if (error instanceof IpcError) {
-    return error.detail ? `${error.message} (${error.detail})` : error.message;
-  }
-  if (error instanceof Error) return error.message;
-  return String(error);
-}
 
 export function EnvironmentPanel() {
   const t = useAppStore((state) => state.t);
@@ -40,7 +35,7 @@ export function EnvironmentPanel() {
       if (alive.current && network) setNetworkCheckedAt(result.checkedAt);
       if (alive.current) setReport((previous) => (network ? result : { ...result, checks: previous?.checks ?? [] }));
     } catch (error) {
-      if (alive.current) setMessage(formatIpcError(error));
+      if (alive.current) setMessage(failureOf(error).raw);
     } finally {
       inFlight.current = false;
       if (alive.current) setWorking("");
@@ -70,10 +65,10 @@ export function EnvironmentPanel() {
       const result = await api.inspectEnvironment(false);
       if (alive.current) {
         setReport(result);
-        if (outcome && typeof outcome === "object" && "message" in outcome) setMessage(String(outcome.message));
+        if (outcome && typeof outcome === "object" && "ok" in outcome && !outcome.ok) setMessage(failureOf(outcome).raw);
       }
     } catch (error) {
-      if (alive.current) setMessage(formatIpcError(error));
+      if (alive.current) setMessage(failureOf(error).raw);
     } finally {
       inFlight.current = false;
       if (alive.current) setWorking("");
@@ -144,7 +139,7 @@ export function EnvironmentPanel() {
             <TextInput
               className="mt-1"
               value={sshHost}
-              placeholder="10.x.x.x"
+              placeholder={t("environment.example")}
               onChange={(event) => setSshHost(event.target.value)}
             />
           </label>
@@ -166,7 +161,7 @@ export function EnvironmentPanel() {
               void action("ssh", async () => {
                 const result = await api.testSsh(sshHost.trim(), sshPort);
                 setSshResult(
-                  (result.ok ? "OK" : t("environment.failed")) + " · " + result.elapsedMs + " ms · " + result.message,
+                  (result.ok ? t("home.pass") : t("environment.failed")) + " · " + t("format.delay", { ms: result.elapsedMs }) + " · " + result.message,
                 );
               })
             }
@@ -183,108 +178,10 @@ export function EnvironmentPanel() {
       </details>
       <div aria-live="polite" aria-busy={Boolean(working)}>
         {message ? (
-          <p className="mt-3 break-words rounded-lg border border-line p-3 text-sm text-ink">{message}</p>
+          <div className="mt-3 text-sm text-ink">{t("toast.failed")}<TechnicalDetails raw={message} /></div>
         ) : null}
         {report ? (
-          <>
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Badge tone={report.startupReady ? "ok" : "warn"}>
-                {t(report.startupReady ? "environment.ready" : "environment.recovering")}
-              </Badge>
-              <Badge tone={report.coreAlive ? "ok" : report.coreRunning ? "err" : "muted"}>
-                {t("environment.core")}:{" "}
-                {report.coreAlive
-                  ? "API OK"
-                  : report.coreRunning
-                    ? t("environment.noResponse")
-                    : t("environment.stopped")}
-                {report.corePid ? ` · PID ${report.corePid}` : ""}
-              </Badge>
-              <Badge tone={report.vpnPid ? "info" : "muted"}>
-                VPN: {report.vpnState}
-                {report.vpnPid ? ` · PID ${report.vpnPid}` : ""}
-              </Badge>
-              <Badge tone="muted">
-                {t("environment.autostart")}: {t(report.autostart ? "environment.enabled" : "environment.disabled")}
-              </Badge>
-            </div>
-            <p className="mt-3 text-xs text-ink-muted">
-              {t("environment.checkedAt")}: {new Date(report.checkedAt).toLocaleString()}
-            </p>
-            {networkCheckedAt ? (
-              <p className="mt-3 text-xs text-ink-muted">
-                {t("environment.networkCheckedAt")}: {new Date(networkCheckedAt).toLocaleString()}
-              </p>
-            ) : null}
-            {report.checks.length ? (
-              <div className="mt-3 grid gap-3 md:grid-cols-2">
-                {report.checks.map((check) => (
-                  <div key={check.name} className="rounded-lg border border-line p-3 text-sm">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        {t(
-                          check.name === "systemRoute"
-                            ? "environment.systemRoute"
-                            : check.name === "campusDns"
-                              ? "environment.campusDns"
-                              : "environment.mixedProxy",
-                        )}
-                      </span>
-                      <Badge tone={check.ok === null ? "muted" : check.ok ? "ok" : "err"}>
-                        {check.ok === null
-                          ? t("environment.skipped")
-                          : `${check.ok ? "OK" : t("environment.failed")} · ${check.elapsedMs} ms`}
-                      </Badge>
-                    </div>
-                    <p className="mt-2 break-words text-xs leading-5 text-ink-muted">{check.detail}</p>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className="mt-3 text-xs leading-5 text-ink-muted">{t("environment.notTested")}</p>
-            )}
-            {report.warnings.map((warning) => (
-              <p key={warning} className="mt-2 text-sm text-warn">
-                {warning}
-              </p>
-            ))}
-            <details className="mt-4 rounded-lg border border-line px-3 py-2">
-              <summary className="cursor-pointer text-sm font-medium text-ink">{t("environment.details")}</summary>
-              <div className="mt-3 space-y-3 text-sm leading-6 text-ink-soft">
-                <div>
-                  <p className="font-medium">{t("environment.processes")}</p>
-                  <p className="break-words">{report.proxies.join(" / ") || t("environment.noneDetected")}</p>
-                </div>
-                <div>
-                  <p className="font-medium">{t("environment.settings")}</p>
-                  {report.proxySettings.map((line) => (
-                    <p className="break-words font-mono text-xs" key={line}>
-                      {line}
-                    </p>
-                  ))}
-                </div>
-                <div>
-                  <p className="font-medium">{t("environment.startupItems")}</p>
-                  {report.startupItems.map((item) => (
-                    <p className="break-words font-mono text-xs" key={item.domain + item.label}>
-                      {item.label}:{" "}
-                      {t(
-                        item.disabled === true
-                          ? "environment.disabled"
-                          : item.disabled === false
-                            ? "environment.enabled"
-                            : "environment.unknown",
-                      )}
-                    </p>
-                  ))}
-                  <p className="mt-1 text-xs text-ink-muted">{t("environment.coverage")}</p>
-                </div>
-                <p className="break-words">
-                  {t("environment.variables")}: {report.environmentKeys.join(", ") || "—"}
-                </p>
-              </div>
-            </details>
-          </>
+          <EnvironmentDetails report={report} networkCheckedAt={networkCheckedAt} />
         ) : (
           <p className="mt-4 text-sm text-ink-muted">{t("environment.unknown")}</p>
         )}

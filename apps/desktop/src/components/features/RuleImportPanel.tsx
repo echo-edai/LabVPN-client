@@ -15,6 +15,7 @@ export function RuleImportPanel({
   savedProfile,
   onChange,
   onApply,
+  onSave,
   running,
   disabled,
 }: {
@@ -22,6 +23,7 @@ export function RuleImportPanel({
   savedProfile: ImportedRuleProfile | null;
   onChange: (profile: ImportedRuleProfile | null) => void;
   onApply: () => Promise<boolean>;
+  onSave: () => Promise<void>;
   running: boolean;
   disabled: boolean;
 }) {
@@ -89,6 +91,9 @@ export function RuleImportPanel({
         </div>
       ) : null}
       {hasDraft && !profile ? <p className="mb-2 text-xs text-ink-muted">{t("ruleImport.removalDraft")}</p> : null}
+      {hasDraft && <Button className="mb-3 mr-2" size="sm" disabled={locked} onClick={() => void onSave()}>
+        {t("merge.saveDraft")}
+      </Button>}
       {profile || savedProfile || hasDraft ? (
         <Button
           className="mb-3"
@@ -163,7 +168,7 @@ export function RuleImportPanel({
                     <li key={mapping.source} className="break-words">{mapping.source} → {outletLabel(mapping.outlet)}</li>
                   ))}
                 </ul>
-                {preview.samples.length ? <pre className="whitespace-pre-wrap break-all text-[11px] leading-5">{preview.samples.join("\n")}</pre> : null}
+                {preview.samples.length ? <pre className="whitespace-pre-wrap break-all text-[13px] leading-5">{preview.samples.join("\n")}</pre> : null}
               </div>
             </details>
           ) : null}

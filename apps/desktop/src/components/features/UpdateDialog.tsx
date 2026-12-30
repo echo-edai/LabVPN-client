@@ -61,20 +61,20 @@ export function UpdateDialog() {
           {t("update.dialogBody", { current: update.current, latest: update.latest })}
         </p>
         {published ? (
-          <p className="text-[11px] text-ink-muted">
+          <p className="text-[13px] text-ink-muted">
             {t("update.publishedAt", { date: published })}
             {update.prerelease ? ` · ${t("update.prerelease")}` : ""}
           </p>
         ) : null}
         {notes ? (
-          <pre className="scroll-slim max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-2.5 font-mono text-[10.5px] leading-4 text-ink-soft">
+          <pre className="scroll-slim max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-card p-2.5 font-mono text-[13px] leading-4 text-ink-soft">
             {notes}
           </pre>
         ) : null}
         <button
           type="button"
           onClick={() => void openPath(update.releaseUrl)}
-          className="inline-flex items-center gap-1 text-[11px] text-brand hover:underline"
+          className="inline-flex items-center gap-1 text-[13px] text-brand hover:underline"
         >
           <ExternalLink size={11} />
           {t("update.releasePage")}

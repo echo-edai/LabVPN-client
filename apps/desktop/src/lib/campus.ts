@@ -19,11 +19,11 @@ const PROTOCOLS: Record<School, CampusVpnProtocol[]> = {
   other: ["atrust", "easyconnect", "motionpro"],
 };
 
-export const PROTOCOL_LABELS: Record<CampusVpnProtocol, string> = {
-  easyconnect: "EasyConnect",
-  atrust: "aTrust",
-  motionpro: "MotionPro",
-};
+export const PROTOCOL_LABELS = {
+  easyconnect: "advanced.easyconnect",
+  atrust: "advanced.atrust",
+  motionpro: "advanced.motionpro",
+} as const;
 
 /** 内置探测目标都在复旦校内；同济与复旦出口同在 202.120.0.0/16，沿用会误判网络位置。 */
 const FUDAN_PROBE_HOSTS = ["10.134.140.1", "10.176.52.2", "202.120.224.26", "10.203.8.198"];

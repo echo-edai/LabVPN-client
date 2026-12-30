@@ -21,19 +21,19 @@ export function PageHeader({
   const lastSavedAt = useAppStore((state) => state.lastSavedAt);
 
   return (
-    <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+    <div className="mb-4 flex flex-wrap items-end justify-between gap-4">
       <div className="min-w-0">
         {eyebrow ? (
-          <div className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-brand">
+          <div className="mb-1 text-[13px] font-semibold uppercase tracking-[0.14em] text-brand">
             {eyebrow}
           </div>
         ) : null}
-        <h1 className="text-[22px] font-semibold tracking-tight text-ink">{title}</h1>
-        {subtitle ? <p className="mt-1 max-w-2xl text-[12.5px] leading-5 text-ink-muted">{subtitle}</p> : null}
+        <h1 className="text-[26px] font-semibold tracking-tight text-ink">{title}</h1>
+        {subtitle ? <p className="mt-1 max-w-2xl text-[13px] leading-5 text-ink-muted">{subtitle}</p> : null}
       </div>
       <div className="flex shrink-0 items-center gap-2.5">
         {showSaveState && (saving || lastSavedAt) ? (
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-2.5 py-1 text-[11px] text-ink-muted">
+          <span role="status" className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-2.5 py-1 text-[13px] text-ink-muted">
             {saving ? (
               <>
                 <Loader2 size={11} className="animate-spin text-brand" />

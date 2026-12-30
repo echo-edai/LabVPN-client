@@ -5,7 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-import { mockInvoke } from "@/lib/mock";
+import { mockListen, scene } from "@/lib/mockNodes";
 import type {
   AiExposureData,
   AnalyticsData,
@@ -30,6 +30,7 @@ import type {
   SecretUpdates,
   SshTestResult,
   SubscriptionInfo,
+  SubscriptionNodes,
   SystemInfo,
   UpdateInfo,
   ValidationIssue,
@@ -40,6 +41,8 @@ import type {
 
 /** 是否运行在 Tauri WebView 中。 */
 export const isTauri = typeof window !== "undefined" && typeof window.__TAURI_INTERNALS__ !== "undefined";
+
+export const previewTesting = !isTauri && scene === "testing";
 
 export class IpcError extends Error {
   code: string;
@@ -54,10 +57,11 @@ export class IpcError extends Error {
 }
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauri) {
-    return (await mockInvoke(command, args)) as T;
-  }
   try {
+    if (!isTauri) {
+      const { mockInvoke } = await import("./mock");
+      return await mockInvoke(command, args) as T;
+    }
     return await invoke<T>(command, args);
   } catch (error) {
     throw normalizeError(error);
@@ -111,6 +115,12 @@ export const api = {
   getAnalytics: (range: string) => call<AnalyticsData>("get_analytics", { range }),
   getAiExposure: (range: string) => call<AiExposureData>("get_ai_exposure", { range }),
   setAiDomains: (domains: string[]) => call<string[]>("set_ai_domains", { domains }),
+  repairPorts: () => call<OperationResult>("repair_ports"),
+  getSubscriptionNodes: () => call<SubscriptionNodes>("get_subscription_nodes"),
+  testSubscriptionNodes: (names?: string[]) =>
+    call<SubscriptionNodes>("test_subscription_nodes", names ? { names } : undefined),
+  cancelNodeTest: () => call<void>("cancel_node_test"),
+  selectNodeAuto: () => call<OperationResult>("select_node_auto"),
   getNodeCandidates: () => call<string[]>("get_node_candidates"),
   selectNode: (name: string) => call<OperationResult>("select_node", { name }),
   selectProxy: (group: string, name: string) => call<OperationResult>("select_proxy", { group, name }),
@@ -172,9 +182,9 @@ export const api = {
   skipUpdateVersion: (version: string) => call<ConfigEnvelope>("skip_update_version", { version }),
 };
 
-/** 订阅事件（浏览器预览下为空实现）。 */
+/** 订阅事件（预览与桌面使用相同的负载）。 */
 export function onEvent<T>(event: string, handler: (payload: T) => void): UnlistenFn {
-  if (!isTauri) return () => undefined;
+  if (!isTauri) return mockListen(event, handler);
   let unlisten: UnlistenFn | undefined;
   let disposed = false;
   void listen<T>(event, (incoming) => handler(incoming.payload)).then((fn) => {
@@ -183,7 +193,7 @@ export function onEvent<T>(event: string, handler: (payload: T) => void): Unlist
     } else {
       unlisten = fn;
     }
-  });
+  }).catch(() => undefined);
   return () => {
     disposed = true;
     unlisten?.();

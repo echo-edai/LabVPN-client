@@ -61,10 +61,13 @@
 
 .puppy-paper {
   background: var(--puppy-paper);
+  overflow: hidden;
+  isolation: isolate;
 }
 
 .puppy {
   display: block;
+  border-radius: inherit;
   aspect-ratio: 1;
   background: url("../assets/watermelon/states.webp") left center / 300% 100% no-repeat;
 }
@@ -101,33 +104,4 @@
 
 .puppy[data-pose="resting"] {
   background-position-x: right;
-}
-
-.puppy-power {
-  box-shadow:
-    inset 0 0 0 1px #70411616,
-    0 4px 0 #70411612;
-  transition: transform 160ms ease;
-}
-
-.puppy-power .puppy {
-  border-radius: 17%;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .puppy-power:enabled:hover {
-    transform: translateY(-2px) rotate(-2deg);
-  }
-  .puppy-power:enabled:active {
-    transform: translateY(1px) scale(0.98);
-  }
-  .puppy-power .puppy {
-    animation: ears-up 230ms ease-out;
-  }
-}
-
-@keyframes ears-up {
-  from {
-    transform: translateY(3px) scale(0.96);
-  }
 }

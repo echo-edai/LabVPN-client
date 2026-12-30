@@ -51,7 +51,7 @@ export function DiagnosticsPanel({ className }: { className?: string }) {
           }}
         />
         <Button
-          variant="primary"
+          variant="secondary"
           className="shrink-0"
           onClick={() => void run()}
           disabled={busy}
@@ -82,12 +82,12 @@ function Outcome({ outcome, connected }: { outcome: DiagnosticsResult; connected
     <div role="status" className="mt-3 rounded-xl border border-line bg-card px-3 py-2.5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 space-y-0.5">
-          <div className="truncate text-[12.5px] font-medium text-ink">{outcome.input}</div>
-          <div className="truncate font-mono text-[10.5px] text-ink-muted" title={rule}>
+          <div className="truncate text-[13px] font-medium text-ink">{outcome.input}</div>
+          <div className="truncate font-mono text-[13px] text-ink-muted" title={rule}>
             {rule}
           </div>
           {live && live.chain.length > 1 ? (
-            <div className="break-words text-[11px] text-ink-soft">{live.chain.join(" → ")}</div>
+            <div className="break-words text-[13px] text-ink-soft">{live.chain.join(" → ")}</div>
           ) : null}
         </div>
         <Badge tone={outboundTone(outbound)} className="shrink-0">
@@ -109,7 +109,7 @@ function Outcome({ outcome, connected }: { outcome: DiagnosticsResult; connected
         {live && agrees
           ? null
           : outcome.notes.map((note) => (
-              <div key={note} className="text-[10.5px] leading-4 text-ink-muted">
+              <div key={note} className="text-[13px] leading-4 text-ink-muted">
                 · {note}
               </div>
             ))}
@@ -128,7 +128,7 @@ const verdictStyle = {
 function Verdict({ tone, children }: { tone: keyof typeof verdictStyle; children: ReactNode }) {
   const { icon: Icon, color } = verdictStyle[tone];
   return (
-    <div className={cn("flex items-start gap-1.5 text-[11px] leading-4", color)}>
+    <div className={cn("flex items-start gap-1.5 text-[13px] leading-4", color)}>
       <Icon size={12} className="mt-0.5 shrink-0" />
       <span className="min-w-0 break-words">{children}</span>
     </div>

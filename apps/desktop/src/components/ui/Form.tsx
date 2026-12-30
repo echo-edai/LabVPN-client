@@ -1,5 +1,6 @@
 import { Eye, EyeOff } from "lucide-react";
 import {
+  type Ref,
   useId,
   useState,
   type InputHTMLAttributes,
@@ -34,7 +35,7 @@ export function Field({ label, hint, error, required, optional, optionalLabel, c
         </span>
       ) : null}
       {children}
-      {error ? <span className="mt-1 block text-[11.5px] text-err">{error}</span> : null}
+      {error ? <span className="mt-1 block text-[13px] text-err">{error}</span> : null}
       {!error && hint ? <span className="hint mt-1 block">{hint}</span> : null}
     </label>
   );
@@ -71,8 +72,8 @@ export function PasswordInput({ className, invalid, ...rest }: TextInputProps) {
   );
 }
 
-export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea className={cn("input min-h-24 resize-y font-mono text-[12px] leading-5", className)} {...rest} />;
+export function Textarea({ className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement> & { ref?: Ref<HTMLTextAreaElement> }) {
+  return <textarea className={cn("input min-h-24 resize-y font-mono text-[13px] leading-5", className)} {...rest} />;
 }
 
 export interface SelectOption {
@@ -86,7 +87,7 @@ export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
 
 export function Select({ options, className, ...rest }: SelectProps) {
   return (
-    <select className={cn("input appearance-none pr-8", className)} {...rest}>
+    <select className={cn("input pr-3", className)} {...rest}>
       {options.map((option) => (
         <option key={option.value} value={option.value} className="bg-[var(--bg-elev)] text-ink">
           {option.label}
@@ -177,12 +178,13 @@ export function Segmented<T extends string>({
         <button
           key={option.value}
           type="button"
+          aria-pressed={value === option.value}
           onClick={() => onChange(option.value)}
           className={cn(
             "rounded-[10px] font-medium transition-all",
-            size === "sm" ? "px-2.5 py-1 text-[11.5px]" : "px-3 py-1.5 text-xs",
+            size === "sm" ? "px-2.5 py-1 text-[13px]" : "px-3 py-1.5 text-xs",
             value === option.value
-              ? "border border-line bg-[var(--bg-elev)] text-ink shadow-sm"
+              ? "border border-line-strong bg-brand-soft text-ink shadow-sm"
               : "border border-transparent text-ink-muted hover:text-ink",
           )}
         >

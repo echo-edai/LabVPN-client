@@ -1,78 +1,94 @@
-import { useEffect, useRef } from "react";
-import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-
-import { AppShell } from "@/components/layout/AppShell";
+import { lazy, Suspense, useEffect, useRef } from "react";
+import { Navigate, Outlet, useLocation, useMatch, useNavigate, type RouteObject } from "react-router-dom";
+import { PageBoundary } from "@/components/layout/PageBoundary";
 import { VpnAuthDialog } from "@/components/features/VpnAuthDialog";
+import { ServicePrompt } from "@/components/features/ServicePrompt";
+import { TechnicalDetails } from "@/components/features/TechnicalDetails";
 import { Logo } from "@/components/layout/Logo";
-import { Spinner } from "@/components/ui";
+import { Button, Spinner, ToastHost } from "@/components/ui";
 import { EVENTS, ROUTES } from "@/lib/constants";
-import { onEvent } from "@/lib/ipc";
+import { onEvent, previewTesting } from "@/lib/ipc";
 import { isSetupComplete } from "@/lib/setup";
-import { Analytics } from "@/pages/Analytics";
-import { Dashboard } from "@/pages/Dashboard";
-import { Logs } from "@/pages/Logs";
-import { Merge } from "@/pages/Merge";
-import { Settings } from "@/pages/Settings";
-import { SetupCampusVpn } from "@/pages/SetupCampusVpn";
-import { SetupSsh } from "@/pages/SetupSsh";
-import { SetupSubscription } from "@/pages/SetupSubscription";
 import { useAppStore } from "@/stores/app";
+import { listenForNodes, useNodes } from "@/stores/nodes";
 
-function SplashScreen() {
-  const t = useAppStore((state) => state.t);
-  return (
-    <div className="flex h-full w-full flex-col items-center justify-center gap-4">
-      <Logo size={76} />
-      <div className="text-[15px] font-semibold tracking-tight text-ink">LabVPN</div>
-      <Spinner size={18} />
-      <div className="text-[11.5px] text-ink-muted">{t("common.splashLoading")}</div>
-    </div>
-  );
-}
+const pages = {
+  dashboard: lazy(() => import("./pages/Dashboard").then((m) => ({ default: m.Dashboard }))),
+  setupSubscription: lazy(() => import("./pages/SetupSubscription").then((m) => ({ default: m.SetupSubscription }))),
+  setupCampus: lazy(() => import("./pages/SetupCampusVpn").then((m) => ({ default: m.SetupCampusVpn }))),
+  settings: lazy(() => import("./pages/Settings").then((m) => ({ default: m.Settings }))),
+  analytics: lazy(() => import("./pages/Analytics").then((m) => ({ default: m.Analytics }))),
+  setupSsh: lazy(() => import("./pages/SetupSsh").then((m) => ({ default: m.SetupSsh }))),
+  merge: lazy(() => import("./pages/Merge").then((m) => ({ default: m.Merge }))),
+  logs: lazy(() => import("./pages/Logs").then((m) => ({ default: m.Logs }))),
+};
+const Wizard = lazy(() => import("./pages/Wizard"));
+const AppShell = lazy(() => import("./components/layout/AppShell").then((m) => ({ default: m.AppShell })));
 
 export function App() {
-  const init = useAppStore((state) => state.init);
-  const ready = useAppStore((state) => state.ready);
-  const loading = useAppStore((state) => state.loading);
-  const config = useAppStore((state) => state.config);
+  const init = useAppStore((s) => s.init);
+  const config = useAppStore((s) => s.config);
+  const ready = useAppStore((s) => s.ready && !s.loading);
+  const engine = useAppStore((s) => s.engine);
+  const t = useAppStore((s) => s.t);
+  const language = useAppStore((s) => s.language);
+  const initError = useAppStore((s) => s.initError);
   const navigate = useNavigate();
-  const location = useLocation();
-  const initialRedirected = useRef(false);
+  const { pathname } = useLocation();
+  const wizard = useMatch(ROUTES.wizard);
+  const first = useRef(true);
+  const sub = config?.subscription;
 
   useEffect(() => {
+    const stop = listenForNodes();
     void init();
+    return stop;
   }, [init]);
-
   useEffect(() => onEvent(EVENTS.navigateSettings, () => navigate(ROUTES.settings)), [navigate]);
+  useEffect(() => { document.documentElement.lang = language; }, [language]);
+  useEffect(() => {
+    if (!config || !ready || !first.current) return;
+    first.current = false;
+    if (previewTesting && pathname === ROUTES.dashboard) {
+      navigate(ROUTES.setupSubscription, { replace: true });
+    } else if (!engine?.running && !isSetupComplete(config) && pathname === ROUTES.dashboard) {
+      navigate(ROUTES.wizard, { replace: true });
+    }
+  }, [config, ready, pathname, navigate, engine?.running]);
 
   useEffect(() => {
-    if (!ready || !config || initialRedirected.current) return;
-    initialRedirected.current = true;
-    if (!isSetupComplete(config) && location.pathname === ROUTES.dashboard) {
-      navigate(ROUTES.setupSubscription, { replace: true });
-    }
-  }, [ready, config, location.pathname, navigate]);
+    const current = useAppStore.getState().config;
+    if (current && ready) void useNodes.getState().sync(current, Boolean(engine?.running && sub?.enabled));
+  }, [ready, sub?.activeId, sub?.url, sub?.lastUpdated, sub?.enabled, engine?.running, engine?.startedAt]);
 
+  const splash = <div role="status" className="grid h-full place-content-center justify-items-center gap-4">
+    <Logo size={72} />
+    {initError ? <>
+      <h1 className="text-xl font-semibold">{t("toast.initFailed")}</h1>
+      <p>{t("issue.initHint")}</p><Button variant="primary" onClick={() => void init()}>{t("common.again")}</Button>
+      <TechnicalDetails raw={initError} />
+    </> : <><Spinner size={20} />{t("common.splashLoading")}</>}
+  </div>;
   return (
     <>
       <VpnAuthDialog />
-      {loading || !ready ? (
-        <SplashScreen />
-      ) : (
-        <AppShell>
-          <Routes>
-            <Route path={ROUTES.dashboard} element={<Dashboard />} />
-            <Route path={ROUTES.analytics} element={<Analytics />} />
-            <Route path={ROUTES.setupSubscription} element={<SetupSubscription />} />
-            <Route path={ROUTES.setupCampus} element={<SetupCampusVpn />} />
-            <Route path={ROUTES.setupSsh} element={<SetupSsh />} />
-            <Route path={ROUTES.merge} element={<Merge />} />
-            <Route path={ROUTES.logs} element={<Logs />} />
-            <Route path={ROUTES.settings} element={<Settings />} />
-            <Route path="*" element={<Navigate to={ROUTES.dashboard} replace />} />
-          </Routes>
-        </AppShell>
-      )}
+      <ServicePrompt />
+      <ToastHost />
+      {!ready || !config ? splash : <Suspense fallback={splash}>
+        {wizard ? <Outlet /> : <AppShell><Suspense fallback={splash}><Outlet /></Suspense></AppShell>}
+      </Suspense>}
     </>
   );
 }
+
+// 由路由处理单页加载或渲染失败，保留其余页面和导航。
+export const appRoutes: RouteObject[] = [{
+  element: <App />, errorElement: <PageBoundary />,
+  children: [
+    { path: ROUTES.wizard, element: <Wizard />, errorElement: <PageBoundary /> },
+    ...Object.entries(pages).map(([key, Page]) => ({
+      path: ROUTES[key as keyof typeof pages], element: <Page />, errorElement: <PageBoundary />,
+    })),
+    { path: "*", element: <Navigate to={ROUTES.dashboard} replace /> },
+  ],
+}];

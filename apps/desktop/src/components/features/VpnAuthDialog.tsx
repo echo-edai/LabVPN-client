@@ -65,6 +65,7 @@ export function VpnAuthDialog() {
     }
     if (sending) return;
     setSending(true);
+    setCode("");
     setErrorMsg(null);
     try {
       await api.answerVpnAuth(active.id, value);
@@ -77,7 +78,7 @@ export function VpnAuthDialog() {
         clearModal();
         return;
       }
-      setErrorMsg(err instanceof IpcError ? err.message : String(err));
+      setErrorMsg(t("setupCampus.authRetry"));
       setSending(false);
     }
   };
@@ -124,7 +125,7 @@ export function VpnAuthDialog() {
               onChange={(event) => setCode(event.target.value)}
               autoComplete={prompt.kind === "device" ? "off" : "one-time-code"}
               inputMode={prompt.kind === "radius" || prompt.kind === "device" ? "text" : "numeric"}
-              placeholder={prompt.kind === "device" ? "1" : undefined}
+              placeholder={prompt.kind === "device" ? t("setupCampus.deviceExample") : undefined}
               maxLength={128}
               required
               invalid={Boolean(errorMsg)}
@@ -135,7 +136,7 @@ export function VpnAuthDialog() {
             <Button type="button" variant="secondary" onClick={() => void answer(null)}>
               {t("common.cancel")}
             </Button>
-            <Button type="submit" loading={sending} disabled={!code.trim()}>
+            <Button type="submit" variant="primary" loading={sending} disabled={!code.trim()}>
               {t("setupCampus.authSubmit")}
             </Button>
           </div>

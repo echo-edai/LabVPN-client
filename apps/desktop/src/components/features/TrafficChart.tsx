@@ -41,7 +41,7 @@ export function TrafficChart() {
         subtitle={t("dashboard.trafficHint")}
         icon={<Activity size={15} />}
         actions={
-          <div className="flex items-center gap-3 text-[11.5px]">
+          <div className="flex items-center gap-3 text-[13px]">
             <span className="inline-flex items-center gap-1 text-[var(--accent)]">
               <ArrowDown size={12} />
               {formatSpeed(current?.down ?? 0)}
@@ -62,7 +62,7 @@ export function TrafficChart() {
             {t("status.disconnected")}
           </div>
         ) : traffic.length < 2 ? (
-          <div className="flex h-[120px] items-center justify-center text-[11.5px] text-ink-muted">
+          <div className="flex h-[120px] items-center justify-center text-[13px] text-ink-muted">
             {running ? t("dashboard.trafficWaiting") : t("status.disconnected")}
           </div>
         ) : (
@@ -90,10 +90,10 @@ export function TrafficChart() {
           </svg>
         )}
       </div>
-      <div className="mt-2 flex items-center justify-between font-mono text-[10px] text-ink-muted">
-        <span>{running ? "live" : "paused"}</span>
+      <div className="mt-2 flex items-center justify-between font-mono text-[13px] text-ink-muted">
+        <span>{t(running ? "chart.live" : "chart.paused")}</span>
         <span>
-          ↓ {formatBytes(last?.downTotal ?? 0)} total · ↑ {formatBytes(last?.upTotal ?? 0)}
+          {t("chart.total", { down: formatBytes(last?.downTotal ?? 0), up: formatBytes(last?.upTotal ?? 0) })}
         </span>
       </div>
     </Card>

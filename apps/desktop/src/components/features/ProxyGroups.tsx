@@ -37,7 +37,7 @@ export function ProxyGroups({ limit }: { limit?: number }) {
         subtitle={t("dashboard.proxyGroupsCount", { count: usable.length })}
         icon={<Network size={15} />}
         actions={
-          <Button size="sm" variant="ghost" icon={<Zap size={12} />} disabled={Boolean(busy)} loading={testing} onClick={() => void testDelay()}>
+          <Button size="sm" variant="ghost" icon={<Zap size={12} />} disabled={!running || Boolean(busy)} loading={testing} onClick={() => void testDelay()}>
             {t("common.test")}
           </Button>
         }
@@ -56,16 +56,16 @@ export function ProxyGroups({ limit }: { limit?: number }) {
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <span className="truncate text-[12.5px] font-medium text-ink">{group.name}</span>
-                    <Badge tone="muted" className="!px-1.5 !py-0 !text-[9.5px]">
+                    <span className="truncate text-[13px] font-medium text-ink">{group.name}</span>
+                    <Badge tone="muted" className="!px-1.5 !py-0 !text-[13px]">
                       {group.kind}
                     </Badge>
                   </div>
-                  <div className="mt-0.5 truncate text-[11px] text-ink-muted">
+                  <div className="mt-0.5 truncate text-[13px] text-ink-muted">
                     {hint ?? group.now ?? "—"}
                   </div>
                   {campus ? (
-                    <div className="mt-0.5 truncate text-[10.5px] text-ink-muted">
+                    <div className="mt-0.5 truncate text-[13px] text-ink-muted">
                       {t("proxyGroup.currentOutlet", { name: group.now ?? "—" })}
                     </div>
                   ) : null}
@@ -73,8 +73,8 @@ export function ProxyGroups({ limit }: { limit?: number }) {
                 {campus ? (
                   <Badge tone="ok" className="shrink-0">{t("proxyGroup.autoBadge")}</Badge>
                 ) : group.kind === "Selector" ? (
-                  <select
-                    className="input h-8 w-[190px] shrink-0 !py-0 text-[11.5px]"
+                  <select aria-label={group.name}
+                    className="input h-8 w-[190px] shrink-0 !py-0 text-[13px]"
                     value={group.now ?? ""}
                     onChange={(event) => void selectProxy(group.name, event.target.value)}
                   >
@@ -85,8 +85,8 @@ export function ProxyGroups({ limit }: { limit?: number }) {
                     ))}
                   </select>
                 ) : (
-                  <span className="shrink-0 font-mono text-[11px] text-[var(--ok)]">
-                    {group.delay ? `${group.delay} ms` : "—"}
+                  <span className="shrink-0 font-mono text-[13px] text-[var(--ok)]">
+                    {group.delay ? t("format.delay", { ms: group.delay }) : "—"}
                   </span>
                 )}
               </div>

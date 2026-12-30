@@ -1,0 +1,29 @@
+import { schoolOf } from "./campus";
+import type { AppConfig, CampusStatus, VpnStatus } from "./types";
+import { campusFailure } from "./problems";
+
+export function campusRows(config: AppConfig, vpn: VpnStatus | null, tongji: VpnStatus | null,
+  campus: CampusStatus | null, running: boolean) {
+  const primary = config.campusVpn;
+  if (!primary.enabled) return [];
+  const name = schoolOf(primary.server);
+  const first = name === "fudan" ? "setupCampus.schoolFudan" : name === "tongji" ? "setupCampus.schoolTongji" : "home.campus";
+  const schools = [{ name: first, status: vpn, direct: campus?.onCampus && primary.skipWhenOnCampus },
+    { name: "setupCampus.schoolTongji", status: tongji, direct: false }] as const;
+  return schools.slice(0, config.tongjiVpn.enabled ? 2 : 1).map(({ name, status, direct }, i) => {
+    const failure = running ? campusFailure(status, i === 1) : null;
+    const active = status?.state === "running" || status?.state === "reusing";
+    const text = failure ? "status.error" : direct ? "campus.on" : !running ? "campus.stopped"
+      : active ? "campus.working" : status?.state === "starting" ? "campus.wait" : "campus.unverified";
+    return { name, text, failure, good: Boolean(!failure && (direct || (active && running))) } as const;
+  });
+}
+
+export function hasSubscription(config: AppConfig) {
+  const sub = config.subscription;
+  return Boolean(sub.enabled && (sub.url?.trim() || sub.proxyCount));
+}
+
+export function hasAccess(config: AppConfig) {
+  return hasSubscription(config) || config.campusVpn.enabled || Boolean(config.sshProxy.enabled && config.sshProxy.host);
+}
