@@ -8,10 +8,10 @@
 |---|---|
 | 一套代码跑三平台 | Tauri 2（Rust + WebView）+ 跨平台 sidecar（mihomo / fdu-connect） |
 | 分流能力对齐 Clash | 一切流量交给 mihomo 规则引擎，不自己写转发逻辑 |
-| 校内免 VPN | 多信号校园网检测 + 代理组热切换（不重启核心） |
-| 可扩展 | 纯逻辑核心库、数据驱动规则、平台 trait、helper 协议化 |
-| 安全 | 最小特权；TUN 才提权；密钥系统钥匙串/本机加密 |
-| 好看 | 统一设计系统 + 深浅色 + 动效，前端零业务逻辑 |
+| 校内免 VPN | 多信号校园网检测，按需切换代理组或重建核心 |
+| 可扩展 | 纯逻辑核心库、数据驱动规则、平台模块、helper 协议 |
+| 安全 | TUN 核心由提权 helper 运行，凭据在本机加密保存 |
+| 好看 | 统一设计变量、深浅色、动效和西瓜大王插画 |
 
 ## 2. 总体架构
 
@@ -20,13 +20,13 @@
 │                                                                                   │
 │  React 渲染层 (Vite)                    Rust 应用层 (src-tauri)                     │
 │  ┌───────────────┐   Tauri IPC   ┌───────────────────────────────────────────┐    │
-│  │ pages/ 向导 3+1 │ ───────────> │ commands/  (薄命令层)                      │    │
+│  │ pages/ 三步向导 │ ───────────> │ commands/  (薄命令层)                      │    │
 │  │ stores (Zustand)│ <─────────── │ services/  配置编排 / 引擎 / VPN / 订阅 /  │    │
 │  │ components/ UI  │   事件/状态   │            检测 / SSH / 系统代理 / 日志    │    │
 │  └───────────────┘               └───────┬───────────────┬───────────────────┘    │
 │                                          │               │                        │
 │                                  ┌───────▼──────┐ ┌──────▼─────────┐              │
-│                                  │ labvpn-core  │ │ platform trait │              │
+│                                  │ labvpn-core  │ │   platform/    │              │
 │                                  │ 纯逻辑库      │ │ (mac/win/linux)│              │
 │                                  └──────────────┘ └──────┬─────────┘              │
 └──────────────────────────────────────────────────────────┼────────────────────────┘
@@ -34,22 +34,22 @@
           ┌─────────▼─────────┐  ┌──────────▼──────┐  ┌──▼──────────────┐
           │ mihomo（核心）     │  │ fdu-connect     │  │ labvpn-helper   │
           │ TUN / 混合代理端口 │  │ 校内 VPN(SOCKS) │  │ (root/admin)    │
-          │ REST 控制 API     │  │ 11080           │  │ 托管 mihomo+TUN │
+          │ REST 控制 API     │  │ 默认 11080      │  │ 托管 mihomo+TUN │
           └─────────┬─────────┘  └──────────┬──────┘  └─────────────────┘
                     │                       │
-                    └──────── 10/8 → FDU ───┘
+                    └────── 校内规则 → 对应学校 ───┘
                              其余 → 订阅节点 / 直连 / SSH
 ```
 
 **职责边界**
 
 - mihomo：唯一流量入口与规则决策者（TUN 或系统代理），提供 REST API（代理组、延迟、流量、连接）。
-- fdu-connect：只暴露 SOCKS5（默认 `127.0.0.1:11080`），由 mihomo 作为 `socks5` outbound 使用；自身不做全局路由。
+- fdu-connect 提供校内 SOCKS5 出口（主校默认 `127.0.0.1:11080`），由 mihomo 作为 `socks5` outbound 使用。托管时还可配置一条校内端口转发。
 - labvpn-helper：只在 TUN 模式使用，root 身份启动并守护 mihomo；不做任何业务决策。
 - Rust 应用层：配置真相源、生成 mihomo 配置、编排生命周期、系统集成。
-- React：只渲染与交互，不拼配置。
+- React 负责渲染、表单交互、报错翻译和节点筛选。mihomo 配置由 Rust 生成。
 
-混合代理端口是固定入口，可同时接受 HTTP 和 SOCKS5。内部控制端口冲突时可以自动避让。校内 SOCKS5 是独立出站端口，即使因处于校内暂未连接，也不会分配给控制接口。托管模式不接管已有监听器。复用模式先连接配置的回环地址，再做无认证 SOCKS5 握手，也支持监听所有地址的外部服务。连接被拒绝，或连接超时且回环端口可以绑定时，才提示没有程序监听。握手结果不用于推断进程归属或远端可达性。
+混合代理端口（默认 `7897`）同时接受 HTTP 和 SOCKS5。被占用时首页提示原因，点「一键修复」换号并连接。内部控制端口冲突时可以自动避让。校内 SOCKS5 是独立出站端口，即使因处于校内暂未连接，也不会分配给控制接口。托管端口被占用时自动换号并保存。复用模式先连接配置的回环地址，再做无认证 SOCKS5 握手，也支持监听所有地址的外部服务。连接被拒绝，或连接超时且回环端口可以绑定时，才提示没有程序监听。握手结果不用于推断进程归属或远端可达性。
 
 可选的单条校内端口转发由托管的 fdu-connect 提供，不是 `school` SOCKS5 出站的前置条件。LabVPN 校验回环监听地址、IPv4 目标和端口隔离，按 TCP/UDP 检查绑定后才登录。`[[port_forwarding]]` 位于 TOML 末尾，避免将根级的 DNS 和域名配置读入转发表。托管启动检查 SOCKS5 和转发监听，登录测试只使用临时 SOCKS5。
 
@@ -58,13 +58,13 @@
 | 模式 | 谁运行 mihomo | 权限 | 能力 | 默认 |
 |---|---|---|---|---|
 | **系统代理模式**（user） | GUI 子进程 | 用户态 | HTTP/SOCKS 代理生效；非代理应用（裸 TCP/IP）不接管 | 回退 |
-| **TUN 模式**（helper） | helper 子进程 | root/admin | 全流量接管：`10.0.0.0/8`、任意 TCP/UDP、SSH | 首选（一次提权） |
+| **TUN 模式**（helper） | helper 子进程 | root/admin | 按系统路由接管流量，包括直接访问校内 IP 的 SSH 连接 | 首选 |
 
-- macOS 和 Linux 可一次安装由 launchd 或 systemd 托管的 helper。Windows 通过 UAC 按需启动，断开后退出。直接重新连接时可保留响应正常的 helper。
-- helper 不可用或用户拒绝提权 → 自动降级系统代理，并在 UI 明确提示"当前模式下裸 IP 流量不走分流"。
-- 模式切换不丢配置：同一份 `mihomo.yaml`，TUN 相关字段由生成器按模式裁剪。
+- macOS 和 Linux 一次安装由 launchd 或 systemd 托管的 helper。断开后服务常驻，核心停止。Windows 通过 UAC 按需启动 helper，断开后退出，再连接 TUN 会再次弹 UAC。点「重新连接」可复用仍有响应的 helper，不再弹 UAC。LabVPN 自己的授权说明窗口首次确认后不再显示。
+- Windows 拒绝 UAC 或启动 helper 失败时，连接可回退到系统代理模式。首页提示「没能让所有软件使用 LabVPN，目前只有浏览器等软件可用」。是否接管系统代理由 `engine.systemProxy` 决定。
+- 两种模式共用一份应用配置。生成器根据实际模式决定是否生成 TUN 配置。
 
-离线测速使用独立的用户态 mihomo，工作目录为 `node-test/`。它没有代理入口，不申请提权，也不改系统代理。详见 §6.2。
+未连接时测速会临时启动独立的用户态 mihomo，工作目录为 `node-test/`。它只测延迟，不测带宽。不开代理入口，不申请提权，不改系统网络。测完或取消后关闭。详见 §6.2。
 
 ## 4. 数据流
 
@@ -72,9 +72,11 @@
 
 ```
 用户编辑(前端表单)
-  → invoke("save_config", AppConfig)            # 校验 + 持久化（secrets 另存）
-  → AppState::save_config_with_secrets()
-  → services::orchestrator::apply_config()      # 已连接时执行
+  → invoke("save_config", { config, secrets })  # 配置和凭据分别保存
+  → AppState::save_config_with_secrets() → save_config()
+  → config://changed                         # 界面调用 get_config 读回配置
+已连接时点「应用更改」
+  → services::orchestrator::apply_config()
        1. 停止测速，恢复系统代理，停止运行中的核心
        2. 比较两校登录参数，核验本地握手，按需登录
        3. rules::build() + generator::generate()  # 生成分流规则和 YAML
@@ -86,8 +88,9 @@
 
 ```
 应用 → TUN(mihomo) → 规则匹配
-  ├─ 10.0.0.0/8 / *.fudan.edu.cn → 🎓 校内 → 校内 VPN(socks5 11080) → 校园内网
-  ├─ SSH 绑定域名/CIDR          → 🐧 SSH   → ssh outbound（公网服务器）
+  ├─ 复旦校内地址 → 🎓 校内 → 🏫 校内 VPN（SOCKS5，默认 11080）
+  ├─ 双校的同济地址 → 🎓 同济 → 🏫 同济 VPN
+  ├─ SSH 绑定域名/CIDR          → 🐧 SSH 转发 → ssh outbound（公网服务器）
   ├─ CN 域名/IP                 → DIRECT
   ├─ 广告域名                    → REJECT
   └─ 其他                       → 🚀 代理 → proxy-provider(订阅) → 机场
@@ -95,29 +98,28 @@
 
 ### 4.3 流量路径（校内）
 
-校园网检测命中且启用「校内自动跳过 VPN」→ 不启动 fdu-connect → `🎓 校内` 组切到 `DIRECT` → 校内流量走本地网络，其余规则不变。离校时先热切换校内组，再恢复 VPN 连接，后台登录期间不会沿用旧的直连选择。
+校园网检测命中且启用「在学校里自动不走 VPN」时，`🎓 校内` 组切到 `DIRECT`，跳过对应的 fdu-connect。双校时只跳过复旦，同济保持连接。离校后先恢复校内 VPN，再切换出口。校内端口变更或需要加载网关下发的新规则时会重建核心。
 
 ### 4.4 校园网检测
 
-`labvpn-core/src/probe.rs` + `apps/desktop/src-tauri/src/services/campus.rs`
+`labvpn-core/src/probe/mod.rs` + `apps/desktop/src-tauri/src/services/campus.rs`
 
 信号（投票 + 置信度）：
 
 | 信号 | 说明 | 权重 |
 |---|---|---|
-| 内网 TCP 探针 | 绑定物理网卡直连 `10.176.52.2:443`、`202.120.224.26:53(UDP)`、`10.203.8.198:443` | 高 |
-| 本地 IP 段 | 物理网卡地址命中 `10.188.0.0/16`、`202.120.0.0/16`、`2001:da8:8001::/48` | 高 |
-| Wi-Fi SSID | `fduwireless*`、`FudanUniversity`、`eduroam`（尽力而为） | 中 |
-| 默认路由特征 | 网关/接口提示（辅助诊断） | 低 |
+| 复旦内网探测 | Ping `10.134.140.1`、TCP `10.176.52.2:443` 和 `10.203.8.198:443`、UDP 和 TCP `202.120.224.26:53` | 50–100 |
+| 本地 IP 段 | 物理网卡地址命中 `10.188.0.0/16`、`202.120.0.0/16`、`2001:da8:8001::/48` | 80 |
+| Wi-Fi SSID | 名称中包含 `fdu` 或 `fudan`，忽略大小写 | 命中 70，未命中 20 |
 
-关键实现：**探针绑定物理接口**，不把 `utun` 等虚拟默认网卡当作校园网网卡。未成功绑定的探针即使可达，也只显示为诊断信息，不计入校内评分：
+探测优先绑定物理接口，排除 `utun` 等虚拟网卡。有效 Ping 成功时置信度为 100%。校内 IP、复旦 SSID 或权重至少为 90 的探测命中时，置信度至少为 90%。否则，命中权重占比达到 50% 才判为校内。
 
 - macOS：`setsockopt(IPPROTO_IP, IP_BOUND_IF, ifindex)`（免提权）
-- Windows：当前探针未实现绑卡，自动判定依赖本地 IP 段和 Wi-Fi SSID，可手动覆盖。
+- Windows 未实现绑卡。未检测到活动 TUN 时，可用默认路径的探测结果。有活动 TUN 时，未绑卡的探测只用于诊断。
 - Linux：尝试按接口索引绑定；平台或权限不允许时仅使用 IP 段/SSID 信号。
 
-结果结构：`CampusStatus { on_campus, confidence, signals[], checked_at, manual_override }`。
-状态机每 60s 或网络变更（接口 up/down、默认路由变化）时重检；`manual_override` 优先。
+结果结构为 `CampusStatus { on_campus, confidence, signals, checked_at, interface, manual_override }`。
+启用「校园网自动检测」时，后台每隔 60 秒重检。也可在「校园网 → 高级选项 → 校园网检测」点「重新检测」。`manual_override` 优先。
 
 ### 4.5 校内 VPN 默认路由（fdu-connect `proxy_all`）
 
@@ -125,7 +127,7 @@ fdu-connect 的 SOCKS 出口默认按“RVPN 域名/网段规则”决定走隧�
 （典型是解析到公网 CDN 的域名，如旦挞的 `static.fduhole.com`）会被它判为直连。该连接随后又被
 mihomo TUN 抓回，并按 `nameserver-policy` 用校内 DNS 解析（离校不可达），最终请求反复失败。
 
-因此 LabVPN 生成的 `config.toml` 默认写入 **`proxy_all = true`**（「校内 VPN → 高级 → 校园 VPN 默认路由」可关闭）：
+在 LabVPN 管理的 EasyConnect 模式下，生成的 `config.toml` 默认写入 **`proxy_all = true`**。可在「校园网 → 高级选项」关闭「校园 VPN 默认路由」。
 
 - 凡交给 `🏫 校内 VPN` 的流量一律由 RVPN 隧道承载，不再出现“VPN 内部再直连”的半程路由；
 - 与 mihomo 分流不冲突：进入 fdu-connect 的流量本来就只来自 `10/8`、复旦域名与“额外走校内的域名”规则。
@@ -161,13 +163,13 @@ RVPN 的 TCP 握手在 fdu-connect 的用户态 gVisor 栈中完成，路径短�
 同济面向师生的 VPN 是 Array Networks 的 SSL VPN，官方客户端叫 MotionPro。协议在 fdu-connect 补丁的 `client/motionpro` 中实现，隧道建立后与其他协议共用用户态网络栈和 SOCKS5 出口。同济的 aTrust 网关只接受另外开通的账号，仅作备用。
 
 1. **密码只发给证书匹配的网关。** 部分境外 DNS 给出的地址没有登录页，证书也不匹配；这时改连内置的已知地址，证书仍按域名校验。
-2. **标准输入一直保持打开。** 主程序关闭它（断开、退出、崩溃或被强制结束）时，fdu-connect 先在网关注销会话再退出，不占用账号的在线名额。
+2. **标准输入一直保持打开。** 正常断开或退出时，主程序关闭输入管道，通知 MotionPro 注销会话。最多等 3 秒，超时就结束进程。
 3. **短暂断网由 fdu-connect 恢复**：用原会话重建隧道，不重新提交密码。
 4. **结束原因**：登录失败输出 `VPN client setup error:`，会话被网关结束输出 `VPN session ended:`。`services/vpn_ending.rs` 据此给出说明，并判断能否自动重试。密码被拒绝或在别处登录而下线时，`SignInHold` 记住这组账号密码，自动流程不再提交，直到用户主动连接或修改密码。
-5. **掉线立即生效**：连接程序退出会唤醒监控任务，不等 15 秒一次的检查；校内分组随即改为直连，重新连接后恢复。
+5. **掉线立即通知**。连接程序退出会唤醒监控任务，不等 15 秒一次的检查。单校模式将校内组切到直连。双校模式只把失效学校的出口切到 `REJECT`，恢复后切回。
 6. 网关下发全量路由时，主程序只从中提取学校域名和私网网段。同济另有一条内置的 `100.64.128.0/17` 规则，优先于 LAN 直连。见 [RULES §3.1](RULES.md#31-按学校调整的校内规则)。
 
-VPN 监控、代理核心看门狗与用户操作共用一把连接锁。两个后台检查的间隔相同，因此会等对方做完，最多 5 秒；锁被更长的操作占用时跳过本轮。
+VPN 监控、代理核心看门狗与用户操作共用一把连接锁。两个后台任务各自每隔 15 秒检查一次，最多等锁 5 秒，超时跳过本轮。
 
 ### 4.9 双校连接
 
@@ -175,50 +177,56 @@ VPN 监控、代理核心看门狗与用户操作共用一把连接锁。两个�
 
 桌面进程为每校持有一个 `VpnManager`。托管模式的 PID 和临时配置分别写入 `vpn/` 和 `vpn/tongji/`。连接事务由同一把锁串行编排，先保留或启动复旦连接，再准备同济连接。退出、取消和失败回滚覆盖两个管理器。一个 mihomo 进程负责全部分流，TUN 与系统代理各只有一个管理者，helper 协议和权限不变。
 
-两校的状态事件分别为 `vpn://status` 和 `vpn://tongji`。托管退出立即通知监控，复用模式每 15 秒检查一次本机 SOCKS5 握手。失效时将对应组切到 `REJECT`，恢复连接后切回本校。复旦校内跳过使用 `DIRECT`，不会停用同济。aTrust 和 MotionPro 只检查本机握手，连续 3 次失败时复查并按需重启托管进程，30 分钟内最多 3 次。托管登录被拒绝时保留人工处理流程，避免反复提交密码。
+两校的状态事件分别为 `vpn://status` 和 `vpn://tongji`。托管退出立即通知监控。双校复用模式每轮只检查本机 SOCKS5 握手，不重启外部服务。失效时将对应组切到 `REJECT`，恢复连接后切回本校。复旦校内跳过使用 `DIRECT`，不会停用同济。
+
+托管的 aTrust 和 MotionPro 最短每 15 秒检查一次本机 SOCKS5 握手。EasyConnect 最短每 60 秒做一次隧道 TCP 探测，主探测失败时可用校内 DNS 复核。连续 3 次失败后，EasyConnect 自动重启 fdu-connect。aTrust 和 MotionPro 再握手一次，仍无响应才重启。每校 30 分钟内最多尝试恢复 3 次。托管登录被拒绝时保留人工处理流程，避免反复提交密码。
 
 ## 5. 配置模型（`labvpn-core/src/config.rs`）
 
 ```rust
 AppConfig {
   version: u32,
-  subscription: SubscriptionConfig { url?, name, update_interval_hours, user_agent, use_remote_provider },
-  campus_vpn: CampusVpnConfig { enabled, username, password_ref, server, port, totp_secret_ref?,
-                                socks_port, binary_path?, auto_detect, skip_when_on_campus,
-                                probe_targets[], campus_cidrs[], extra_vpn_args[] },
-  ssh_proxy: SshProxyConfig { enabled, host, port, username, auth: Password{ref}|Key{path, passphrase_ref},
-                              routes: Vec<SshRoute{ kind: Domain|Cidr, value }> },
-  routing: RoutingConfig { mode: Smart|Minimal|Strict|Global|Direct, custom_rules: Vec<String>,
-                           adblock: bool, dns: DnsConfig, group_overrides },
-  engine: EngineConfig { mixed_port, controller_port, controller_secret_ref, tun: bool, stack, mtu,
-                        allow_lan, ipv6, system_proxy: bool, auto_start: bool, log_level },
-  ui: UiConfig { theme, language, tray, auto_launch },
+  subscription: SubscriptionConfig { url, name, active_id, profiles, update_interval_hours, user_agent, use_remote_provider, fetch_mode, .. },
+  campus_vpn: CampusVpnConfig { enabled, managed, protocol, username, password_ref, server, port, totp_secret_ref,
+                                socks_port, binary_path, auto_detect_campus, skip_when_on_campus,
+                                probe_targets, campus_cidrs, extra_args, port_forwarding, .. },
+  tongji_vpn: TongjiVpnConfig,
+  ssh_proxy: SshProxyConfig { enabled, host, port, username, auth: Password | PrivateKey, password_ref,
+                              private_key_path, private_key_passphrase_ref, routes: Vec<SshRoute>, .. },
+  node_selection: NodeSelectionConfig,
+  analytics: AnalyticsConfig,
+  routing: RoutingConfig { preset: RoutingPreset, custom_rules, custom_rules_high_priority,
+                           adblock, dns, imported_rules, .. },
+  engine: EngineConfig { mixed_port, controller_port, controller_secret_ref, tun: TunConfig,
+                         allow_lan, ipv6, system_proxy, connect_on_launch, log_level, .. },
+  ui: UiConfig { theme, theme_preset, language, tray, auto_launch, setup_completed, .. },
+  update: UpdateConfig,
 }
 ```
 
-- 敏感字段只存 **引用**（`password_ref` 等），真实值在 `services/secrets.rs`。
+- 密码和密钥通过 `password_ref` 等字段引用本机密钥库。订阅链接直接保存在配置中，包含各档案的 URL。
 - 配置落盘：`app_data/config.json`；生成物：`app_data/core/config.yaml`；订阅缓存：`app_data/profiles/`；日志：`app_data/logs/`。
-- 版本迁移：`config::migrate(from_version)`，旧字段保留默认值，禁止静默丢数据。
+- 读取旧配置时调用 `AppConfig::migrate_json`，按版本迁移并补齐默认值。
 
-## 6. mihomo 配置生成管线（`labvpn-core/src/generator.rs`）
+## 6. mihomo 配置生成管线（`labvpn-core/src/generator/mod.rs`）
 
-输入：`AppConfig` + `RuntimeContext { on_campus, vpn_running, ssh_ready, resolved_paths }`
-输出：`GeneratedConfig { yaml, warnings, sections }`
+输入为 `AppConfig` 和 `RuntimeContext`，后者包含两校连接状态、订阅来源、SSH 凭据、出口网卡和路由信息。
+输出为 `GeneratedConfig { yaml, warnings, stats, plan }`。
 
-生成顺序（固定，便于快照测试）：
+生成内容包括以下各项。
 
-1. **基础**：`mixed-port`、`allow-lan`、`mode: rule`、`log-level`、`external-controller`、`secret`、`ipv6`
+1. **基础**。`mixed-port`、`allow-lan`、`mode`、`log-level`、`external-controller`、`secret`、`ipv6`。直连预设使用 `direct`，其余预设使用 `rule`。
 2. **DNS**：fake-ip、`nameserver`、`proxy-server-nameserver`、`nameserver-policy`（校内域名 → 校内 DNS）、`fake-ip-filter`
 3. **TUN**（仅 TUN 模式）：`stack`、`auto-route`、`auto-detect-interface`、`dns-hijack`、`route-exclude-address`（VPN 服务器 IP）
-4. **proxies**：`🏫 FDU-RVPN`（socks5）、`🖥 SSH-*`（ssh outbound）、内置 `DIRECT/REJECT` 引用说明
+4. **proxies**。`🏫 校内 VPN`、双校时的 `🏫 同济 VPN`（socks5）和 `🖥 SSH-<host>`（ssh outbound）。
 5. **proxy-providers** 使用 HTTP 或本地文件加载订阅。分享链接由应用转换为本地文件。
 6. **proxy-groups**：见 `docs/RULES.md` 的拓扑常量
-7. **rule-providers**：内置（resource 文件）+ 遥测（远程 CN/geosite，可关）
+7. **rule-providers**。按分流设置使用内置、内联或远程规则。
 8. **rules**：由 `rules::build()` 生成的最终有序列表
-9. **sniffer / profile / geodata**：域名还原、缓存、geo 文件路径
-10. **warnings**：订阅缺失、SSH 未配置、端口冲突等，回传前端展示
+9. **sniffer / profile**。域名还原、保留 fake-ip 缓存。节点选择由应用管理。
+10. **warnings**。编排层把生成诊断写入日志，只将影响使用的提示放入 `engine.warnings`。
 
-> mihomo 的 `-t` 测试模式用于 CI 与"应用前校验"，永远不要生成后不校验就重启核心。
+> 启动前校验应用配置。启动后检查控制 API 和混合代理端口。TUN 模式还要确认 TUN 与自动路由已启用。
 
 ### 6.1 分享链接和订阅缓存
 
@@ -238,6 +246,8 @@ AppConfig {
 
 ## 7. 生命周期与状态机
 
+下图表示连接流程。`EngineStatus.state` 的取值为 `idle`、`starting`、`running`、`stopping`、`error`。两校使用各自的 `VpnStatus`。
+
 ```
                 ┌──────────────┐
    启动/手动 ──> │   Idle       │
@@ -246,21 +256,21 @@ AppConfig {
                 ┌──────▼───────┐   detect campus → on_campus && skip
                 │  Detecting   │───────────────┐
                 └──────┬───────┘               │
-                       │ off-campus            │ on-campus
+                       │ 需要校内 VPN          │ 校内跳过本校 VPN
                 ┌──────▼───────┐        ┌──────▼───────┐
-                │ VPNDialing   │        │ DirectOnly   │
+                │ 连接校内 VPN │        │ 本校直连     │
                 └──────┬───────┘        └──────┬───────┘
-                       │ 就绪                   │
+                       │ 核心就绪后可部分连通   │ 双校仍连接同济
                 ┌──────▼───────────────────────▼────┐
                 │            Running                 │  ← 组热切换、订阅更新、健康检查
                 └──────┬───────────────┬─────────────┘
                        │ 用户停止       │ 核心崩溃
                 ┌──────▼───────┐ ┌─────▼────────┐
-                │  Stopping    │ │ Restarting   │ (指数退避 1s/2s/4s/... max 30s)
+                │  Stopping    │ │ 自动恢复     │ 每隔 15 秒检查，10 分钟内最多尝试 3 次
                 └──────────────┘ └──────────────┘
 ```
 
-状态事件包括 `engine://status`、`traffic://update`、`campus://status`、`vpn://status`、`vpn://tongji` 和 `nodes://delay`。校内失败原因只进入对应学校的 `VpnStatus`。仅 `state = error` 时返回 `errorKind`，取值见[故障排查](TROUBLESHOOTING.md#3-校内-vpn-登录失败)。
+状态事件包括 `engine://status`、`traffic://update`、`campus://status`、`vpn://status`、`vpn://tongji` 和 `nodes://delay`。`AppState::save_config` 保存后发出无内容的 `config://changed`，界面收到后调用 `get_config`。校内失败原因通过对应学校的 `VpnStatus` 展示。仅 `state = error` 时返回 `errorKind`，取值见[故障排查](TROUBLESHOOTING.md#3-校内-vpn-登录失败)。
 
 ### 7.1 连接事务与回收
 
@@ -268,8 +278,8 @@ AppConfig {
 
 | 操作 | 处理 |
 |---|---|
-| 应用设置 | 重建核心。两校各自在 `VpnManager::start` 复查 SOCKS5 握手。配置及凭据未变且握手正常时保留进程。握手失败时回收该托管进程，在本次调用内重新登录。 |
-| 断开或退出 | 等待测速和登录测试结束，恢复系统代理租约，停止核心及两校连接，核实进程和端口，关闭按需 helper。MotionPro 先关闭输入管道通知注销，最多等 3 秒才强制结束。 |
+| 应用更改 | 重建核心。两校各自在 `VpnManager::start` 复查 SOCKS5 握手。配置及凭据未变且握手正常时保留进程。握手失败时回收该托管进程，在本次调用内重新登录。 |
+| 断开或退出 | 等待测速和登录测试结束，尝试恢复系统代理租约，结束托管的 mihomo、fdu-connect 及其子进程，核实进程和端口，关闭 Windows 按需 helper。MotionPro 先关闭输入管道通知注销，最多等 3 秒才强制结束。 |
 | 重新连接 | 在同一把锁内先完整断开再连接。启用 TUN 的 Windows 可以保留可用的提权 helper，重新启动其核心。 |
 | 启动恢复 | 清理两校、登录测试、核心和测速目录的进程登记与临时文件，恢复代理租约，通知已运行的 helper 停止核心，等待用户连接。 |
 
@@ -277,23 +287,23 @@ AppConfig {
 
 只有确认属于本程序且重试后仍存活的进程才会导致 `code = cleanup`，在 `detail` 提供进程、PID 和端口。无权访问的 PID 和僵尸进程直接丢弃登记。读取身份失败时最多重试约 0.5 秒，仍无法确认则记录警告并丢弃登记。进程退出后等端口释放最多 2 秒，超时只记录端口，不保留 PID。Windows Job 分配失败时记录警告，继续使用进程登记。上次清理失败后点连接会先重新恢复。退出清理的总时限为 15 秒，超时留待下次启动恢复。
 
-托管校内端口冲突时跳过本程序仍持有的监听器，按原端口后的 50 个端口依次尝试，均不可用时由系统分配空闲端口。先保存再生成配置。`repair_ports` 以相同方式检查混合端口、控制端口和启用的托管校内端口，不改外部服务端口，不自动连接。端口调整、复用和常规路由说明只写日志。连接结果和状态事件的 `warnings` 只提示影响使用的情况，校内登录失败仍通过各校状态展示。
+托管校内端口冲突时跳过本程序仍持有的监听器，按原端口后的 50 个端口依次尝试，均不可用时由系统分配空闲端口。先保存再生成配置。`repair_ports` 以相同方式检查混合端口、控制端口和启用的托管校内端口，不改外部服务端口，不自动连接。首页「一键修复」在端口修复成功后读回配置并调用 `restart_engine`。端口调整、复用和常规路由说明只写日志。`engine.warnings` 只含影响使用的提示，格式为「中文 / English」。首页取当前语言显示，去重后最多 3 条。
 
 ## 8. 特权 helper 设计（`crates/labvpn-helper`）
 
-**目标**：以 root/admin 运行 mihomo（TUN 必需），其余一切仍在用户态。
+**目标**是用 root/admin 权限运行 TUN 所需的 mihomo。界面和校内连接程序仍以用户身份运行。
 
 - 二进制：`labvpn-helper`（与主应用一同打包，安装时复制到系统目录）
 - 通信：回环 TCP `127.0.0.1:38471` + 令牌（`app_data/helper.token`，0600），JSON Lines 协议
-- 协议版本 2：App 和 helper 必须同步升级；旧 helper 不具备就绪确认能力，拒绝用于 TUN，明确回退并提示更新。
+- 协议版本为 2。App 和 helper 需要使用兼容的协议。macOS / Linux 服务版本不符时，先断开，再到「设置 → 高级设置 → 特权服务（TUN）」点「更新 / 重装特权服务（先断开）」。
 - 命令集（白名单）：
   | 命令 | 参数 | 说明 |
   |---|---|---|
   | `ping` | - | 存活与版本 |
-  | `start_core` | `config_yaml: string, assets: map<path,content>` | 写入工作目录（内置规则 + 附加资源）后启动 mihomo |
-  | `confirm_core_ready` | `pid: u32, generation: u64` | App 验证认证控制接口和混合端口后，确认当前会话可清理临时配置 |
-  | `stop_core` | - | 停止并等待退出 |
-  | `restart_core` | `config_yaml: string` | 先停后起 |
+  | `startCore` | `config_yaml: string, assets: map<path,content>` | 写入工作目录（内置规则 + 附加资源）后启动 mihomo |
+  | `confirmCoreReady` | `pid: u32, generation: u64` | App 验证控制接口、混合端口和 TUN 后，确认当前会话可清理临时配置 |
+  | `stopCore` | - | 停止并等待退出 |
+  | `restartCore` | `config_yaml: string, assets: map<path,content>` | 先停后起 |
   | `status` | - | 核心 PID、运行时长、最近错误 |
   | `shutdown` | - | 卸载/退出 helper |
 - 敏感配置生命周期：每个会话使用 `config-<generation>.yaml`，不再用固定 2.5 秒计时器删除。仅当前 PID 和 generation 匹配的确认可删除当前会话文件；启动失败、停止、子进程退出及 helper 下次启动也清理配置。App 在确认前退出时，文件以 0600 保留至停止或下一次启动；目前尚无独立的确认超时回收机制。
@@ -301,27 +311,27 @@ AppConfig {
 - 安全约束：
   - 只接受回环连接；令牌恒定时间比较；
   - 可执行文件固定为 helper 同目录的 `mihomo`（由安装时确定），请求无法指定路径；
-  - 配置内容大小上限（如 8MB）、超时、错误不泄露路径以外信息；
+  - 单次请求上限 8 MiB，读写超时各 30 秒。
   - 运行期不监听除回环外的端口；退出时确保子进程被回收。
 - **TUN 自动路由自愈**（macOS，`crates/labvpn-helper/src/tun_guard.rs`）：
   mihomo 的 `auto-route` 偶发丢失下半区自动路由 `1.0.0.0/8 … 64.0.0.0/2`（实测 2026-10-27：
   核心未重启，但 `10.0.0.0/8` 落回默认网关，`ssh 10.x` 超时）。helper 从生成配置的
   `tun.route-exclude-address` 推导本会话应有的路由集合（两个默认半区扣除排除地址，
-  并跳过保留网段 `0.0.0.0/8`，与 sing-tun 安装结果一致），每 3 秒校验一次路由表，
+  并跳过保留网段 `0.0.0.0/8`，与 sing-tun 安装结果一致），每隔 2 秒校验一次路由表，
   缺失即用 `/sbin/route add` 补回，并把结果写入 `helper.log`。**禁止**补 `0.0.0.0/1`
   （实测手动添加会让 mihomo 所有出口连接 `network is unreachable`，等于断网）。
   Windows / Linux 暂不启用（路由安装方式不同，交给核心自身管理）。
 - 安装方式：
   | 平台 | 安装 | 降级 |
   |---|---|---|
-  | macOS | `/Library/LaunchDaemons/app.labvpn.helper.plist` + `launchctl bootstrap system` | `osascript … with administrator privileges` 临时启动 |
-  | Linux | `/etc/systemd/system/labvpn-helper.service` + `systemctl enable --now` | `pkexec`/`sudo` 临时启动 |
+  | macOS | `/Library/LaunchDaemons/app.labvpn.helper.plist` + `launchctl bootstrap system` | 系统代理模式 |
+  | Linux | `/etc/systemd/system/labvpn-helper.service` + `systemctl enable` 和 `systemctl restart` | 系统代理模式 |
   | Windows | 无服务（避免 SCM 复杂度）：按需以 UAC 启动 helper 进程 | 系统代理模式 |
 - **Windows 按需启动**（`services/helper.rs` + `platform/elevation.rs`）：
-  - 触发：TUN 已开启、helper 未运行、且连接由用户发起时请求授权；「设置 → 特权服务」也可手动启动或停止。后台自动恢复只使用已在运行的 helper，不弹窗。
+  - TUN 已开启、helper 未运行且连接由用户发起时请求授权。断开后，在「设置 → 高级设置 → 特权服务（TUN）」也可点「启动特权服务」或「停止特权服务」。后台自动恢复只使用已在运行的 helper，不弹窗。
   - 启动：`ShellExecuteExW` 的 `runas` 运行随包附带的 `labvpn-helper serve … --parent-pid <主程序进程号>`。参数按 C 运行时规则加引号，安装目录和用户名可以含空格或中文。
   - 就绪：等到版本与协议都和主程序一致。同版本已在运行时直接使用，旧版本先停止并释放端口。进程提前退出时，从 `helper.log` 读取本次写入的错误，不等超时。
-  - 降级：用户拒绝或启动失败时回退系统代理，并在连接结果中给出原因。
+  - 用户拒绝或启动失败时，回退到系统代理模式。具体原因写入日志，首页提示当前的软件范围。
   - 清理时先用本机令牌发起 `ping`，只向认证成功且符合协议的 helper 发送停止命令。无响应、认证失败或端口被保留时只记录警告。临时 helper 收到 `shutdown` 后退出，Windows 另核实持有的提权进程句柄。helper 按接收连接的顺序核对启停请求，丢弃晚于断开才处理的旧启动请求。崩溃或被安装程序结束时，helper 等到主程序进程消失，停止核心后退出。标准用户借用其他管理员账号授权时，helper 可能无权等待主程序，此时只依赖 `shutdown`。
   - `helper install` 在 Windows 上返回错误。旧版返回成功却什么也没做，主程序随后一直等不到响应。
 
@@ -330,7 +340,7 @@ AppConfig {
 | 能力 | macOS | Windows | Linux |
 |---|---|---|---|
 | 系统代理 | `networksetup -setwebproxy/-setsocksfirewallproxy` | WinINet 注册表 + `InternetSetOption` 通知 | GNOME `gsettings`（KDE 暂不支持，提示手动） |
-| 探测绑卡 | `IP_BOUND_IF` | `IP_UNICAST_IF` | `SO_BINDTODEVICE`（root）→ 源 IP 回退 |
+| 探测绑卡 | 按接口索引绑定 | 暂未绑卡，无活动 TUN 时允许默认路径探测 | 按接口索引尝试绑定 |
 | 自启 | LaunchAgent（`tauri-plugin-autostart`） | 注册表 Run / 启动项 | `~/.config/autostart` |
 | 服务日志 | `log show`/文件 | 文件 | `journalctl -u labvpn-helper` |
 | 应用数据 | `~/Library/Application Support/app.labvpn.desktop` | `%APPDATA%\app.labvpn.desktop` | `~/.local/share/app.labvpn.desktop` |
@@ -338,40 +348,38 @@ AppConfig {
 
 ## 10. 安全模型
 
-1. 秘密：`services/secrets.rs` → `SecretStore` trait
-   - `KeychainStore`（macOS Keychain / Windows Credential Manager / Linux Secret Service，尽力而为）
-   - `EncryptedFileStore`（AES-256-GCM，密钥 = HKDF/SHA256(machine-id + 随机盐)，文件 0600）
+1. `services/secrets.rs` 的 `SecretStore` 使用 AES-256-GCM 将凭据加密保存在 `secrets.enc`。优先用本机标识派生密钥，无法获取时使用本地保存的备用标识。
 2. 渲染进程零文件系统权限：只在 `capabilities/default.json` 开最小命令集合（自定义命令 + 必要插件）。
 3. 子进程：路径白名单（应用自带或用户显式选择的二进制）、参数数组、超时、环境变量最小化。
-4. 日志脱敏：订阅 URL token、密码、私钥内容统一 `***`。
-5. 更新：sidecar 通过 SHA256 校验（`scripts/fetch-sidecars.mjs` 内置校验和）；helper 由主包签名信任链保护。
+4. 应用日志会处理凭据、会话和 mihomo URL。导出的诊断文件按 §12 遮盖。原始 `core.log` 仍可能含敏感信息。
+5. `scripts/fetch-sidecars.mjs` 下载后记录 SHA256 摘要的前 16 位。该日志不代表已与预设校验和比对。
 
 ## 11. 关键扩展点
 
 | 扩展点 | 位置 | 方式 |
 |---|---|---|
-| 规则预设 | `crates/labvpn-core/src/rules/` | 新增 `RulePreset` 实现 + 数据文件 |
+| 规则预设 | `crates/labvpn-core/src/config.rs` 和 `rules/` | 扩展 `RoutingPreset` 及对应的规则生成逻辑 |
 | 订阅格式 | `crates/labvpn-core/src/subscription/` | 通过 `prepare` 识别格式，协议解析放在 `links/` |
-| 新出口协议 | mihomo 原生支持优先；`generator/proxies.rs` 映射 | 不改流量路径 |
-| 新平台 | `platform/` | 实现 `PlatformService` trait |
+| 新出口协议 | `generator/mod.rs` 的 `build_proxies` | 映射到 mihomo 支持的出口 |
+| 新平台 | `platform/` | 增加平台实现和条件编译分支 |
 | 新提权操作 | `docs/ARCHITECTURE.md` §8 协议 | helper + 客户端 + 测试先行 |
-| UI 主题 | `apps/desktop/src/styles/tokens.css` | 只改 token |
+| UI 主题 | `apps/desktop/src/styles/index.css`、`watermelon.css`、`desktop.css` | 维护主题变量、插画和布局样式 |
 
 ## 12. 可观测性
 
 登录、清理、测速的步骤日志记录阶段、轮次、PID、端口和进度，不写入认证输入、会话值、订阅地址或节点服务器地址。fdu-connect 原始行经过凭据和会话脱敏后进入应用日志及登录诊断。mihomo 的应用日志保留拨号结果、节点、命中规则和系统错误，URL 只保留协议和主机。helper 将核心标准输出与错误直接追加至本机 `core.log`，应用读取时才处理 URL。原始文件可能含敏感内容，分享前需要单独检查。
 
-- 结构化日志：`tracing`/`log` 分级，滚动文件（≤5MB×3），UI 日志页可过滤/导出。
+- `services/logs.rs` 在内存保留最近 2000 条日志。`logs/app.log` 按天或达到 8 MiB 时归档，归档保留 7 天。侧栏「高级 → 运行日志」可筛选和刷新。「复制全部」复制筛选结果。「清空内存日志」不删除日志文件。
 - 健康检查：核心 `GET /version`、组延迟、fdu-connect 端口探测、订阅刷新结果。
-- 诊断包：一键导出「配置（脱敏）+ 日志 + 环境信息（网卡/路由/端口）」，便于排障。
+- 点「设置 → 遇到问题 → 导出诊断信息」，在日志目录生成 `diagnostics-YYYYMMDD-HHMMSS.json`。内容包括配置、系统环境、引擎、校园 VPN 和校园网检测状态，以及最近最多 300 条日志。导出时对整份文本遮盖订阅链接里的令牌、学号、SSH 服务器和用户目录，不含成功访问的连接记录，随后打开日志目录。节点名和连接失败的目标仍会保留。
 
 ## 网络分析（stats）
 
 - 后台采样任务（`services/stats.rs`）：每 5 秒读取 mihomo `/connections`，按代理链分类增量流量；
-  定时通过公网回显服务探测直连/代理出口 IP；识别 AI 平台域名时记录「平台 → 节点 → 出口 IP」。
+  定时通过公网回显服务探测直连和混合代理端口的出口 IP。识别到 AI 平台域名时，另行记录连接链中的出口。
 - 数据仅写本机 `stats/*.jsonl`（按天滚动，保留天数可配置），命令 `get_analytics` / `get_ai_exposure`
-  负责聚合返回给「网络看板」。
-- 不含任何远端上报；AI 平台 IP 记录代表「该平台连接发生时实际暴露的出口 IP」。
+  负责聚合返回给「高级 → 流量统计」。
+- 统计数据保存在本机。回显服务测到的 IP 不能证明某次 AI 平台请求实际使用了该 IP。
 
 ## macOS Network Extension（规划中）
 
@@ -395,4 +403,4 @@ AppConfig {
 
 ## v0.1.21 异常恢复与系统状态
 
-配置信封中的 ui.autoLaunch 来自实际登录项；配置持久化字段仅保留兼容。启动恢复独立为 services/startup.rs，在连接锁内运行，失败保存原因并阻止连接。“安全断开并恢复”可重试；helper StopCore 必须在 10 秒内返回显式 stopped 状态。卸载或临时启动 helper 同样串行并要求已断开。
+配置信封中的 `ui.autoLaunch` 来自实际登录项，配置持久化字段仅保留兼容。启动恢复在 `services/startup.rs` 中持有连接锁。恢复失败后保存原因，下次连接前重试。也可在「高级 → 运行日志 → 代理环境与运行检查」点「安全断开并恢复」。helper 的 `stopCore` 必须在 10 秒内返回明确的停止状态。卸载或临时启动 helper 同样串行并要求已断开。
