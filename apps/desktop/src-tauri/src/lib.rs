@@ -114,7 +114,6 @@ pub fn run() {
             commands::system::get_system_info,
             commands::system::install_helper,
             commands::system::uninstall_helper,
-            commands::system::start_helper_elevated,
             commands::system::set_system_proxy,
             commands::system::get_autostart,
             commands::system::set_autostart,

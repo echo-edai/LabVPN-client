@@ -5,7 +5,7 @@ import { APP_VERSION } from "@/lib/constants";
 import { useAppStore } from "@/stores/app";
 
 export function ServiceSettings() {
-  const { t, system, engine, installHelper, uninstallHelper, busy, startHelperElevated } = useAppStore();
+  const { t, system, engine, installHelper, uninstallHelper, busy } = useAppStore();
   const currentVersion = system?.appVersion ?? APP_VERSION;
   const rawHelperVersion = system?.helperVersion?.trim() ?? "";
   const formattedHelperVersion = rawHelperVersion
@@ -69,16 +69,6 @@ export function ServiceSettings() {
                 : "settings.helperInstall",
           )}
         </Button>
-        {helperOnDemand ? null : (
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={Boolean(busy) || Boolean(engine?.running)}
-            onClick={() => void startHelperElevated()}
-          >
-            {t("settings.helperElevated")}
-          </Button>
-        )}
         <Button
           size="sm"
           variant="ghost"

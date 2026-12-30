@@ -586,7 +586,6 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "settings.helperStopped": "Helper not running",
   "settings.helperInstall": "Install helper",
   "settings.helperUninstall": "Uninstall helper",
-  "settings.helperElevated": "Start elevated (temporary)",
   "settings.helperRunning": "Helper running",
   "settings.helperMissing": "Helper not installed; using system proxy mode",
   "settings.paths": "Files & diagnostics",

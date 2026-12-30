@@ -162,7 +162,6 @@ export const api = {
   getSystemInfo: () => call<SystemInfo>("get_system_info"),
   installHelper: () => call<OperationResult>("install_helper"),
   uninstallHelper: () => call<OperationResult>("uninstall_helper"),
-  startHelperElevated: () => call<OperationResult>("start_helper_elevated"),
   inspectEnvironment: (testNetwork = false) =>
     call<import("@/lib/types").EnvironmentReport>("inspect_environment", { testNetwork }),
   disableProxyStartup: () => call<OperationResult>("disable_proxy_startup"),

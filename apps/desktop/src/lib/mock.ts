@@ -1284,9 +1284,6 @@ export async function mockInvoke(cmd: string, args?: Record<string, unknown>): P
     case "uninstall_helper":
       installed = helperRunning = false;
       return operation("helper 卸载请求已提交");
-    case "start_helper_elevated":
-      helperRunning = true;
-      return operation("已请求以管理员身份启动 helper");
     case "set_system_proxy":
       return operation(args?.enabled ? "系统代理已开启" : "系统代理已关闭");
     case "get_autostart":

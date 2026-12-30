@@ -574,7 +574,6 @@ export const zhCN = {
   "settings.helperStopped": "特权服务未启动",
   "settings.helperInstall": "安装特权服务",
   "settings.helperUninstall": "卸载特权服务",
-  "settings.helperElevated": "临时提权启动",
   "settings.helperRunning": "特权服务运行中",
   "settings.helperMissing": "特权服务未安装，当前使用系统代理模式",
   "settings.paths": "文件与诊断",

@@ -164,25 +164,6 @@ pub async fn uninstall_helper(state: State<'_, AppState>) -> CmdResult<Operation
     }))
 }
 
-/// 以管理员权限临时启动 helper（Windows / 未安装服务时）。
-#[tauri::command]
-pub async fn start_helper_elevated(state: State<'_, AppState>) -> CmdResult<OperationResult> {
-    let epoch = state.disconnect_epoch.current();
-    let _operation = state.connection_operation.lock().await;
-    orchestrator::check_epoch(&state, epoch)?;
-    if state.engine.is_running().await {
-        return Err(CommandError::new(
-            "helper",
-            "请先断开连接再启动特权服务 / Disconnect before starting helper",
-        ));
-    }
-    helper::start_elevated(state.inner()).await?;
-    let version = env!("CARGO_PKG_VERSION");
-    Ok(OperationResult::ok(format!(
-        "特权服务 {version} 已就绪 / Helper {version} is ready"
-    )))
-}
-
 /// 设置/关闭系统代理。
 #[tauri::command]
 pub async fn set_system_proxy(

@@ -518,7 +518,12 @@ pub fn is_installed() -> bool {
 /// 让当前版本的 helper 就绪：安装并启动系统服务（弹出系统授权）。
 #[cfg(not(windows))]
 pub async fn install(state: &AppState) -> CmdResult<()> {
-    launch_elevated(state, "install").await
+    let spec = HelperSpec::resolve(state)?;
+    let token = ensure_token(&spec.token_file)?;
+    let mut args = vec![spec.helper.display().to_string()];
+    args.extend(spec.args("install"));
+    run_elevated(args).await?;
+    wait_ready(spec.port, &token, || None).await
 }
 
 /// 让当前版本的 helper 就绪：未运行时弹出 UAC 启动，主程序退出后它随之退出。
@@ -582,28 +587,6 @@ pub async fn uninstall(state: &AppState) -> CmdResult<()> {
 #[cfg(windows)]
 pub async fn uninstall(state: &AppState) -> CmdResult<()> {
     close_temporary(state).await
-}
-
-/// 不安装服务，临时以管理员身份运行。
-#[cfg(not(windows))]
-pub async fn start_elevated(state: &AppState) -> CmdResult<()> {
-    launch_elevated(state, "serve").await
-}
-
-/// Windows 本来就是按需启动。
-#[cfg(windows)]
-pub async fn start_elevated(state: &AppState) -> CmdResult<()> {
-    install(state).await
-}
-
-#[cfg(not(windows))]
-async fn launch_elevated(state: &AppState, command: &str) -> CmdResult<()> {
-    let spec = HelperSpec::resolve(state)?;
-    let token = ensure_token(&spec.token_file)?;
-    let mut args = vec![spec.helper.display().to_string()];
-    args.extend(spec.args(command));
-    run_elevated(args).await?;
-    wait_ready(spec.port, &token, || None).await
 }
 
 #[cfg(not(windows))]

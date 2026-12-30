@@ -175,7 +175,6 @@ export interface AppStore {
   detectVpnBinary: () => Promise<ExistingVpn | null>;
   installHelper: () => Promise<void>;
   uninstallHelper: () => Promise<void>;
-  startHelperElevated: () => Promise<void>;
   setSystemProxy: (enabled: boolean) => Promise<void>;
   setAutostart: (enabled: boolean) => Promise<void>;
   setThemeMode: (mode: ThemeMode) => void;
@@ -1140,21 +1139,6 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set({ busy: "helper" });
     try {
       const result = await api.uninstallHelper();
-      if (!result.ok) throw result;
-      set({ busy: null });
-      get().pushToast("info", get().t("toast.done"));
-      await get().refresh();
-    } catch (error) {
-      set({ busy: null });
-      get().pushToast("error", get().t("toast.failed"), messageOf(error));
-    }
-  },
-
-  startHelperElevated: async () => {
-    if (get().busy) return;
-    set({ busy: "helper" });
-    try {
-      const result = await api.startHelperElevated();
       if (!result.ok) throw result;
       set({ busy: null });
       get().pushToast("info", get().t("toast.done"));
