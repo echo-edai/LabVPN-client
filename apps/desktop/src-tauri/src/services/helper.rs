@@ -737,10 +737,22 @@ mod tests {
         }
     }
 
+    /// macOS 上，其他测试启动的子进程可能短暂继承刚关闭的监听，等它释放。
+    fn listen(port: u16) -> std::net::TcpListener {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return listener,
+                Err(err) if std::time::Instant::now() >= deadline => panic!("端口 {port}：{err}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
     /// 按给定版本应答的 helper，收到停止命令后释放端口。
     fn serve_version(port: u16, version: &str) {
         use std::io::{BufRead, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = listen(port);
         let version = version.to_string();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -914,7 +926,7 @@ mod tests {
         let port = spec.port;
         serve_version(port, "0.1.0");
         let launch = move || {
-            // 端口还被旧进程占用时，这里会直接失败。
+            // 旧进程没有退出时，端口一直被占用，这里会失败。
             serve_version(port, env!("CARGO_PKG_VERSION"));
             Ok(Box::new(|| None) as ExitCheck)
         };
