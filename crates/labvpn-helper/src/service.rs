@@ -24,11 +24,11 @@ pub fn install(options: &Options) -> Result<(), String> {
 }
 
 /// 卸载系统服务。
-pub fn uninstall(options: &Options) -> Result<(), String> {
+pub fn uninstall() -> Result<(), String> {
     if !is_elevated() {
         return Err("需要管理员权限：请使用 sudo 或在管理员终端中执行 uninstall".to_string());
     }
-    platform_uninstall(options)
+    platform_uninstall()
 }
 
 fn is_elevated() -> bool {
@@ -95,7 +95,7 @@ fn platform_install(options: &Options) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_uninstall(_options: &Options) -> Result<(), String> {
+fn platform_uninstall() -> Result<(), String> {
     let label = format!("system/{SERVICE_LABEL}");
     let _ = std::process::Command::new("launchctl")
         .args(["bootout", &label])
@@ -197,7 +197,7 @@ WantedBy=multi-user.target
 }
 
 #[cfg(target_os = "linux")]
-fn platform_uninstall(_options: &Options) -> Result<(), String> {
+fn platform_uninstall() -> Result<(), String> {
     let _ = run_command("systemctl", &["disable", "--now", "labvpn-helper"]);
     let _ = std::fs::remove_file(UNIT_PATH);
     let _ = run_command("systemctl", &["daemon-reload"]);
@@ -213,7 +213,7 @@ fn platform_install(_options: &Options) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn platform_uninstall(_options: &Options) -> Result<(), String> {
+fn platform_uninstall() -> Result<(), String> {
     println!("Windows 无需卸载服务。");
     Ok(())
 }

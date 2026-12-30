@@ -43,7 +43,7 @@ fn main() {
         // 提权启动时窗口是隐藏的，失败原因要留在日志里供主程序读取。
         Some("serve") | None => serve(&args[1..]).inspect_err(|err| logging::error(err)),
         Some("install") => install(&args[1..]),
-        Some("uninstall") => uninstall(&args[1..]),
+        Some("uninstall") => service::uninstall(),
         Some("version") | Some("--version") | Some("-V") => {
             println!("labvpn-helper {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -113,11 +113,6 @@ fn serve(args: &[String]) -> Result<(), String> {
 fn install(args: &[String]) -> Result<(), String> {
     let options = parse_options(args)?;
     service::install(&options)
-}
-
-fn uninstall(args: &[String]) -> Result<(), String> {
-    let options = parse_options(args)?;
-    service::uninstall(&options)
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {

@@ -138,6 +138,7 @@ mihomo 按 `nameserver-policy` 用校内 DNS（`202.120.224.26`）解析 → 离
 | macOS / Linux 提示后台服务没有在运行 | 点「连接」，按提示重新安装。也可以在「设置 → 哪些软件走 LabVPN」点「重新安装」。v0.4.1 及更早的版本更新后台服务时会把它弄坏。重装后仍不行，在 macOS 的「系统设置 → 通用 → 登录项与扩展」确认没有关掉它 |
 | macOS 安装后仍不可用 | 检查 `/Library/LaunchDaemons/app.labvpn.helper.plist`；`launchctl print system/app.labvpn.helper` |
 | Linux 安装失败 | 需要 `pkexec`/`sudo`；AlmaLinux 可 `sudo dnf install -y polkit` |
+| Linux 没有托盘图标，关闭窗口就退出 | 安装 `libayatana-appindicator3-1`（Fedora 为 `libayatana-appindicator-gtk3`）后重新打开。v0.4.1 及更早的版本缺少它时一打开就崩溃 |
 | Windows 断开再连接时弹出管理员授权 | LabVPN 的说明窗口首次确认后不再显示。断开会关闭按需启动的 helper，再连接 TUN 时会再弹 UAC。直接点「重新连接」会复用仍有响应的 helper，不再弹 UAC。拒绝授权时会回退到系统代理模式 |
 | 开启 TUN 后无网络 | 先关闭其他 TUN。在「设置 → 高级设置 → 代理引擎」试着把「TUN 协议栈」改为「gVisor」，把 MTU 降到 1400 |
 | TUN 与公司 VPN 冲突 | 在「设置 → 哪些软件走 LabVPN」选「只有浏览器等软件」，避免同时启用两个 TUN |

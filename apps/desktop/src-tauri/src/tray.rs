@@ -453,8 +453,38 @@ impl Tray {
     }
 }
 
+/// 没有托盘图标时不能隐藏窗口，否则找不回来。
+pub fn exists(app: &AppHandle) -> bool {
+    app.try_state::<Tray>().is_some()
+}
+
+/// 缺少托盘库时，创建图标会让整个程序崩溃，所以先试着加载。
+#[cfg(target_os = "linux")]
+fn supported() -> bool {
+    [
+        c"libayatana-appindicator3.so.1",
+        c"libappindicator3.so.1",
+        c"libayatana-appindicator3.so",
+        c"libappindicator3.so",
+    ]
+    .iter()
+    .any(|name| !unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }.is_null())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn supported() -> bool {
+    true
+}
+
 /// 创建托盘并跟随状态更新。
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
+    if !supported() {
+        app.state::<AppState>().logs.warn(
+            "tray",
+            "系统缺少 libayatana-appindicator3，不显示托盘图标，关闭窗口时直接退出",
+        );
+        return Ok(());
+    }
     let language = app.state::<AppState>().config_snapshot().ui.language;
     let first = view(
         language,

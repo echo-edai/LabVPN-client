@@ -48,8 +48,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let tray_enabled = state.config_snapshot().ui.tray;
-                if tray_enabled {
+                if state.config_snapshot().ui.tray && tray::exists(window.app_handle()) {
                     api.prevent_close();
                     let _ = window.hide();
                 }

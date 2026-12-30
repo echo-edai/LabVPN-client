@@ -40,6 +40,9 @@ getrandom.workspace = true
 uuid.workspace = true
 dunce.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 webview2-com.workspace = true
 windows = { workspace = true, features = [
