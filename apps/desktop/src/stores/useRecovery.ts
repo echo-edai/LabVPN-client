@@ -3,6 +3,17 @@ import { hasAccess } from "@/lib/access";
 import { ROUTES } from "@/lib/constants";
 import { translateFailure, type Failure } from "@/lib/problems";
 import { useAppStore } from "./app";
+import { useNodes } from "./nodes";
+
+/** 测速后交给程序自动选。一个能用的都没有时，去节点页更新订阅。 */
+export function useFastest() {
+  const navigate = useNavigate();
+  const chooseNode = useAppStore((s) => s.chooseNode);
+  const fastest = useNodes((s) => s.fastest);
+  return async () => {
+    if (!await fastest() || !await chooseNode(null)) navigate(ROUTES.setupSubscription);
+  };
+}
 
 export function useRecovery() {
   const navigate = useNavigate();

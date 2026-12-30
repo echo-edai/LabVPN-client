@@ -1,13 +1,13 @@
 import { CircleAlert, CircleCheck, CircleMinus, Loader2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui";
 import { campusRows, hasSubscription } from "@/lib/access";
 import { ROUTES } from "@/lib/constants";
 import { displayName, speed } from "@/lib/nodes";
 import { useAppStore } from "@/stores/app";
 import { useNodes } from "@/stores/nodes";
-import { useRecovery } from "@/stores/useRecovery";
+import { useFastest, useRecovery } from "@/stores/useRecovery";
 import type { Failure } from "@/lib/problems";
 
 type State = "waiting" | "good" | "bad" | "checking";
@@ -25,10 +25,11 @@ function AccessRow({ label, text, state, children }: { label: string; text: stri
   );
 }
 
-function International() {
-  const { t, engine, config, chooseNode } = useAppStore();
-  const { data, checked, loading, error, fastest, choosing, progress } = useNodes();
-  const navigate = useNavigate();
+// 没有别的故障时，首页大按钮已经负责换节点，这里不重复。
+function International({ fix }: { fix: boolean }) {
+  const { t, engine, config } = useAppStore();
+  const { data, checked, loading, error, choosing, progress } = useNodes();
+  const fastest = useFastest();
   const sub = hasSubscription(config!);
   const current = data.nodes.find((n) => n.name === data.current);
   const grade = current && speed(current);
@@ -50,10 +51,8 @@ function International() {
   const [state, text] = status();
   return (
     <AccessRow label={t("home.overseas")} text={text} state={state}>
-      {down && engine?.running ? <Button size="sm" disabled={data.testing || choosing} onClick={async () => {
-        const name = await fastest();
-        if (!name || !await chooseNode(null)) navigate(ROUTES.setupSubscription);
-      }}>{t("home.fastest")}</Button> :
+      {fix && down && engine?.running ?
+        <Button size="sm" disabled={data.testing || choosing} onClick={() => void fastest()}>{t("home.fastest")}</Button> :
         <Link to={ROUTES.setupSubscription}>{t(!sub ? "home.add" : "home.change")}</Link>}
     </AccessRow>
   );
@@ -70,7 +69,7 @@ export function AccessList({ activeFailure }: { activeFailure: Failure | null })
     <section className="access">
       <h2>{t("home.access")}</h2>
       <ul>
-        <International />
+        <International fix={Boolean(activeFailure)} />
         {!schools.length && <AccessRow label={t("home.campus")} text={t("campus.unset")} state="waiting">
           <Link to={ROUTES.setupCampus}>{t("home.add")}</Link>
         </AccessRow>}

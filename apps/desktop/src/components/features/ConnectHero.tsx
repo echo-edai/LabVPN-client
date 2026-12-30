@@ -1,4 +1,4 @@
-import { ArrowRight, Power, RefreshCw, Wrench, X } from "lucide-react";
+import { ArrowRight, Gauge, Power, RefreshCw, Wrench, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Puppy } from "./Watermelon";
@@ -11,13 +11,14 @@ import { speed } from "@/lib/nodes";
 import { translateFailure, type Failure } from "@/lib/problems";
 import { useAppStore } from "@/stores/app";
 import { useNodes } from "@/stores/nodes";
-import { useRecovery } from "@/stores/useRecovery";
+import { useFastest, useRecovery } from "@/stores/useRecovery";
 
 export function ConnectHero({ failure }: { failure: Failure | null }) {
   const { t, language, engine, config, busy, requestConnection, disconnect, system, authorize } = useAppStore();
-  const { data, checked, error } = useNodes();
+  const { data, checked, error, choosing } = useNodes();
   const navigate = useNavigate();
   const recovery = useRecovery();
+  const fastest = useFastest();
   const running = engine?.running;
   const hasSub = hasSubscription(config!);
   const campus = config!.campusVpn.enabled;
@@ -47,7 +48,7 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
     } as const;
     if (["connect", "restart", "apply"].includes(busy ?? "") || (!failure && engine?.state === "starting")) return {
       pose: busy === "restart" ? "retrying" : "listening", title: t("status.connecting"),
-      hint: t(campus ? "home.connecting" : "home.preparing"), label: t("common.cancel"), icon: X, act: disconnect,
+      hint: t(campus ? "home.connecting" : "home.preparing"), label: t("common.cancel"), icon: X, act: disconnect, quiet: true,
     } as const;
     if (problem) {
       const action = problem.action;
@@ -70,12 +71,16 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
       } as const;
     }
     if (running) {
-      const hint = unreachable ? t("home.nodeAction") : checking ? t(!data.current || error ? "home.checkNode" : "home.checking")
+      if (unreachable) return {
+        pose: "failed", title: t("home.failedNode"), hint: t("home.nodeAction"), icon: Gauge,
+        label: t("home.fastest"), act: fastest, disabled: choosing || data.testing || !!busy, secondary: true,
+      } as const;
+      const hint = checking ? t(!data.current || error ? "home.checkNode" : "home.checking")
         : engine.mode !== "tun" ? t(system?.systemProxyEnabled || config!.engine.systemProxy ? "home.browser" : "home.manual")
-        : t("home.up");
+        : t(hasSub || !campus ? "home.up" : "home.upSchool");
       return {
-        pose: unreachable ? "failed" : "online", title: t(unreachable ? "home.failedNode" : "status.connected"),
-        hint, label: t("common.stop"), icon: Power, act: disconnect, duration: true,
+        pose: "online", title: t("status.connected"), hint, label: t("common.stop"), icon: Power,
+        act: disconnect, duration: true, quiet: true,
       } as const;
     }
     if (!hasAccess(config!) || !config!.ui.setupCompleted && !hasSub && !config!.sshProxy.enabled && !config!.campusVpn.username) {
@@ -99,8 +104,11 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
           {t("home.duration", { time: formatDuration(Math.max(0, seconds), language) })}
         </p>}
         <div className="mt-5 flex flex-wrap items-center gap-3">
-          <Button variant={state.duration ? "secondary" : "primary"} size="lg" className="hero-action" icon={<state.icon size={19} />}
-            disabled={state.disabled} onClick={state.act}>
+          <Button variant={state.quiet ? "secondary" : "primary"} size="lg" className="hero-action" icon={<state.icon size={19} />}
+            disabled={state.disabled} onClick={(event) => {
+              // 双击的第二下会落在换了文字的按钮上，例如刚点“连接”又被取消。
+              if (event.detail < 2) void state.act?.();
+            }}>
             {state.label}
             <span className="hero-illustration puppy-paper"><Puppy pose={state.pose} /></span>
           </Button>

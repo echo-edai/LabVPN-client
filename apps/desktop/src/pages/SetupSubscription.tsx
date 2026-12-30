@@ -1,5 +1,5 @@
 import { Gauge, Square } from "lucide-react";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { Link } from "react-router-dom";
 import { NodeList } from "@/components/features/NodeList";
 import { NodeOptions } from "@/components/features/NodeOptions";
@@ -38,10 +38,10 @@ export function SetupSubscription() {
             <Button size="sm" disabled={Boolean(busy)} onClick={() => void sync(config!, !!engine?.running)}>{t("node.retry")}</Button>}
           <TechnicalDetails raw={error} />
         </div>}
-        {loading ? <p role="status">{t("common.loading")}</p> : data.nodes.length ? <>
-          <NodeActions key={data.subscriptionId} />
-          <NodeList key={data.subscriptionId} />
-        </> : !error && !legacy && <p>{t("node.none")}</p>}
+        {loading ? <p role="status">{t("common.loading")}</p> : data.nodes.length ? <Fragment key={data.subscriptionId}>
+          <NodeActions />
+          <NodeList />
+        </Fragment> : !error && !legacy && <p>{t("node.none")}</p>}
       </Card>}
       <NodeOptions />
     </>
