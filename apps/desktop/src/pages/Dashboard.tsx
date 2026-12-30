@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, CircleCheck, CircleMinus, CircleX, Stethoscope } from "lucide-react";
+import { ArrowDown, ArrowUp, CircleCheck, CircleMinus, CircleX, Info, Stethoscope } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { AccessList } from "@/components/features/AccessList";
@@ -9,7 +9,7 @@ import { hasSubscription } from "@/lib/access";
 import { ROUTES } from "@/lib/constants";
 import { formatClock, formatSpeed, trafficUsage } from "@/lib/format";
 import { api, isTauri } from "@/lib/ipc";
-import { mainFailure, failureOf, type Failure } from "@/lib/problems";
+import { connectionHints, mainFailure, failureOf, type Failure } from "@/lib/problems";
 import type { EnvironmentReport } from "@/lib/types";
 import { useAppStore } from "@/stores/app";
 import { useRecovery } from "@/stores/useRecovery";
@@ -20,11 +20,13 @@ export function Dashboard() {
   const sub = config!.subscription;
   const usage = trafficUsage(sub.traffic, language);
   const point = engine?.running && traffic.at(-1);
+  const hints = fault ? [] : connectionHints(engine, language);
   return (
     <div className="dashboard">
       <ConnectHero failure={fault} />
       <AccessList activeFailure={fault} />
       <section className="home-info">
+        {hints.map((hint) => <div key={hint} className="info-row"><Info size={16} className="shrink-0" />{hint}</div>)}
         {hasSubscription(config!) && <div className="info-row">
           <strong>{t("sub.title")}</strong>
           <span className={usage.expired ? "text-err" : ""}>{usage.remaining} · {usage.expireText}</span>
@@ -36,7 +38,7 @@ export function Dashboard() {
           <span className="inline-flex items-center gap-1"><ArrowDown size={16} />{t("home.download")} {formatSpeed(point ? point.down : 0)}</span>
           <span className="inline-flex items-center gap-1"><ArrowUp size={16} />{t("home.upload")} {formatSpeed(point ? point.up : 0)}</span>
         </div>
-        {!fault && !!system?.proxyWarnings?.length && <div className="info-row">
+        {!fault && !hints.length && !!system?.proxyWarnings?.length && <div className="info-row">
           {t("home.proxyWarning")}<Link to={ROUTES.logs}>{t("home.show")}</Link>
         </div>}
       </section>

@@ -349,6 +349,9 @@ if (scene === "reuse") {
   mockFailure("reuseUnavailable");
 }
 if (scene === "campus-error") mockFailure("timeout");
+if (scene === "hints") engine = { ...engine, warnings: ["诊断：不显示在首页",
+  "电脑开着“自动代理”，有些软件可能不走 LabVPN / Automatic proxy is on, some apps may not use LabVPN",
+  "校内网站可能打不开，请重新连接 / Campus sites may be unavailable, please reconnect"] };
 let rejected = scene === "sign-in";
 
 

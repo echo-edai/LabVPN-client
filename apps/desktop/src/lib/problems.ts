@@ -1,4 +1,4 @@
-import type { EngineStatus, VpnErrorKind, VpnStatus } from "./types";
+import type { EngineStatus, Language, VpnErrorKind, VpnStatus } from "./types";
 
 const actions = {
   reuseUnavailable: "managed", portBusy: "ports", signIn: "account", cancelled: "connect",
@@ -100,4 +100,11 @@ export function translateFailure(failure: Failure) {
     raw: redact(failure.raw),
     second: Boolean(failure.second),
   };
+}
+
+// 后端把影响使用的提示写成“中文 / English”，其余诊断只进日志。
+export function connectionHints(engine: EngineStatus | null, language: Language) {
+  if (!engine?.running) return [];
+  const pairs = (engine.warnings ?? []).map((text) => text.split(" / ")).filter((pair) => pair.length === 2);
+  return [...new Set(pairs.map(([zh, en]) => language === "zh-CN" ? zh : en))].slice(0, 3);
 }

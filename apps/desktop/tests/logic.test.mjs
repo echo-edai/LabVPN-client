@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { load } from "./load.mjs";
 
-const { speed, regionOf, results, listNodes, displayName, validSubscriptionLink, translateFailure, campusFailure, mainFailure,
+const { speed, regionOf, results, listNodes, displayName, validSubscriptionLink, translateFailure, campusFailure, mainFailure, connectionHints,
   translate, redact, trafficUsage, formatDuration, relativeTime, formatBytes, formatClock } =
   load("lib/problems", "lib/nodes", "lib/format", "locales");
 
@@ -142,4 +142,12 @@ test("后端错误码逐项匹配修复路径，不依赖系统返回的语言",
   assert.equal(translateFailure({ code: "config", raw: "campusVpn.server" }).action, "campus");
   assert.equal(translateFailure({ code: "lifecycle", raw: "连接已取消" }).kind, "cancelled");
   assert.equal(translateFailure({ code: "lifecycle", raw: "Connection cancelled" }).kind, "cancelled");
+});
+
+test("首页只显示当前语言、影响使用的连接提示", () => {
+  const warnings = ["仅供排查的诊断", "甲 / A", "乙 / B", "甲 / A", "丙 / C", "丁 / D"];
+  assert.deepEqual(connectionHints({ running: true, warnings }, "zh-CN"), ["甲", "乙", "丙"]);
+  assert.deepEqual(connectionHints({ running: true, warnings }, "en-US"), ["A", "B", "C"]);
+  assert.deepEqual(connectionHints({ running: false, warnings }, "zh-CN"), []);
+  assert.deepEqual(connectionHints(null, "zh-CN"), []);
 });
