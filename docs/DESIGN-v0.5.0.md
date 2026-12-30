@@ -264,5 +264,6 @@ Windows 首次显示「系统会问是否允许更改。点“是”，就能让
 
 ### 没有验证的部分
 
-- 真实 Windows 上的 UAC 和 Job Object，以及真实 Windows、Linux 上的 TUN。
+- 真实 Windows 上的 UAC 弹窗。后台程序随主程序退出（Job Object）只在 CI 的 Windows 机器上跑过测试。
+- 三个平台的 TUN，以及新版配合已安装的旧版后台服务。本机测试使用隔离配置，关闭了 TUN 和系统代理。
 - 真实学校网关的登录和连接，以及真实订阅的导入、更新和测速。
