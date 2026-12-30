@@ -12,34 +12,45 @@ pub fn sha256_hex(input: impl AsRef<[u8]>) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// 对 URL 中的敏感 query 参数做脱敏，用于日志与诊断包。
+/// 链接里能当凭据用的部分：用户信息、名称带密钥字样的参数，以及形似令牌的路径和参数。
+///
+/// 不少订阅把令牌放在路径里，例如 `https://x/link/AbC123xyz`。
+pub fn url_secrets(url: &str) -> Vec<&str> {
+    const KEYS: [&str; 6] = ["token", "key", "secret", "passwd", "password", "auth"];
+    // 令牌较长，且通常混有数字；`client`、`subscribe` 这类路径不算。
+    let looks_secret =
+        |part: &str| part.len() >= 16 || (part.len() >= 8 && part.contains(char::is_numeric));
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (address, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut segments = address.split('/');
+    let mut found = Vec::new();
+    if let Some((user, _)) = segments.next().and_then(|host| host.rsplit_once('@')) {
+        found.push(user);
+    }
+    found.extend(segments.filter(|part| looks_secret(part)));
+    found.extend(query.split(['&', '#']).filter_map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or(("", pair));
+        let key = key.to_ascii_lowercase();
+        let named = KEYS.iter().any(|name| key.contains(name));
+        (!value.is_empty() && (named || looks_secret(value))).then_some(value)
+    }));
+    found
+}
+
+/// 对链接脱敏，用于界面、日志与诊断文件。
 ///
 /// 例如 `https://x/sub?token=abc&name=a` -> `https://x/sub?token=***&name=a`
 pub fn redact_url(input: &str) -> String {
-    let Some((base, query)) = input.split_once('?') else {
-        return input.to_string();
-    };
-    let redacted: Vec<String> = query
-        .split('&')
-        .map(|pair| {
-            let Some((key, _)) = pair.split_once('=') else {
-                return pair.to_string();
-            };
-            let lower = key.to_ascii_lowercase();
-            if lower.contains("token")
-                || lower.contains("key")
-                || lower.contains("secret")
-                || lower.contains("passwd")
-                || lower.contains("password")
-                || lower.contains("auth")
-            {
-                format!("{key}=***")
-            } else {
-                pair.to_string()
-            }
-        })
-        .collect();
-    format!("{base}?{}", redacted.join("&"))
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    for secret in url_secrets(input) {
+        let start = secret.as_ptr() as usize - rest.as_ptr() as usize;
+        out.push_str(&rest[..start]);
+        out.push_str("***");
+        rest = &rest[start + secret.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 对任意密钥字符串脱敏，仅保留首尾各 2 个字符。
@@ -266,6 +277,33 @@ mod tests {
         assert!(out.contains("token=***"));
         assert!(out.contains("name=XFLTD"));
         assert!(!out.contains("abc123"));
+    }
+
+    #[test]
+    fn redacts_tokens_wherever_providers_put_them() {
+        for (url, expected) in [
+            (
+                "https://a.test/link/AbC123xyz?sub=1",
+                "https://a.test/link/***?sub=1",
+            ),
+            (
+                "https://a.test/api/v1/client/subscribe?token=ab12&flag=clash",
+                "https://a.test/api/v1/client/subscribe?token=***&flag=clash",
+            ),
+            (
+                "https://u:p@a.test:8443/s/0123456789abcdef",
+                "https://***@a.test:8443/s/***",
+            ),
+            (
+                "https://conv.test/sub?target=clash&url=https%3A%2F%2Fa.test%2Flink",
+                "https://conv.test/sub?target=clash&url=***",
+            ),
+            ("https://a.test/s?5f3c9a7b21", "https://a.test/s?***"),
+            ("file:///tmp/sub.yaml", "file:///tmp/sub.yaml"),
+            ("", ""),
+        ] {
+            assert_eq!(redact_url(url), expected);
+        }
     }
 
     #[test]

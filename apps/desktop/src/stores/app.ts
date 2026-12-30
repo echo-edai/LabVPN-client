@@ -1231,7 +1231,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     set((state) => ({ toasts: [...state.toasts.filter((old) => old.title !== title && old.kind !== "error"), item].slice(-2) }));
     setTimeout(() => {
       set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== item.id) }));
-    }, 4200);
+    }, message ? 9000 : 4200);
   },
 
   dismissToast: (id) => {
@@ -1291,7 +1291,10 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const result = await api.exportDiagnostics();
       if (!result.ok) throw result;
-      get().pushToast("success", get().t("toast.diagnosticsExported"));
+      const file = result.detail?.split(/[\\/]/).pop() ?? "";
+      const opened = await api.openPath("logs").then((r) => r.ok, () => false);
+      get().pushToast("success", get().t("toast.diagnosticsExported"),
+        opened ? get().t("toast.diagnosticsHint", { file }) : result.detail ?? undefined);
     } catch (error) {
       get().pushToast("error", get().t("toast.failed"), messageOf(error));
     }

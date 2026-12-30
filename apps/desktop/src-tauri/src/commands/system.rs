@@ -8,7 +8,7 @@ use tauri::State;
 use crate::dto::{AppSnapshot, LogEntry, OperationResult, SystemInfo};
 use crate::error::{CmdResult, CommandError};
 use crate::platform;
-use crate::services::{campus, helper, orchestrator, subscription, vpn};
+use crate::services::{campus, config as config_service, helper, orchestrator, subscription, vpn};
 use crate::state::AppState;
 
 /// 应用快照（首屏一次拉取）。
@@ -274,12 +274,19 @@ pub fn open_path(state: State<'_, AppState>, target: String) -> CmdResult<Operat
     }
 }
 
-/// 导出诊断包（脱敏配置 + 日志 + 环境信息），返回文件路径。
+/// 导出诊断文件（脱敏配置 + 日志 + 环境信息），返回文件路径。
 #[tauri::command]
 pub async fn export_diagnostics(state: State<'_, AppState>) -> CmdResult<OperationResult> {
     let config = state.config_snapshot();
-    let mut redacted = config.clone();
-    redacted.subscription.url = crate::util::redact_url(&redacted.subscription.url);
+    let mut shared = config.clone();
+    shared.ssh_proxy.username = labvpn_core::util::mask_secret(&shared.ssh_proxy.username);
+    // 正常的访问记录对排查没有帮助，却会暴露上过哪些网站，只留失败的。
+    let mut logs = state.logs.recent(usize::MAX);
+    logs.retain(|entry| {
+        !labvpn_core::conn_log::is_connection_line(&entry.message)
+            || !entry.message.contains("level=info")
+    });
+    let logs = logs.split_off(logs.len().saturating_sub(300));
     let system = system_info(&state).await;
     let payload = serde_json::json!({
         "generatedAt": Local::now().to_rfc3339(),
@@ -287,17 +294,17 @@ pub async fn export_diagnostics(state: State<'_, AppState>) -> CmdResult<Operati
         "configVersion": config.version,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "config": redacted,
+        "config": shared,
         "system": system,
         "engine": state.engine.status().await,
         "vpn": state.vpn.status(&config.campus_vpn).await,
         "campus": state.last_campus().await,
-        "logs": state.logs.recent(300),
+        "logs": logs,
     });
     let file_name = format!("diagnostics-{}.json", Local::now().format("%Y%m%d-%H%M%S"));
     let path = state.paths.logs_dir.join(file_name);
     let text = serde_json::to_string_pretty(&payload)?;
-    std::fs::write(&path, text)?;
+    std::fs::write(&path, config_service::hide_private(&text, &config))?;
     state
         .logs
         .info("app", format!("诊断包已导出：{}", path.display()));

@@ -151,9 +151,87 @@ pub fn export_json(config: &AppConfig) -> CmdResult<String> {
     Ok(serde_json::to_string_pretty(&sanitized)?)
 }
 
+/// 诊断文件会发给别人看。链接、令牌、学号、服务器地址和用户目录除了在配置里，
+/// 也可能出现在日志和报错中，因此对整份文本遮盖。
+pub fn hide_private(text: &str, config: &AppConfig) -> String {
+    let sub = &config.subscription;
+    let urls = std::iter::once(&sub.url)
+        .chain(sub.profiles.iter().map(|profile| &profile.url))
+        .chain(&sub.fetch_proxy);
+    let mut private: Vec<String> = urls
+        .flat_map(|url| labvpn_core::util::url_secrets(url))
+        .chain([
+            config.campus_vpn.username.as_str(),
+            config.tongji_vpn.username.as_str(),
+            config.ssh_proxy.host.as_str(),
+            config.ssh_proxy.private_key_path.as_deref().unwrap_or(""),
+        ])
+        .map(|word| word.trim().to_string())
+        // 太短的内容会误伤正常文字。
+        .filter(|word| word.len() >= 4)
+        .collect();
+    // 先换长的，避免只遮住一半。
+    private.sort_by_key(|word| std::cmp::Reverse(word.len()));
+    let escaped = |word: &str| {
+        serde_json::Value::from(word)
+            .to_string()
+            .trim_matches('"')
+            .to_string()
+    };
+    let mut text = private.iter().fold(text.to_string(), |text, word| {
+        text.replace(&escaped(word), "***")
+    });
+    if let Some(home) = super::vpn::home_dir() {
+        text = text.replace(&escaped(&home.to_string_lossy()), "~");
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_hide_links_accounts_and_home() {
+        let mut config = AppConfig::default();
+        config.subscription.url = "https://a.test/link/Active123?sub=1".into();
+        config.subscription.fetch_proxy = Some("http://me:pw@127.0.0.1:7897".into());
+        config.subscription.profiles = vec![labvpn_core::config::SavedSubscription {
+            url: "https://b.test/api/v1/client/subscribe?token=spare9".into(),
+            ..Default::default()
+        }];
+        config.campus_vpn.username = "20300000001".into();
+        config.tongji_vpn.username = "2150000".into();
+        config.ssh_proxy.host = "203.0.113.9".into();
+        let home = super::super::vpn::home_dir().unwrap();
+        config.ssh_proxy.private_key_path = Some(home.join(".ssh/id_lab").display().to_string());
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "config": config,
+            "logs": [
+                format!("20300000001 登录失败，日志在 {}", home.join("logs").display()),
+                "刷新 https://b.test/api/v1/client/subscribe?token=spare9 失败",
+            ],
+        }))
+        .unwrap();
+        let shared = hide_private(&text, &config);
+        for private in [
+            "Active123",
+            "me:pw",
+            "spare9",
+            "20300000001",
+            "2150000",
+            "203.0.113.9",
+            "id_lab",
+        ] {
+            assert!(text.contains(private), "测试数据里应有 {private}");
+            assert!(!shared.contains(private), "没有遮住 {private}");
+        }
+        assert!(!shared.contains(home.to_string_lossy().trim_start_matches("C:\\")));
+        // 排查需要的内容还在，格式也没有破坏。
+        assert!(shared.contains("https://b.test/api/v1/client/subscribe"));
+        assert!(shared.contains("登录失败"));
+        assert!(serde_json::from_str::<serde_json::Value>(&shared).is_ok());
+    }
 
     #[test]
     fn referenced_secret_keys_includes_atrust_session_key() {

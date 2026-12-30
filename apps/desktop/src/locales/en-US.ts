@@ -580,7 +580,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "settings.helperDesc":
     "TUN mode requires running mihomo with administrator privileges via a dedicated helper while you retain full control.",
   "settings.helperDescOnDemand":
-    "TUN mode requires running mihomo as administrator. On Windows no system service is installed: approve one administrator prompt when connecting, and the helper closes when LabVPN exits.",
+    "TUN mode requires running mihomo as administrator. On Windows no system service is installed: approve the administrator prompt when connecting, and the helper closes when you disconnect or quit LabVPN.",
   "settings.helperStart": "Start helper",
   "settings.helperStop": "Stop helper",
   "settings.helperStopped": "Helper not running",
@@ -652,6 +652,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "toast.vpnError": "Campus VPN failed to start",
   "toast.campusRefreshed": "Campus status refreshed",
   "toast.diagnosticsExported": "Diagnostics exported",
+  "toast.diagnosticsHint": "The folder is open. Send {file} to whoever is helping you. Subscription links and accounts are hidden.",
   "toast.rulesValid": "Rules valid",
   "toast.rulesInvalid": "Invalid rules found; please check",
   "toast.subscriptionRefreshed": "Subscription refreshed",

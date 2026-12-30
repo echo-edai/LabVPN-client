@@ -568,7 +568,7 @@ export const zhCN = {
   "settings.helper": "特权服务（TUN）",
   "settings.helperDesc": "TUN 模式需要以管理员身份运行 mihomo。LabVPN 通过独立的特权 helper 完成，核心逻辑仍由你控制。",
   "settings.helperDescOnDemand":
-    "TUN 模式需要以管理员身份运行 mihomo。Windows 版不安装系统服务：连接时弹出一次管理员授权，退出 LabVPN 后自动关闭。",
+    "TUN 模式需要以管理员身份运行 mihomo。Windows 版不安装系统服务：连接时弹出管理员授权，断开或退出 LabVPN 后自动关闭。",
   "settings.helperStart": "启动特权服务",
   "settings.helperStop": "停止特权服务",
   "settings.helperStopped": "特权服务未启动",
@@ -639,7 +639,8 @@ export const zhCN = {
   "toast.initFailed": "没能读取设置",
   "toast.vpnError": "校内 VPN 启动失败",
   "toast.campusRefreshed": "校园网状态已刷新",
-  "toast.diagnosticsExported": "诊断包已导出",
+  "toast.diagnosticsExported": "诊断信息已导出",
+  "toast.diagnosticsHint": "文件夹已打开，把 {file} 发给帮你的人。订阅链接和账号已经遮住。",
   "toast.rulesValid": "规则校验通过",
   "toast.rulesInvalid": "存在无效规则，请检查",
   "toast.subscriptionRefreshed": "订阅已刷新",
