@@ -511,16 +511,7 @@ fn build_sniffer() -> SnifferSection {
 
 fn validate_runtime(config: &AppConfig, ctx: &RuntimeContext) -> Vec<String> {
     let mut warnings = Vec::new();
-    let skip_vpn = ctx.on_campus && config.campus_vpn.skip_when_on_campus;
-    if ctx.vpn_configured && !ctx.vpn_running && !skip_vpn {
-        warnings.push("校内 VPN 尚未连接：10.0.0.0/8 的访问可能失败".to_string());
-    }
-    if ctx.vpn_configured && config.dual_campus() && !ctx.tongji_running {
-        warnings.push(
-            "同济 VPN 尚未连接，暂停同济出口 / Tongji routes are blocked until connected"
-                .to_string(),
-        );
-    }
+    // 校内连接错误只通过对应学校的 VpnStatus 发送。
     if config.ssh_proxy.enabled && ctx.ssh_runtime.is_none() {
         warnings.push("SSH 代理缺少可用凭据，已跳过该出口".to_string());
     }

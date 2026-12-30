@@ -92,7 +92,7 @@ async fn pick(
         match result {
             Ok(()) => {
                 if port != preferred {
-                    warnings.push(format!("{label} {preferred} 暂不可用，本次使用 {port}；原因 / Unavailable, using {port}: {reason}。未确认属于其他软件 / Owner not identified"));
+                    warnings.push(format!("{label} {preferred} 暂不可用，改用 {port}；原因 / Unavailable, using {port}: {reason}。未确认属于其他软件 / Owner not identified"));
                 }
                 return Ok(port);
             }
@@ -135,11 +135,153 @@ async fn available(port: u16, helper: bool) -> io::Result<()> {
     crate::platform::probe_local_listener(port)
 }
 
+/// 选择不与本次其余入口冲突的随机回环端口。禁止动外部复用服务。
+pub(super) fn free_port(reserved: &[u16]) -> CmdResult<u16> {
+    for _ in 0..32 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|err| CommandError::new("port", err.to_string()))?;
+        let port = listener.local_addr()?.port();
+        if !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    Err(CommandError::new(
+        "port",
+        "没有可用端口 / No available port",
+    ))
+}
+
+fn adjust(
+    config: &mut labvpn_core::AppConfig,
+    all: bool,
+    owned: [Option<u16>; 4],
+) -> CmdResult<Vec<String>> {
+    let dual = config.dual_campus();
+    let first = &mut config.campus_vpn;
+    let second = &mut config.tongji_vpn;
+    let mut reserved = vec![
+        first
+            .port_forwarding
+            .as_ref()
+            .and_then(|p| p.bind_port())
+            .unwrap_or(0),
+        super::helper::default_port(),
+    ];
+    if first.enabled && !first.managed {
+        reserved.push(first.socks_port);
+    }
+    if dual && !second.managed {
+        reserved.push(second.socks_port);
+    }
+    let mut avoid = vec![
+        first.socks_port,
+        second.socks_port,
+        config.engine.mixed_port,
+        config.engine.controller_port,
+    ];
+    avoid.extend(owned.into_iter().flatten());
+    avoid.extend(&reserved);
+    let mut notices = vec![];
+    for (index, (port, eligible, label)) in [
+        (&mut config.engine.mixed_port, all, "混合端口 / Mixed port"),
+        (
+            &mut config.engine.controller_port,
+            all,
+            "控制端口 / Controller port",
+        ),
+        (
+            &mut first.socks_port,
+            first.enabled && first.managed,
+            "校内端口 / Campus port",
+        ),
+        (
+            &mut second.socks_port,
+            dual && second.managed,
+            "同济端口 / Tongji port",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if eligible
+            && (reserved.contains(port)
+                || *port == 0
+                || (owned[index] != Some(*port)
+                    && crate::platform::probe_local_listener(*port).is_err()))
+        {
+            let next = match free_port(&avoid) {
+                Ok(port) => port,
+                // 自动模式交给管理器回报 portBusy，仍允许其余出口连接。
+                Err(_) if !all => continue,
+                Err(err) => return Err(err),
+            };
+            notices.push(format!(
+                "{label} {port} 不可用，已换为 {next} / Changed to {next}"
+            ));
+            *port = next;
+            avoid.push(next);
+        }
+        if eligible || index < 2 {
+            reserved.push(*port);
+        }
+    }
+    Ok(notices)
+}
+
+/// 持有连接锁，跳过仍由当前管理器持有的监听器；保存成功后再交给生成器。
+pub(super) async fn prepare(
+    state: &crate::state::AppState,
+    all: bool,
+) -> CmdResult<(labvpn_core::AppConfig, Vec<String>)> {
+    let engine = state.engine.status().await;
+    let owned = [
+        engine.running.then_some(engine.mixed_port),
+        engine.running.then_some(engine.controller_port),
+        state.vpn.owned_port().await,
+        state.tongji.owned_port().await,
+    ];
+    let _profiles = state.subscription_operation.lock().await;
+    let mut config = state.config_snapshot();
+    let notices = adjust(&mut config, all, owned)?;
+    if !notices.is_empty() {
+        state.save_config(config.clone())?;
+        for notice in &notices {
+            state.logs.info("ports", notice);
+        }
+    }
+    Ok((config, notices))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn repair_respects_owners_and_both_campuses() {
+        let busy = (0..4)
+            .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+            .collect::<Vec<_>>();
+        let [a, b, c, d] = std::array::from_fn(|i| busy[i].local_addr().unwrap().port());
+        let mut cfg = labvpn_core::AppConfig::default();
+        cfg.engine.mixed_port = a;
+        cfg.engine.controller_port = b;
+        cfg.campus_vpn.socks_port = c;
+        cfg.campus_vpn.enabled = true;
+        cfg.tongji_vpn.enabled = true;
+        cfg.tongji_vpn.socks_port = d;
+        let mut copy = cfg.clone();
+        assert_eq!(adjust(&mut copy, false, [None; 4]).unwrap().len(), 2);
+        assert_ne!(copy.campus_vpn.socks_port, copy.tongji_vpn.socks_port);
+        assert_eq!(copy.engine.mixed_port, a);
+        assert!(adjust(&mut cfg, true, [Some(a), Some(b), Some(c), Some(d)])
+            .unwrap()
+            .is_empty());
+        cfg.campus_vpn.managed = false;
+        assert_eq!(adjust(&mut cfg, true, [None; 4]).unwrap().len(), 3);
+        assert_eq!(cfg.campus_vpn.socks_port, c);
+    }
 
     #[tokio::test]
     async fn active_listener_is_unavailable_in_both_modes() {

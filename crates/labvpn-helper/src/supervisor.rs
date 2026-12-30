@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::time::Duration;
 use std::time::Instant;
 
@@ -40,7 +39,9 @@ struct Inner {
 impl Supervisor {
     /// 创建托管器（不启动），并清理上次异常退出遗留的核心进程与残留 TUN 路由。
     pub fn new(core_path: PathBuf, workdir: PathBuf) -> Self {
-        cleanup_stale(&workdir);
+        if let Err(error) = cleanup_stale(&workdir, &core_path) {
+            logging::error(&error);
+        }
         tun_guard::cleanup_stale_tun_routes(None);
         let log_path = workdir.join("core.log");
         Self {
@@ -82,6 +83,7 @@ impl Supervisor {
         }
 
         let result = (|| {
+            cleanup_stale(&self.workdir, &self.core_path)?;
             cleanup_sensitive(&mut inner);
             fs::create_dir_all(&self.workdir).map_err(|err| format!("创建工作目录失败: {err}"))?;
             let rules_dir = self.workdir.join("rules");
@@ -169,20 +171,35 @@ impl Supervisor {
                 .arg("-f")
                 .arg(&config_path)
                 .stdin(Stdio::null())
-                .stdout(Stdio::from(stdout))
-                .stderr(Stdio::from(stderr));
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             let tun_plan = tun_guard::plan_from_config(config_yaml);
             tun_guard::cleanup_stale_tun_routes(tun_plan.as_ref());
 
-            let child = command
+            let mut child = command
                 .spawn()
                 .map_err(|err| format!("启动核心失败（{}）: {err}", self.core_path.display()))?;
             let pid = child.id();
-            let _ = write_file(
-                &self.workdir.join("mihomo.pid"),
-                format!("{pid}\n").as_bytes(),
-                false,
-            );
+            let record = || -> io::Result<()> {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    crate::sidecar::assign_job(child.as_raw_handle())?;
+                }
+                forward_log(child.stdout.take(), stdout)?;
+                forward_log(child.stderr.take(), stderr)?;
+                write_file(
+                    &self.workdir.join("mihomo.pid"),
+                    format!("{pid}\n").as_bytes(),
+                    false,
+                )
+            };
+            if let Err(err) = record() {
+                terminate(&mut child).map_err(|err| err.to_string())?;
+                return Err(format!(
+                    "核心进程登记失败 / Could not register core process: {err}"
+                ));
+            }
             inner.child = Some(child);
             inner.started_at = Some(Instant::now());
             inner.last_error = None;
@@ -217,16 +234,16 @@ impl Supervisor {
             terminate(child)
                 .map_err(|err| format!("核心停止未确认 / Core stop unconfirmed: {err}"))?;
             inner.child = None;
+            remove_pid_file(&self.workdir);
             logging::info(format!("核心已停止 pid={pid}"));
         }
-        remove_pid_file(&self.workdir);
+        cleanup_stale(&self.workdir, &self.core_path)?;
         cleanup_sensitive(&mut inner);
         inner.started_at = None;
         inner.config_generation = None;
-        // 等待极短窗口让内核摘除 utun，并显式清理残留路由避免重连时出现 file exists
+        // 进程退出后显式清理残留路由。
         #[cfg(target_os = "macos")]
         {
-            std::thread::sleep(std::time::Duration::from_millis(80));
             tun_guard::cleanup_stale_tun_routes(prev_plan.as_ref());
         }
         #[cfg(not(target_os = "macos"))]
@@ -284,6 +301,27 @@ impl Supervisor {
     }
 }
 
+/// 两个管道独立排空，过滤发生在任何内容写入 core.log 之前。
+fn forward_log<R: io::Read + Send + 'static>(
+    pipe: Option<R>,
+    mut file: fs::File,
+) -> io::Result<()> {
+    use io::{BufRead, Write};
+    let pipe = pipe.ok_or(io::ErrorKind::BrokenPipe)?;
+    std::thread::Builder::new()
+        .name("core-log".into())
+        .spawn(move || {
+            for bytes in io::BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&bytes);
+                if let Some(value) = labvpn_core::conn_log::for_log(line.trim_end()) {
+                    // 即使磁盘写入失败也继续读，避免堵住核心。
+                    let _ = file.write_all(format!("{value}\n").as_bytes());
+                }
+            }
+        })?;
+    Ok(())
+}
+
 fn terminate(child: &mut Child) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
@@ -307,7 +345,14 @@ fn terminate(child: &mut Child) -> io::Result<()> {
             return Err(err);
         }
     }
-    child.wait().map(|_| ())
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 fn status_locked(log_path: &Path, inner: &mut Inner) -> CoreStatus {
@@ -476,14 +521,22 @@ fn write_file(path: &Path, content: &[u8], private: bool) -> std::io::Result<()>
 }
 
 /// 清理上次异常退出遗留的核心进程与含密码配置。
-fn cleanup_stale(workdir: &Path) {
+fn cleanup_stale(workdir: &Path, binary: &Path) -> Result<(), String> {
     let pid_file = workdir.join("mihomo.pid");
-    if let Ok(text) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid_alive(pid) && process_is_core(pid) {
-                kill_pid(pid);
-                logging::warn(format!("已清理遗留核心进程 pid={pid}"));
-            }
+    let text = match fs::read_to_string(&pid_file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(format!(
+                "无法读取 mihomo.pid / Cannot read mihomo.pid: {err}"
+            ))
+        }
+    };
+    if let Ok(pid) = text.trim().parse::<u32>() {
+        if crate::sidecar::retire(pid, binary, workdir, false)
+            .map_err(|e| format!("mihomo pid={pid} 清理失败: {e}"))?
+        {
+            logging::warn(format!("已清理遗留核心进程 pid={pid}"));
         }
     }
     remove_pid_file(workdir);
@@ -500,62 +553,11 @@ fn cleanup_stale(workdir: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 fn remove_pid_file(workdir: &Path) {
     let _ = fs::remove_file(workdir.join("mihomo.pid"));
-}
-
-#[cfg(unix)]
-fn process_is_core(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains("mihomo")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn process_is_core(pid: u32) -> bool {
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains("mihomo")
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    process_is_core(pid)
-}
-
-#[cfg(unix)]
-fn kill_pid(pid: u32) {
-    let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-}
-
-#[cfg(windows)]
-fn kill_pid(pid: u32) {
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status();
 }
 
 #[cfg(test)]

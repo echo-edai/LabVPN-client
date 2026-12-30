@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
+use super::child::{self, Listener};
 use super::rule_runtime::{ExpectedImport, ImportState, ImportStatus};
 use crate::dto::{EngineStatus, ProxyGroupInfo};
 use crate::error::{CmdResult, CommandError};
@@ -77,6 +78,7 @@ struct Inner {
     status: EngineStatus,
     child: Option<Child>,
     pid_file: Option<PathBuf>,
+    verify_ports: bool,
     api: Option<MihomoApi>,
     expected_import: Option<Arc<ExpectedImport>>,
     traffic_task: Option<tokio::task::JoinHandle<()>>,
@@ -105,6 +107,7 @@ impl EngineManager {
                 status: EngineStatus::idle(mixed_port, controller_port),
                 child: None,
                 pid_file: None,
+                verify_ports: false,
                 api: None,
                 expected_import: None,
                 traffic_task: None,
@@ -127,7 +130,7 @@ impl EngineManager {
                     Ok(Some(status)) => {
                         inner.status.state = "error".to_string();
                         inner.status.running = false;
-                        inner.status.pid = None;
+                        // 端口核验完成前保留 PID，便于清理失败时定位。
                         inner.status.last_error = Some(format!("核心进程已退出（{status}）"));
                     }
                     Ok(None) => {}
@@ -158,6 +161,14 @@ impl EngineManager {
 
     async fn start_once(&self, request: &StartRequest) -> CmdResult<EngineStatus> {
         let mut inner = self.inner.lock().await;
+        let cancelled = || {
+            let state = self.app.state::<AppState>();
+            state.disconnect_epoch.load(Ordering::Acquire) != request.epoch
+                || state.exiting.load(Ordering::Acquire)
+        };
+        if cancelled() {
+            return Err(CommandError::cancelled());
+        }
         if inner.status.running {
             return Ok(inner.status.clone());
         }
@@ -219,6 +230,7 @@ impl EngineManager {
                     return Err(err);
                 }
             }
+            inner.status.pid = helper_session.as_ref().and_then(|status| status.pid);
             inner.attached = true;
             self.logs.info("core", "已通过特权 helper 启动 TUN 核心");
             // 尾部跟随 helper 的 core.log，把连接日志按分类写入日志页
@@ -232,7 +244,7 @@ impl EngineManager {
                 )
             })?;
             // 清理上一次异常退出遗留的核心进程与含密码的配置
-            cleanup_stale_core(&request.workdir);
+            cleanup_stale_core(&request.workdir, Some(&core_path)).await?;
             if let Err(err) = self.prepare_direct_workdir(
                 &request.workdir,
                 &request.config_path,
@@ -298,14 +310,29 @@ impl EngineManager {
                 if let Some(stderr) = stderr {
                     let mut lines = BufReader::new(stderr).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        logs_err.warn("core", line);
+                        push_mihomo_line(&logs_err, &line);
                     }
                 }
             }));
             let pid = child.id();
             let pid_file = request.workdir.join("mihomo.pid");
-            if let Some(pid_value) = pid {
-                let _ = write_private_file(&pid_file, format!("{pid_value}\n").as_bytes(), false);
+            if let Err(err) = child::register(
+                &child,
+                &pid_file,
+                &core_path,
+                vec![
+                    Listener::local(request.mixed_port),
+                    Listener::local(request.controller_port),
+                ],
+            ) {
+                child::terminate(&mut child, "mihomo", pid.unwrap_or_default(), &[]).await?;
+                self.cleanup_start_artifacts(
+                    request.mode,
+                    &request.config_path,
+                    &request.workdir,
+                    &asset_paths,
+                );
+                return Err(err);
             }
             inner.pid_file = Some(pid_file);
             inner.child = Some(child);
@@ -326,6 +353,16 @@ impl EngineManager {
         let mut version = None;
         let mut last_helper_check = Instant::now();
         while Instant::now() < deadline {
+            if cancelled() {
+                let _ = self.cleanup_locked(&mut inner).await;
+                self.cleanup_start_artifacts(
+                    request.mode,
+                    &request.config_path,
+                    &request.workdir,
+                    &asset_paths,
+                );
+                return Err(CommandError::cancelled());
+            }
             if let Some(child) = inner.child.as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     let message = format!("核心启动失败（{status}），请查看日志");
@@ -375,12 +412,12 @@ impl EngineManager {
                     }
                 }
             }
-            match api.version().await {
-                Ok(found) => {
+            match tokio::time::timeout(Duration::from_secs(1), api.version()).await {
+                Ok(Ok(found)) => {
                     version = Some(found);
                     break;
                 }
-                Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                _ => tokio::time::sleep(Duration::from_millis(300)).await,
             }
         }
         let Some(version) = version else {
@@ -441,6 +478,7 @@ impl EngineManager {
             return Err(CommandError::new("engine", message));
         }
 
+        inner.verify_ports = true;
         // helper 仅在收到当前会话的就绪确认后清理，禁止定时删除新会话文件。
         if request.mode == EngineMode::Tun {
             if let Err(reason) = wait_tun_ready_or_fail_fast(
@@ -448,9 +486,14 @@ impl EngineManager {
                 &core_log_path,
                 core_log_offset,
                 TUN_READY_TIMEOUT,
+                cancelled,
             )
             .await
             {
+                if cancelled() {
+                    let _ = self.cleanup_locked(&mut inner).await;
+                    return Err(CommandError::cancelled());
+                }
                 let mut error = CommandError::new(
                     "tun_not_ready",
                     format!(
@@ -500,7 +543,6 @@ impl EngineManager {
                 self.emit_status(&inner.status);
                 return Err(err);
             }
-            inner.status.pid = session.and_then(|status| status.pid);
             inner.status.tun_enabled = true;
         }
 
@@ -516,10 +558,6 @@ impl EngineManager {
 
         // 首次连接要下载规则集，核心在此期间会断开所有连接；等它开始转发再报告已连接。
         let waiting = Instant::now();
-        let cancelled = || {
-            let state = self.app.state::<AppState>();
-            state.disconnect_epoch.load(Ordering::Acquire) != request.epoch
-        };
         match api
             .wait_forwarding(request.mixed_port, FORWARDING_TIMEOUT, cancelled)
             .await
@@ -632,36 +670,53 @@ impl EngineManager {
             task.abort();
         }
         let mut error = None;
+        let pid = inner.status.pid.unwrap_or_default();
+        let ports = [
+            Listener::local(inner.status.mixed_port),
+            Listener::local(inner.status.controller_port),
+        ];
+        let verify = inner.verify_ports;
         if inner.status.helper_mode && !inner.helper_token.is_empty() && inner.helper_port != 0 {
             let port = inner.helper_port;
             let token = inner.helper_token.clone();
             match helper::stop_core(port, &token).await {
                 Ok(_) => {
-                    inner.helper_token.clear();
-                    inner.helper_port = 0;
+                    if verify {
+                        if let Err(err) = child::verify("mihomo", pid, &ports).await {
+                            error = Some(err.to_string());
+                        }
+                    }
+                    if error.is_none() {
+                        inner.helper_token.clear();
+                        inner.helper_port = 0;
+                    }
                 }
                 Err(err) => {
-                    let message = format!("通过 helper 停止核心未确认，请安全断开重试 / Helper stop unconfirmed; retry safe disconnect: {err}");
+                    let message = format!("mihomo PID={pid} ports={ports:?} 通过 helper 停止核心未确认，请安全断开重试 / Helper stop unconfirmed; retry safe disconnect: {err}");
                     self.logs.error("engine", message.clone());
                     error = Some(message);
                 }
             }
         }
         inner.attached = false;
-        if let Some(mut child) = inner.child.take() {
-            // kill 会等待进程结束；失败保留句柄供下次重试。
-            if let Err(err) = child.kill().await {
-                if !matches!(child.try_wait(), Ok(Some(_))) {
-                    error = Some(format!("核心退出未确认 / Core exit unconfirmed: {err}"));
-                    inner.child = Some(child);
-                }
+        if let Some(child) = inner.child.as_mut() {
+            if let Err(err) =
+                child::terminate(child, "mihomo", pid, if verify { &ports } else { &[] }).await
+            {
+                error = Some(err.to_string());
+            } else {
+                inner.child = None;
             }
         }
         inner.api = None;
         inner.expected_import = None;
         if error.is_none() {
+            inner.verify_ports = false;
             if let Some(pid_file) = inner.pid_file.take() {
-                let _ = std::fs::remove_file(pid_file);
+                if let Err(err) = child::remove(&pid_file) {
+                    inner.pid_file = Some(pid_file);
+                    return Some(err.to_string());
+                }
             }
         }
         error
@@ -862,10 +917,17 @@ async fn wait_tun_ready_or_fail_fast(
     log_path: &Path,
     log_offset: u64,
     timeout: Duration,
+    cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     loop {
-        if matches!(api.tun_active().await, Ok(true)) {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(1), api.tun_active()).await,
+            Ok(Ok(true))
+        ) {
             return Ok(());
         }
         if let Some(reason) = detect_tun_init_error(log_path, log_offset) {
@@ -892,11 +954,16 @@ fn detect_tun_init_error(log_path: &Path, offset: u64) -> Option<String> {
         .find(|line| {
             line.contains("Start TUN listening error") || line.contains("configure tun interface")
         })
-        .map(|line| line.trim().to_string())
+        .and_then(conn_log::for_log)
+        .map(|line| line.into_owned())
 }
 
 /// 把 mihomo 单行日志按「连接分类 / 普通核心日志」写入日志页。
 fn push_mihomo_line(logs: &LogStore, line: &str) {
+    let Some(safe) = conn_log::for_log(line) else {
+        return;
+    };
+    let line = safe.as_ref();
     if let Some(category) = conn_log::classify(line) {
         logs.info(category.source(), line);
     } else if line.contains("level=warning") {
@@ -1047,26 +1114,27 @@ pub(crate) fn secure_remove(path: &Path) {
 }
 
 /// 清理上次异常退出遗留的核心进程（读取工作目录下的 PID 文件）与含密码的配置。
-pub fn cleanup_stale_core(workdir: &Path) {
-    let pid_file = workdir.join("mihomo.pid");
-    if let Ok(text) = std::fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            if pid_alive(pid) && process_matches(pid, "mihomo") {
-                kill_pid(pid);
-            }
-        }
-        let _ = std::fs::remove_file(&pid_file);
-    }
+pub async fn cleanup_stale_core(workdir: &Path, binary: Option<&Path>) -> CmdResult<()> {
+    child::recover(workdir, "mihomo.pid", binary, false).await?;
     let config = workdir.join("config.yaml");
     if config.exists() {
         secure_remove(&config);
+        child::remove(&config)?;
     }
     let keys_dir = workdir.join("keys");
-    if let Ok(entries) = std::fs::read_dir(&keys_dir) {
-        for entry in entries.flatten() {
-            secure_remove(&entry.path());
+    if keys_dir.is_symlink() {
+        return Err(child::cleanup_error(
+            "拒绝跟随密钥目录链接 / Unsafe key directory",
+        ));
+    }
+    if keys_dir.try_exists()? {
+        for entry in std::fs::read_dir(&keys_dir)? {
+            let path = entry?.path();
+            secure_remove(&path);
+            child::remove(&path)?;
         }
     }
+    Ok(())
 }
 
 /// 等待本地端口可连接。
@@ -1082,64 +1150,4 @@ async fn wait_port_open(port: u16, timeout: Duration) -> bool {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
     false
-}
-
-#[cfg(unix)]
-pub(crate) fn process_matches(pid: u32, needle: &str) -> bool {
-    let needle = needle.to_ascii_lowercase();
-    crate::platform::hidden_command("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains(&needle)
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-pub(crate) fn process_matches(pid: u32, needle: &str) -> bool {
-    let needle = needle.to_ascii_lowercase();
-    crate::platform::hidden_command("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .to_ascii_lowercase()
-                .contains(&needle)
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    crate::platform::hidden_command("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    crate::platform::hidden_command("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
-}
-
-#[cfg(unix)]
-pub(crate) fn kill_pid(pid: u32) {
-    let _ = crate::platform::hidden_command("kill")
-        .args(["-9", &pid.to_string()])
-        .status();
-}
-
-#[cfg(windows)]
-pub(crate) fn kill_pid(pid: u32) {
-    let _ = crate::platform::hidden_command("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status();
 }

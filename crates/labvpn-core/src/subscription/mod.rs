@@ -3,6 +3,8 @@
 //! 本模块只做**纯解析**；网络拉取在应用层完成。
 
 mod links;
+mod nodes;
+pub use nodes::Catalog;
 
 pub use links::percent_decode;
 
@@ -218,14 +220,23 @@ impl PreparedSubscription<'_> {
                 self.skipped, self.skipped
             ));
         }
-        if self.profile.proxy_count() == 0 && self.profile.provider_names.is_empty() {
+        let names = Catalog::from_profile(self)
+            .map(|catalog| {
+                catalog
+                    .nodes
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| self.profile.proxy_names.clone());
+        if names.is_empty() && self.profile.provider_names.is_empty() {
             warnings.push("订阅中没有找到节点（proxies 为空）".to_string());
         }
         SubscriptionSummary {
             format: self.format,
-            proxy_count: self.profile.proxy_count(),
+            proxy_count: names.len(),
             group_count: self.profile.group_names.len(),
-            proxy_names: self.profile.proxy_names.iter().take(200).cloned().collect(),
+            proxy_names: names.into_iter().take(200).collect(),
             traffic: None,
             warnings,
         }

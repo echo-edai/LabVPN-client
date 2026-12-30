@@ -1,6 +1,7 @@
 //! 业务服务层：编排、引擎、VPN、订阅、检测、系统集成。
 
 pub mod campus;
+mod child;
 pub mod config;
 pub mod core_bin;
 pub(crate) mod dual;
@@ -11,6 +12,7 @@ pub mod live_route;
 mod login_window;
 pub mod logs;
 pub mod mihomo_api;
+pub mod nodes;
 pub mod orchestrator;
 mod ports;
 pub mod proxy_guard;

@@ -247,8 +247,12 @@ pub fn outbound_interface(
 
 /// 系统默认路由使用的本机地址；UDP `connect` 只查路由表，不发送数据。
 pub fn default_route_ip() -> Option<IpAddr> {
+    route_ip(Ipv4Addr::new(223, 5, 5, 5))
+}
+
+fn route_ip(destination: Ipv4Addr) -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(223, 5, 5, 5), 53)).ok()?;
+    socket.connect((destination, 53)).ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
 
@@ -694,15 +698,11 @@ mod tests {
     }
 
     #[test]
-    fn default_route_ip_belongs_to_this_machine() {
-        // 无网络的环境查不到路由，此时允许为空
-        if let Some(ip) = default_route_ip() {
-            let ips: Vec<_> = collect_interfaces()
-                .into_iter()
-                .map(|iface| iface.ip)
-                .collect();
-            assert!(ips.contains(&Some(ip)), "{ip} 不在 {ips:?}");
-        }
+    fn loopback_route_uses_local_address() {
+        assert_eq!(
+            route_ip(Ipv4Addr::LOCALHOST),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
     }
 
     #[test]

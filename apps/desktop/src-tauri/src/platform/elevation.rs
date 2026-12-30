@@ -19,6 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 pub struct ElevatedProcess(OwnedHandle);
 
 impl ElevatedProcess {
+    /// 清理失败时报告确切的进程号。
+    pub fn pid(&self) -> u32 {
+        unsafe { windows::Win32::System::Threading::GetProcessId(HANDLE(self.0.as_raw_handle())) }
+    }
+
     /// 已退出时返回退出码。
     pub fn exit_code(&self) -> Option<u32> {
         let handle = HANDLE(self.0.as_raw_handle());

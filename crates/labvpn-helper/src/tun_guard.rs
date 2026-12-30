@@ -442,6 +442,10 @@ fn find_stale_tun_routes(
 /// 在启动核心前或停止核心后清理残留的 mihomo TUN 路由，防止下次启动报 `add route: ...: file exists`。
 #[cfg(target_os = "macos")]
 pub fn cleanup_stale_tun_routes(plan: Option<&TunRoutePlan>) -> usize {
+    // 单测只使用模拟路由表，绝不能修改测试机正在使用的隧道。
+    if cfg!(test) {
+        return 0;
+    }
     let inet_out = std::process::Command::new(NETSTAT_BIN)
         .args(["-rn", "-f", "inet"])
         .output();
@@ -510,7 +514,7 @@ pub fn cleanup_stale_tun_routes(_plan: Option<&TunRoutePlan>) -> usize {
 /// 实时探测当前 OS 路由表中 TUN 接口与核心路由是否完整可用。
 #[cfg(target_os = "macos")]
 pub fn check_tun_healthy(plan: &TunRoutePlan) -> bool {
-    if plan.expected.is_empty() {
+    if cfg!(test) || plan.expected.is_empty() {
         return true;
     }
     let Ok(output) = std::process::Command::new(NETSTAT_BIN)

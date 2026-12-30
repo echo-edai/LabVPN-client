@@ -38,6 +38,8 @@ pub struct AppState {
     pub logs: Arc<LogStore>,
     /// 引擎
     pub engine: EngineManager,
+    /// 测速只在登记时持有连接锁。
+    pub nodes: crate::services::nodes::Tests,
     /// 校内 VPN
     pub vpn: VpnManager,
     /// 双校连接的进程、认证等待与心跳各自独立。
@@ -75,9 +77,6 @@ impl AppState {
     /// 初始化状态（加载配置、密钥、解析核心）。
     pub fn new(app: &AppHandle) -> CmdResult<Self> {
         let paths = AppPaths::init(app)?;
-        // 清理上次异常退出遗留的核心与校内 VPN 进程，避免端口或临时文件残留
-        crate::services::engine::cleanup_stale_core(&paths.core_dir);
-        crate::services::vpn::cleanup_stale_vpn(&paths.vpn_dir);
         let logs = Arc::new(LogStore::new(&paths.app_log_file));
         let (config, warnings) = config_service::load(&paths);
         for warning in &warnings {
@@ -95,7 +94,6 @@ impl AppState {
         let mut tongji_paths = paths.clone();
         tongji_paths.vpn_dir = paths.vpn_dir.join("tongji");
         std::fs::create_dir_all(&tongji_paths.vpn_dir)?;
-        crate::services::vpn::cleanup_stale_vpn(&tongji_paths.vpn_dir);
         let resolved = core_bin::resolve_core(app, &paths);
         let mut core_info = core_bin::core_info(&resolved);
         if let Some(path) = resolved.path.as_deref() {
@@ -120,6 +118,7 @@ impl AppState {
             secrets: Arc::new(secrets),
             logs,
             engine,
+            nodes: Default::default(),
             vpn,
             tongji,
             tongji_paths,
@@ -149,8 +148,9 @@ impl AppState {
 
     /// 保存配置（内存 + 磁盘）。
     pub fn save_config(&self, config: AppConfig) -> CmdResult<()> {
-        config_service::save(&self.paths, &config)?;
-        if let Ok(mut guard) = self.config.write() {
+        {
+            let mut guard = self.config.write().unwrap_or_else(|err| err.into_inner());
+            config_service::save(&self.paths, &config)?;
             *guard = config;
         }
         // 语言和校内 VPN 开关会显示在托盘上。

@@ -106,7 +106,12 @@ fn dual_campus_only_blocks_the_unavailable_school() {
             on_campus,
             ..Default::default()
         };
-        let plan = generate(&config, &ctx).unwrap().plan;
+        let generated = generate(&config, &ctx).unwrap();
+        assert!(!generated
+            .warnings
+            .iter()
+            .any(|line| line.contains("VPN 尚未连接")));
+        let plan = generated.plan;
         let group = |name| plan.groups.iter().find(|g| g.name == name).unwrap().members[0].as_str();
         assert_eq!(group(names::GROUP_CAMPUS), expected_fudan);
         assert_eq!(group(names::GROUP_TONGJI), expected_tongji);

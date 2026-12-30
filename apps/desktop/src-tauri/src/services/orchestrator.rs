@@ -45,6 +45,25 @@ struct BuiltRuntime {
 pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
     let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    start_locked(state, epoch_before).await
+}
+
+pub(crate) fn check_epoch(state: &AppState, epoch: u64) -> CmdResult<()> {
+    if state.exiting.load(Ordering::Acquire)
+        || state.disconnect_epoch.load(Ordering::Acquire) != epoch
+    {
+        return Err(CommandError::cancelled());
+    }
+    if !state.startup_ready.load(Ordering::Acquire) {
+        return Err(CommandError::new(
+            "lifecycle",
+            "正在清理，请稍后再试 / Cleanup is still in progress",
+        ));
+    }
+    Ok(())
+}
+
+async fn start_locked(state: &AppState, epoch_before: u64) -> CmdResult<ConnectResult> {
     if !state.startup_ready.load(Ordering::Acquire) || state.exiting.load(Ordering::Acquire) {
         let detail = state
             .startup_error
@@ -69,8 +88,10 @@ pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
         .connection_requested
         .store(result.is_ok() && still_current, Ordering::Release);
     if result.is_err() || !still_current {
-        stop_core(state).await;
-        dual::stop_all(state, &state.config_snapshot()).await;
+        cleanup_locked(state, false, false).await?;
+    }
+    if !still_current {
+        return Err(CommandError::cancelled());
     }
     result
 }
@@ -92,8 +113,10 @@ async fn connect_steps(
     interactive: bool,
     expected_epoch: u64,
 ) -> CmdResult<ConnectResult> {
+    state.nodes.wait_cancelled().await;
     let mut config = state.config_snapshot();
     if state.engine.is_running().await {
+        check_epoch(state, expected_epoch)?;
         let engine = state.engine.status().await;
         if engine.state == "error" {
             return Err(CommandError::new(
@@ -145,6 +168,11 @@ async fn connect_steps(
             });
         }
     }
+    check_epoch(state, expected_epoch)?;
+    dual::prepare(state, &config).await;
+    prepare_vpn(state, &config.campus_vpn).await;
+    let (updated, mut warnings) = super::ports::prepare(state, false).await?;
+    config = updated;
     let errors: Vec<String> = config
         .validate()
         .into_iter()
@@ -158,10 +186,14 @@ async fn connect_steps(
     }
     state.engine.begin_connecting().await;
 
-    let mut warnings: Vec<String> = Vec::new();
-
     // 0) 清理上次异常退出遗留的核心（避免端口被自己的旧进程占用）
-    crate::services::engine::cleanup_stale_core(&state.paths.core_dir);
+    super::engine::cleanup_stale_core(
+        &state.paths.core_dir,
+        core_bin::resolve_core(&state.app, &state.paths)
+            .path
+            .as_deref(),
+    )
+    .await?;
 
     // 1) 校园网检测
     let campus_status = if config.campus_vpn.auto_detect_campus {
@@ -175,6 +207,7 @@ async fn connect_steps(
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
 
     // 2) 先核验固定入口，端口冲突时不要发起新的校内 VPN 登录。
+    check_epoch(state, expected_epoch)?;
     let want_tun = config.engine.tun.enabled;
     let (helper_port, helper_token, helper_ready) =
         helper_readiness(state, want_tun, interactive, &mut warnings).await;
@@ -216,12 +249,20 @@ async fn connect_steps(
         mode == EngineMode::Tun,
     )
     .await?;
-    config.engine.controller_port = controller;
+    if controller != config.engine.controller_port {
+        let _profile = state.subscription_operation.lock().await;
+        let mut saved = state.config_snapshot();
+        // 用户可能在授权期间改过设置，不覆盖更新的选择。
+        if saved.engine.controller_port == config.engine.controller_port {
+            saved.engine.controller_port = controller;
+            state.save_config(saved)?;
+        }
+        config.engine.controller_port = controller;
+    }
     warnings.extend(port_warnings);
 
     // 3) 仅连接参数或凭据变化才重新登录，避免无关设置打断校内 SSH。
-    dual::prepare(state, &config).await;
-    prepare_vpn(state, &config.campus_vpn).await;
+    check_epoch(state, expected_epoch)?;
     let vpn_status = if !config.campus_vpn.enabled {
         state.vpn.stop(&config.campus_vpn).await
     } else if skip_vpn {
@@ -241,42 +282,25 @@ async fn connect_steps(
             .await
         {
             Ok(status) => status,
-            Err(err) => {
-                // VPN 失败不阻断整体连接：相关流量会不可达，但其它分流仍可用。
-                warnings.push(format!("校内 VPN 启动失败：{err}"));
-                state.vpn.status(&config.campus_vpn).await
-            }
+            Err(err) if err.code == "cleanup" => return Err(err),
+            Err(_) => state.vpn.status(&config.campus_vpn).await,
         }
     };
 
     // 用户取消复旦认证时不能继续触发第二次登录。
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
-    {
-        dual::stop_all(state, &config).await;
-        return Err(CommandError::cancelled());
-    }
-    let tongji = dual::start(state, &config, interactive, &mut warnings).await;
+    check_epoch(state, expected_epoch)?;
+    let tongji = dual::start(state, &config, interactive).await?;
     // 4) 运行时上下文 + 生成配置
-    if state.exiting.load(Ordering::Acquire)
-        || state.disconnect_epoch.load(Ordering::Acquire) != expected_epoch
-    {
-        dual::stop_all(state, &config).await;
-        return Err(CommandError::cancelled());
-    }
+    check_epoch(state, expected_epoch)?;
     let built = build_runtime(state, &config, on_campus, mode == EngineMode::Tun).await?;
     warnings.extend(built.warnings.clone());
-    if vpn_status.state == "error" {
-        if let Some(error) = &vpn_status.last_error {
-            warnings.push(format!("校内 VPN 状态异常：{error}"));
-        }
-    }
     let generated = generator::generate(&config, &built.context)?;
     warnings.extend(generated.warnings.clone());
 
     // 5) 启动核心
     let resolved = core_bin::resolve_core(&state.app, &state.paths);
     let controller_secret = built.context.controller_secret.clone();
+    check_epoch(state, expected_epoch)?;
     let request = StartRequest {
         generated,
         imported_profile: config.routing.imported_rules.clone(),
@@ -303,6 +327,7 @@ async fn connect_steps(
         }
     }
     if !config.ui.setup_completed {
+        let _profiles = state.subscription_operation.lock().await;
         let mut updated = state.config_snapshot();
         updated.ui.setup_completed = true;
         if let Err(err) = state.save_config(updated) {
@@ -355,8 +380,10 @@ async fn connect_steps(
             .filter(|name| !name.is_empty());
         if let Some(name) = selected {
             match state.engine.select_proxy(names::GROUP_PROXY, name).await {
-                Ok(()) => state.logs.info("engine", format!("已固定代理节点：{name}")),
-                Err(err) => warnings.push(format!("切换代理节点失败（{name}）：{err}")),
+                Ok(()) => state.logs.info("engine", "已应用手动选择的节点"),
+                Err(err) => {
+                    warnings.push(format!("切换代理节点失败 / Could not select node: {err}"))
+                }
             }
         }
     }
@@ -393,46 +420,125 @@ async fn connect_steps(
     })
 }
 
-/// 断开：停核心 → 停 VPN → 恢复系统代理。
+/// 等连接锁之前先中断认证；后到的断开可以取消一个正在清理的重连。
+async fn interrupt(state: &AppState) -> (u64, tokio::sync::MutexGuard<'_, ()>) {
+    let epoch = state
+        .disconnect_epoch
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    state.connection_requested.store(false, Ordering::Release);
+    let _cancel = (state.vpn.cancel_inflight(), state.tongji.cancel_inflight());
+    state.nodes.cancel();
+    let lock = state.connection_operation.lock().await;
+    state.connection_requested.store(false, Ordering::Release);
+    (epoch, lock)
+}
+
+/// 断开，返回时所有本程序的监听器都已释放。
 pub async fn disconnect(state: &AppState) -> CmdResult<EngineStatus> {
-    state.disconnect_epoch.fetch_add(1, Ordering::AcqRel);
-    state.connection_requested.store(false, Ordering::Release);
-    state.vpn.cancel_inflight();
-    state.tongji.cancel_inflight();
+    let (_, _operation) = interrupt(state).await;
+    cleanup_locked(state, false, !state.startup_ready.load(Ordering::Acquire)).await
+}
+
+/// 重连全程持有同一把锁，不让监控在两步之间抢先重建。
+pub async fn restart(state: &AppState) -> CmdResult<ConnectResult> {
+    let (epoch, _operation) = interrupt(state).await;
+    let keep = helper::ON_DEMAND && state.config_snapshot().engine.tun.enabled;
+    cleanup_locked(state, keep, !state.startup_ready.load(Ordering::Acquire)).await?;
+    if let Err(err) = check_epoch(state, epoch) {
+        helper::close_temporary(state).await?;
+        return Err(err);
+    }
+    start_locked(state, epoch).await
+}
+
+/// 显式修复入口端口，不发起连接。
+pub async fn repair_ports(state: &AppState) -> CmdResult<OperationResult> {
+    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    check_epoch(state, epoch)?;
+    let (_, notices) = super::ports::prepare(state, true).await?;
+    let mut result = OperationResult::ok(if notices.is_empty() {
+        "端口可用 / Ports available"
+    } else {
+        "已修复并保存端口 / Ports repaired and saved"
+    });
+    result.detail = (!notices.is_empty()).then(|| notices.join("\n"));
+    Ok(result)
+}
+
+/// 启动、断开、退出与重连共享，任何一步失败也要继续回收其他资源。
+pub(super) async fn cleanup_locked(
+    state: &AppState,
+    keep_helper: bool,
+    recovering: bool,
+) -> CmdResult<EngineStatus> {
     state.connection_requested.store(false, Ordering::Release);
-    let config = state.config_snapshot();
-    let status = stop_core(state).await;
-    // stop 仅回收本管理器持有的子进程，外部复用实例保持原样。
-    dual::stop_all(state, &config).await;
-    crate::services::proxy_lease::restore(&state.paths.data_dir)
-        .map_err(|err| CommandError::new("systemProxy", err))?;
-    if status.state == "error" {
-        state.startup_ready.store(false, Ordering::Release);
-        return Err(CommandError::new(
-            "engine",
-            status
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
-        ));
+    let mut errors = vec![];
+    for attempt in 1..=2 {
+        errors.clear();
+        state.logs.info(
+            "cleanup",
+            format!("第 {attempt} 轮，停止测速并恢复系统代理"),
+        );
+        let status = stop_core(state).await;
+        if let Some(err) = &status.last_error {
+            errors.push(err.clone());
+        }
+        let config = state.config_snapshot();
+        state
+            .logs
+            .info("cleanup", "停止两校连接，核实进程和监听端口");
+        let stopped = dual::stop_all(state, &config).await;
+        if let Some(err) = &stopped.last_error {
+            errors.push(err.clone());
+        }
+        if let Err(err) = super::proxy_lease::restore(&state.paths.data_dir) {
+            errors.push(err.to_string());
+        }
+        if recovering {
+            if let Err(err) = super::startup::stop_previous_helper(state).await {
+                errors.push(err.to_string());
+            }
+        }
+        if !keep_helper && status.last_error.is_none() {
+            if let Err(err) = helper::close_temporary(state).await {
+                errors.push(err.to_string());
+            }
+        }
+        super::startup::sweep(state, status.last_error.is_none(), &mut errors).await;
+        if errors.is_empty() {
+            if let Ok(mut last) = state.startup_error.write() {
+                *last = None;
+            }
+            state.startup_ready.store(true, Ordering::Release);
+            state
+                .logs
+                .info("cleanup", "已确认后台进程退出、端口释放和系统代理恢复");
+            return Ok(status);
+        }
+        state.logs.warn(
+            "cleanup",
+            format!("第 {attempt} 轮仍有 {} 项未确认", errors.len()),
+        );
     }
-    if !state.startup_ready.load(Ordering::Acquire) {
-        super::startup::recover(state).await?;
+    state.startup_ready.store(false, Ordering::Release);
+    let detail = errors.join(" | ");
+    if let Ok(mut last) = state.startup_error.write() {
+        *last = Some(detail.clone());
     }
-    state.logs.info("orchestrator", "已断开连接");
-    Ok(status)
+    Err(super::child::cleanup_error(detail))
 }
 
 async fn stop_core(state: &AppState) -> EngineStatus {
+    state.nodes.wait_cancelled().await;
     // 先恢复路由入口，再关闭监听端口，缩短断网窗口。
     if let Err(err) = crate::services::proxy_lease::restore(&state.paths.data_dir) {
         state
             .logs
             .warn("orchestrator", format!("恢复系统代理失败：{err}"));
     }
-    let status = state.engine.stop().await;
-    status
+    state.engine.stop().await
 }
 
 /// 配置变更后应用（运行中则重启核心）。
@@ -461,17 +567,13 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
                 let still_current = !state.exiting.load(Ordering::Acquire)
                     && state.disconnect_epoch.load(Ordering::Acquire) == epoch_before;
                 if !still_current {
-                    state.connection_requested.store(false, Ordering::Release);
-                    stop_core(state).await;
-                    dual::stop_all(state, &state.config_snapshot()).await;
+                    cleanup_locked(state, false, false).await?;
                     return Err(CommandError::cancelled());
                 }
                 Ok(Some(result))
             }
             Err(err) => {
-                state.connection_requested.store(false, Ordering::Release);
-                stop_core(state).await;
-                dual::stop_all(state, &state.config_snapshot()).await;
+                cleanup_locked(state, false, false).await?;
                 Err(err)
             }
         }
@@ -516,7 +618,8 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
     let _operation = state.connection_operation.lock().await;
     state.vpn.allow_sign_in();
     state.tongji.allow_sign_in();
-    let config = state.config_snapshot();
+    check_epoch(state, epoch_before)?;
+    let (config, _) = super::ports::prepare(state, false).await?;
     if config.campus_vpn.enabled {
         validate_campus_ports(state, &config).await?;
     }
@@ -549,11 +652,7 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
     if state.disconnect_epoch.load(Ordering::Acquire) == epoch_before
         && !state.exiting.load(Ordering::Acquire)
     {
-        let mut warnings = Vec::new();
-        dual::start(state, &config, true, &mut warnings).await;
-        for warning in warnings {
-            state.logs.warn("vpn", warning);
-        }
+        dual::start(state, &config, true).await?;
     }
     status
 }
@@ -562,6 +661,7 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
 pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> {
     let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    check_epoch(state, epoch_before)?;
     let config = state.config_snapshot();
     if !config.campus_vpn.managed {
         validate_campus_ports(state, &config).await?;
@@ -604,6 +704,7 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
     if replaced {
         state.vpn.stop(&config.campus_vpn).await;
     }
+    check_epoch(state, epoch_before)?;
     let result = state
         .vpn
         .test(&config.campus_vpn, &state.secrets, &state.paths)
@@ -627,7 +728,7 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
     if let Err(err) = restored {
         state.logs.warn(
             "orchestrator",
-            format!("校园 VPN 测试后恢复连接失败：{err}"),
+            format!("校园 VPN 测试后恢复连接失败，错误类别={}", err.code),
         );
     }
     result
@@ -664,7 +765,7 @@ pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::Config
     if config.campus_vpn.managed
         && config.campus_vpn.protocol == labvpn_core::config::CampusVpnProtocol::ATrust
     {
-        state.vpn.cancel_inflight();
+        let _cancel = state.vpn.cancel_inflight();
         let live = state.vpn.status(&config.campus_vpn).await;
         if matches!(live.state.as_str(), "starting" | "running" | "reusing") {
             let _ = state.vpn.stop(&config.campus_vpn).await;
@@ -675,7 +776,7 @@ pub async fn clear_vpn_session(state: &AppState) -> CmdResult<crate::dto::Config
     }
     state.logs.info(
         "vpn",
-        format!("已清除缓存的 aTrust 登录会话 / Cleared cached aTrust session ({key})"),
+        "已清除缓存的 aTrust 登录会话 / Cleared cached aTrust session",
     );
     Ok(state.config_envelope())
 }
@@ -718,9 +819,9 @@ pub async fn validate_campus_ports(state: &AppState, config: &AppConfig) -> CmdR
 
 /// 独立停止校园 VPN，避免与恢复任务交错。
 pub async fn stop_vpn(state: &AppState) -> VpnStatus {
-    state.vpn.cancel_inflight();
-    state.tongji.cancel_inflight();
+    let cancel = (state.vpn.cancel_inflight(), state.tongji.cancel_inflight());
     let _operation = state.connection_operation.lock().await;
+    drop(cancel);
     let config = state.config_snapshot();
     if config.dual_campus() {
         let _ = dual::select_tongji(state, false).await;
@@ -766,6 +867,23 @@ pub async fn on_campus_changed(app: &AppHandle) {
         return;
     }
 
+    if check_epoch(&state, epoch_before).is_err() {
+        return;
+    }
+    let config = match super::ports::prepare(&state, false).await {
+        Ok((config, notices)) if notices.is_empty() => config,
+        Ok(_) => {
+            // 端口变更后必须同步替换运行中的校内出口。
+            rebuild_core(&state, epoch_before).await;
+            return;
+        }
+        Err(_) => {
+            state
+                .logs
+                .warn("vpn", "无法保存新的校内端口 / Cannot save campus port");
+            return;
+        }
+    };
     if let Err(err) = validate_campus_ports(&state, &config).await {
         state.logs.warn("vpn", err.to_string());
         let _ = dual::unavailable(&state, &config).await;
@@ -784,7 +902,9 @@ pub async fn on_campus_changed(app: &AppHandle) {
         {
             Ok(status) => current = status,
             Err(err) => {
-                state.logs.warn("vpn", err.to_string());
+                state
+                    .logs
+                    .warn("vpn", format!("校内登录未完成，错误类别={}", err.code));
                 let _ = dual::unavailable(&state, &config).await;
                 return;
             }
@@ -904,14 +1024,18 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
             }
             resume.reset(std::time::SystemTime::now());
             let epoch_before = state.disconnect_epoch.load(Ordering::Acquire);
+            if !state.connection_requested.load(Ordering::Acquire) {
+                continue;
+            }
             let result = connect_locked(&state, false, epoch_before).await;
             match result {
                 Ok(_) => state
                     .logs
                     .info("engine", "[核心自动恢复] 恢复完成，TUN/路由已重建"),
-                Err(err) => state
-                    .logs
-                    .error("engine", format!("[核心自动恢复] 恢复失败：{err}")),
+                Err(err) => state.logs.error(
+                    "engine",
+                    format!("[核心自动恢复] 恢复失败，错误类别={}", err.code),
+                ),
             }
         }
     });

@@ -38,11 +38,10 @@ pub(super) async fn start(
     state: &AppState,
     config: &AppConfig,
     interactive: bool,
-    warnings: &mut Vec<String>,
-) -> Option<VpnStatus> {
+) -> CmdResult<Option<VpnStatus>> {
     let vpn = config.tongji_vpn.connection();
     if !config.dual_campus() {
-        return None;
+        return Ok(None);
     }
     if state
         .tongji_credentials_changed
@@ -55,13 +54,11 @@ pub(super) async fn start(
         .tongji
         .start(&vpn, &state.secrets, &state.tongji_paths, interactive)
         .await;
-    Some(match result {
+    Ok(Some(match result {
         Ok(status) => status,
-        Err(error) => {
-            warnings.push(format!("同济 VPN 连接失败 / Tongji VPN failed: {error}"));
-            state.tongji.status(&vpn).await
-        }
-    })
+        Err(err) if err.code == "cleanup" => return Err(err),
+        Err(_) => state.tongji.status(&vpn).await,
+    }))
 }
 
 /// 只测试同济。已连接时检查现有会话，避免重复登录挤掉同一账号。
@@ -69,7 +66,9 @@ pub(crate) async fn test(state: &AppState) -> CmdResult<crate::dto::VpnTestResul
     use super::vpn::LiveSession;
     use crate::error::CommandError;
 
+    let epoch = state.disconnect_epoch.load(Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    super::orchestrator::check_epoch(state, epoch)?;
     let config = state.config_snapshot();
     if !config.dual_campus() {
         return Err(CommandError::new(
@@ -102,10 +101,16 @@ pub(crate) async fn test(state: &AppState) -> CmdResult<crate::dto::VpnTestResul
 /// 主开关和失败回滚共用同一条清理路径。复用实例由外部程序拥有。
 pub(super) async fn stop_all(state: &AppState, config: &AppConfig) -> VpnStatus {
     let vpn = config.tongji_vpn.connection();
-    if state.tongji.active().await {
-        state.tongji.stop(&vpn).await;
+    let (primary, second) =
+        tokio::join!(state.vpn.stop(&config.campus_vpn), state.tongji.stop(&vpn));
+    match (primary.last_error.as_ref(), second.last_error.as_ref()) {
+        (Some(a), Some(b)) => VpnStatus {
+            last_error: Some(format!("{a} | {b}")),
+            ..primary
+        },
+        (_, Some(_)) => second,
+        _ => primary,
     }
-    state.vpn.stop(&config.campus_vpn).await
 }
 
 /// 在校跳过只切换复旦组。双校模式不能把掉线的内网请求送到其他出口。

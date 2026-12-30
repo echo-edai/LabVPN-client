@@ -27,11 +27,15 @@ pub fn get_config(state: State<'_, AppState>) -> ConfigEnvelope {
 
 /// 保存配置（同时更新密钥）。
 #[tauri::command]
-pub fn save_config(
+pub async fn save_config(
     state: State<'_, AppState>,
     mut config: AppConfig,
     secrets: SecretUpdates,
 ) -> CmdResult<ConfigEnvelope> {
+    let _profiles = state.subscription_operation.lock().await;
+    if state.config_snapshot().subscription != config.subscription {
+        state.nodes.wait_cancelled().await;
+    }
     config.version = labvpn_core::config::CONFIG_VERSION;
     if !config.ui.setup_completed && config.has_configured_service() {
         config.ui.setup_completed = true;
@@ -42,7 +46,9 @@ pub fn save_config(
 
 /// 重置为默认配置（不清除密钥库，便于重新填写）。
 #[tauri::command]
-pub fn reset_config(state: State<'_, AppState>) -> CmdResult<ConfigEnvelope> {
+pub async fn reset_config(state: State<'_, AppState>) -> CmdResult<ConfigEnvelope> {
+    let _profiles = state.subscription_operation.lock().await;
+    state.nodes.wait_cancelled().await;
     state.save_config(AppConfig::default())?;
     state.logs.warn("config", "配置已重置为默认值");
     Ok(state.config_envelope())
@@ -56,11 +62,13 @@ pub fn export_config(state: State<'_, AppState>) -> CmdResult<String> {
 
 /// 导入配置 JSON。
 #[tauri::command]
-pub fn import_config(
+pub async fn import_config(
     state: State<'_, AppState>,
     json: String,
     secrets: SecretUpdates,
 ) -> CmdResult<ConfigEnvelope> {
+    let _profiles = state.subscription_operation.lock().await;
+    state.nodes.wait_cancelled().await;
     let config = config_service::parse_import(&json)?;
     state.save_config_with_secrets(config, secrets)?;
     state.logs.info("config", "配置已导入");

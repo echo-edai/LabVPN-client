@@ -108,7 +108,14 @@ fn restore_with(
     for setting in lease.settings.into_iter().rev() {
         match read(&setting) {
             Ok(current) if current == setting.applied => {
-                if let Err(err) = write(&setting, &setting.before) {
+                let restored = write(&setting, &setting.before).and_then(|()| {
+                    // macOS 关闭空白代理后可能保留禁用的端点，只有原接管值仍生效才重试。
+                    if read(&setting)? == setting.applied {
+                        return Err("写入后未确认恢复 / Proxy restore unconfirmed".into());
+                    }
+                    Ok(())
+                });
+                if let Err(err) = restored {
                     errors.push(format!("{} / {}：{err}", setting.scope, setting.key));
                     pending.push(setting);
                 }
@@ -213,11 +220,18 @@ mod tests {
             },
         )
         .expect("保存租约");
-        let written = Mutex::new(Vec::new());
+        let written = Mutex::new(Vec::<(String, String)>::new());
         assert!(restore_with(
             &dir,
             |item| Ok(if item.key == "external" {
                 "other"
+            } else if written
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(key, _)| key == &item.key)
+            {
+                "off"
             } else {
                 "on"
             }
@@ -242,7 +256,19 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path(&dir)).expect("读取")).expect("解析");
         assert_eq!(pending.settings.len(), 1);
         assert_eq!(pending.settings[0].key, "failed");
-        restore_with(&dir, |_| Ok("on".into()), |_, _| Ok(())).expect("重试成功");
+        // 平台返回成功但实际未改变时，不能删除租约。
+        assert!(restore_with(&dir, |_| Ok("on".into()), |_, _| Ok(())).is_err());
+        assert!(path(&dir).exists());
+        let value = std::cell::Cell::new(false);
+        restore_with(
+            &dir,
+            |_| Ok(if value.get() { "off" } else { "on" }.into()),
+            |_, _| {
+                value.set(true);
+                Ok(())
+            },
+        )
+        .expect("重试成功");
         assert!(!path(&dir).exists());
         std::fs::remove_dir(dir).expect("清理");
     }

@@ -127,7 +127,11 @@ async fn system_info(state: &AppState) -> SystemInfo {
 /// 安装特权 helper（弹出系统授权）；Windows 为按需启动。
 #[tauri::command]
 pub async fn install_helper(state: State<'_, AppState>) -> CmdResult<OperationResult> {
+    let epoch = state
+        .disconnect_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    orchestrator::check_epoch(&state, epoch)?;
     if state.engine.is_running().await {
         return Err(CommandError::new(
             "helper",
@@ -165,7 +169,11 @@ pub async fn uninstall_helper(state: State<'_, AppState>) -> CmdResult<Operation
 /// 以管理员权限临时启动 helper（Windows / 未安装服务时）。
 #[tauri::command]
 pub async fn start_helper_elevated(state: State<'_, AppState>) -> CmdResult<OperationResult> {
+    let epoch = state
+        .disconnect_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let _operation = state.connection_operation.lock().await;
+    orchestrator::check_epoch(&state, epoch)?;
     if state.engine.is_running().await {
         return Err(CommandError::new(
             "helper",

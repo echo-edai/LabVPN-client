@@ -112,10 +112,17 @@ pub async fn request_with_timeout(
     command: Command,
     timeout: Duration,
 ) -> CmdResult<Response> {
-    let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
-    let stream = tokio::time::timeout(timeout, connect)
+    // 同一时限覆盖连接、发送大配置和等待回复。
+    tokio::time::timeout(timeout, exchange(port, token, command))
         .await
-        .map_err(|_| CommandError::new("helper", "连接 helper 超时"))?
+        .map_err(|_| {
+            CommandError::new("helper", "等待 helper 响应超时 / Helper request timed out")
+        })?
+}
+
+async fn exchange(port: u16, token: &str, command: Command) -> CmdResult<Response> {
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
         .map_err(|err| {
             CommandError::new(
                 "helper",
@@ -135,9 +142,7 @@ pub async fn request_with_timeout(
 
     let mut reader = BufReader::new(read_half);
     let mut line = String::new();
-    tokio::time::timeout(timeout, reader.read_line(&mut line))
-        .await
-        .map_err(|_| CommandError::new("helper", "等待 helper 响应超时"))??;
+    reader.read_line(&mut line).await?;
     if line.trim().is_empty() {
         return Err(CommandError::new("helper", "helper 返回空响应"));
     }
@@ -259,7 +264,6 @@ fn exit_reason(log: &Path, offset: u64, code: u32) -> String {
 }
 
 /// 停止 helper 并等端口释放，新的 helper 才能监听同一端口。
-#[cfg(any(windows, test))]
 async fn stop(port: u16, token: &str) -> CmdResult<()> {
     let stopped = shutdown(port, token).await
         && tokio::time::timeout(Duration::from_secs(5), async {
@@ -274,6 +278,56 @@ async fn stop(port: u16, token: &str) -> CmdResult<()> {
             "helper",
             "正在运行的特权服务未能停止 / The running helper did not stop",
         ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+static ELEVATED: std::sync::Mutex<Option<std::sync::Arc<crate::platform::ElevatedProcess>>> =
+    std::sync::Mutex::new(None);
+
+/// 仅关闭按需启动的 helper。认证失败绝不按名称或端口结束进程。
+pub(super) async fn close_temporary(state: &AppState) -> CmdResult<()> {
+    if is_installed() {
+        return Ok(());
+    }
+    let port = default_port();
+    #[cfg(windows)]
+    let process = ELEVATED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    #[cfg(windows)]
+    let pid = process.as_ref().map(|p| p.pid());
+    #[cfg(not(windows))]
+    let pid: Option<u32> = None;
+    if platform::probe_local_listener(port).is_err() && state.paths.token_file.exists() {
+        state.logs.info("cleanup", "请求临时 helper 退出");
+        stop(port, &read_token(&state.paths.token_file)?)
+            .await
+            .map_err(|err| {
+                let pid = pid.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+                super::child::cleanup_error(format!("labvpn-helper PID={pid} port={port}: {err}"))
+            })?;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(process) = process {
+            let pid = process.pid();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while process.exit_code().is_none() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .map_err(|_| {
+                super::child::cleanup_error(format!("labvpn-helper PID={pid} port={port}"))
+            })?;
+            ELEVATED
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take();
+        }
     }
     Ok(())
 }
@@ -372,6 +426,8 @@ fn elevated_launch(
                     "未获得管理员授权：需要 TUN 请重试并在授权窗口选择“是”，不需要可在设置中关闭 / Administrator approval was declined: retry and choose Yes, or turn TUN off in Settings",
                 )
             })?;
+        let process = std::sync::Arc::new(process);
+        *ELEVATED.lock().unwrap_or_else(|err| err.into_inner()) = Some(process.clone());
         Ok(Box::new(move || process.exit_code()) as ExitCheck)
     }
 }
@@ -387,11 +443,7 @@ pub async fn uninstall(state: &AppState) -> CmdResult<()> {
 /// 停止按需启动的 helper。
 #[cfg(windows)]
 pub async fn uninstall(state: &AppState) -> CmdResult<()> {
-    let port = default_port();
-    if platform::probe_local_listener(port).is_ok() {
-        return Ok(());
-    }
-    stop(port, &read_token(&state.paths.token_file)?).await
+    close_temporary(state).await
 }
 
 /// 不安装服务，临时以管理员身份运行。

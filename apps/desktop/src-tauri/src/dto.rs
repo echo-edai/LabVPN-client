@@ -121,6 +121,20 @@ impl EngineStatus {
     }
 }
 
+/// 校内连接失败的处理类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VpnErrorKind {
+    ReuseUnavailable,
+    PortBusy,
+    SignIn,
+    Cancelled,
+    Timeout,
+    Network,
+    Exited,
+    Unknown,
+}
+
 /// 校内 VPN 状态。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -141,8 +155,56 @@ pub struct VpnStatus {
     pub message: Option<String>,
     /// 最近错误
     pub last_error: Option<String>,
+    /// 只在出错时发送，便于界面给出唯一修复动作。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<VpnErrorKind>,
     /// 是否复用已运行的实例
     pub existing_instance: bool,
+}
+
+/// 仅成功结果携带毫秒延迟。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeStatus {
+    Unknown,
+    Testing,
+    Ok,
+    Timeout,
+    Error,
+}
+
+/// 可公开的节点信息，不含服务器地址和凭据。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionNode {
+    pub name: String,
+    pub protocol: String,
+    pub status: NodeStatus,
+    pub delay: Option<u32>,
+    pub tested_at: Option<String>,
+}
+
+/// 当前订阅和测速快照。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionNodes {
+    pub subscription_id: Option<String>,
+    pub nodes: Vec<SubscriptionNode>,
+    pub notices: Vec<String>,
+    pub mode: labvpn_core::config::NodeSelectionMode,
+    pub current: Option<String>,
+    pub testing: bool,
+    pub last_tested_at: Option<String>,
+}
+
+/// 渐进式测速结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDelayEvent {
+    pub subscription_id: Option<String>,
+    pub node: SubscriptionNode,
+    pub done: usize,
+    pub total: usize,
 }
 
 /// 订阅信息。

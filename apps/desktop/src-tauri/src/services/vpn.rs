@@ -27,7 +27,8 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, watch, Mutex, Notify};
 
-use crate::dto::{ExistingVpn, VpnStatus, VpnTestResult};
+use super::child::{self, Listener};
+use crate::dto::{ExistingVpn, VpnErrorKind, VpnStatus, VpnTestResult};
 use crate::error::{CmdResult, CommandError};
 use crate::events;
 use crate::paths::AppPaths;
@@ -159,7 +160,7 @@ fn classify_vpn_line(line: &str, health: &mut VpnHealth) -> Option<(&'static str
     let message = strip_inner_ts(line.trim());
     if message.starts_with("Start FDU Connect") {
         health.reset_session();
-        return Some(("info", format!("{EVENT_PREFIX} 会话开始：{message}")));
+        return Some(("info", format!("{EVENT_PREFIX} 会话开始")));
     }
     if message.starts_with("TWFID:") {
         return None;
@@ -199,7 +200,7 @@ fn classify_vpn_line(line: &str, health: &mut VpnHealth) -> Option<(&'static str
             3 => Some((
                 "warn",
                 format!(
-                    "{EVENT_PREFIX} 隧道中断：KeepAlive 连续失败 3 次（{message}）；\
+                    "{EVENT_PREFIX} 隧道中断：KeepAlive 连续失败 3 次；\
                      fdu-connect 不会自动重新登录，只能等待隧道恢复或重启校内 VPN"
                 ),
             )),
@@ -218,7 +219,7 @@ fn classify_vpn_line(line: &str, health: &mut VpnHealth) -> Option<(&'static str
         health.tunnel_down_since.get_or_insert_with(Instant::now);
         return Some((
             "warn",
-            format!("{EVENT_PREFIX} 隧道中断，正在用现有会话重新建立：{message}"),
+            format!("{EVENT_PREFIX} 隧道中断，正在用现有会话重新建立"),
         ));
     }
     if message.starts_with("MotionPro tunnel restored") {
@@ -234,7 +235,7 @@ fn classify_vpn_line(line: &str, health: &mut VpnHealth) -> Option<(&'static str
         health.tunnel_reset += 1;
         return Some((
             "warn",
-            format!("{EVENT_PREFIX} RVPN 数据连接异常，fdu-connect 正在重新握手：{message}"),
+            format!("{EVENT_PREFIX} RVPN 数据连接异常，fdu-connect 正在重新握手"),
         ));
     }
     if message.contains("still connecting after")
@@ -296,10 +297,24 @@ fn build_dns_query(host: &str) -> Vec<u8> {
 
 /// 只验证本地端口能进行无认证 SOCKS5 握手；不请求目标地址。
 async fn connect_socks5(port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    // Windows 的回环 SYN 重试可能超过握手时限，先单独确认 TCP 阶段。
+    if crate::platform::probe_local_listener(port).is_ok() {
+        return Err("没有程序在监听 / No listener on this port".into());
+    }
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(3),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_err(|_| "TCP 连接超时 / TCP connect timed out".to_string())?
+    .map_err(|err| {
+        if err.kind() == std::io::ErrorKind::ConnectionRefused {
+            "没有程序在监听 / No listener on this port".to_string()
+        } else {
+            format!("TCP 连接失败 / TCP connect failed: {err}")
+        }
+    })?;
     tokio::time::timeout(timeout, async {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))
-            .await
-            .map_err(|err| format!("TCP 连接失败 / TCP connect failed: {err}"))?;
         stream
             .write_all(&[5, 1, 0])
             .await
@@ -474,6 +489,9 @@ fn same_session_config(previous: &CampusVpnConfig, next: &CampusVpnConfig) -> bo
     let mut session = previous.clone();
     session.auto_detect_campus = next.auto_detect_campus;
     session.skip_when_on_campus = next.skip_when_on_campus;
+    // 保活目标由桌面端读取，不进入连接程序的配置。
+    session.keepalive_host.clone_from(&next.keepalive_host);
+    session.keepalive_port = next.keepalive_port;
     session.probe_targets.clone_from(&next.probe_targets);
     session.campus_cidrs.clone_from(&next.campus_cidrs);
     session == *next
@@ -549,7 +567,7 @@ struct Inner {
     state: String,
     child: Option<ManagedProcess>,
     pid: Option<u32>,
-    pid_file: Option<PathBuf>,
+    error_kind: Option<VpnErrorKind>,
     binary_path: Option<PathBuf>,
     existing: bool,
     last_error: Option<String>,
@@ -560,6 +578,18 @@ struct Inner {
     /// TCP KeepAlive 探测状态（fdu-connect 的 UDP KeepAlive 已禁用）
     tcp_health: Arc<std::sync::Mutex<TcpHealth>>,
     launch_generation: u64,
+}
+
+impl Inner {
+    /// 只在子进程已确认退出、端口已释放后丢弃句柄。
+    fn clear_child(&mut self) {
+        if let Some(task) = self.health_task.take() {
+            task.abort();
+        }
+        self.health = None;
+        self.child = None;
+        self.pid = None;
+    }
 }
 
 /// 校内 VPN 管理器。
@@ -577,6 +607,29 @@ pub struct VpnManager {
     exited: Arc<Notify>,
     /// 会话意外结束，校内分流还没有调整
     ended: AtomicBool,
+}
+
+/// 等锁期间也阻止随后才开始的登录，避免漏掉取消信号。
+pub struct CancelLogin<'a>(&'a watch::Sender<u64>);
+impl<'a> CancelLogin<'a> {
+    fn begin(signal: &'a watch::Sender<u64>) -> Self {
+        signal.send_modify(|pending| *pending += 1);
+        Self(signal)
+    }
+
+    fn subscribe(signal: &watch::Sender<u64>) -> CmdResult<watch::Receiver<u64>> {
+        let rx = signal.subscribe();
+        if *rx.borrow() != 0 {
+            return Err(CommandError::cancelled());
+        }
+        Ok(rx)
+    }
+}
+
+impl Drop for CancelLogin<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 impl VpnManager {
@@ -597,7 +650,7 @@ impl VpnManager {
                 state: "stopped".to_string(),
                 child: None,
                 pid: None,
-                pid_file: None,
+                error_kind: None,
                 binary_path: None,
                 existing: false,
                 last_error: None,
@@ -612,10 +665,14 @@ impl VpnManager {
     }
 
     /// 立即中止任何进行中的交互登录与等待。
-    pub fn cancel_inflight(&self) {
-        self.cancel_seq
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    pub fn cancel_inflight(&self) -> CancelLogin<'_> {
+        let guard = CancelLogin::begin(&self.cancel_seq);
         self.auth.cancel_all(&self.app);
+        guard
+    }
+
+    fn subscribe(&self) -> CmdResult<watch::Receiver<u64>> {
+        CancelLogin::subscribe(&self.cancel_seq)
     }
 
     /// 路由和检测设置变化不要求重新登录，连接参数变化才需要。
@@ -632,24 +689,7 @@ impl VpnManager {
     pub async fn status(&self, config: &CampusVpnConfig) -> VpnStatus {
         let mut inner = self.inner.lock().await;
         self.notice_exit(config, &mut inner).await;
-        VpnStatus {
-            enabled: config.enabled,
-            state: if !config.enabled {
-                "disabled".to_string()
-            } else {
-                inner.state.clone()
-            },
-            managed: config.managed,
-            socks_port: config.socks_port,
-            binary_path: inner
-                .binary_path
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            pid: inner.pid,
-            message: inner.message.clone(),
-            last_error: inner.last_error.clone(),
-            existing_instance: inner.existing,
-        }
+        self.snapshot(config, &inner)
     }
 
     /// 进程自行退出后更新状态，并保留网关给出的原因。
@@ -684,7 +724,15 @@ impl VpnManager {
             }
             None => format!("fdu-connect 进程退出（{status}）"),
         };
-        self.kill_child(inner).await;
+        let kind = if child.ending().is_some() {
+            failure_kind("vpnAuth", &reason)
+        } else {
+            VpnErrorKind::Exited
+        };
+        if let Err(err) = self.kill_child(inner).await {
+            self.logs.error("vpn", err.to_string());
+        }
+        inner.error_kind = Some(kind);
         inner.state = "error".to_string();
         inner.last_error = Some(reason);
         self.ended.store(true, Ordering::Release);
@@ -747,7 +795,7 @@ impl VpnManager {
         )
     }
 
-    /// 每 60 秒做一次 TCP KeepAlive 探测（通过 fdu-connect SOCKS5）。
+    /// EasyConnect 做 TCP 探测，桥接协议只检查本机 SOCKS5 是否响应。
     ///
     /// 只在 VPN 处于 running 状态时探测；结果写入日志并驱动自动重启。
     pub async fn tcp_keepalive_tick(&self) {
@@ -756,7 +804,7 @@ impl VpnManager {
             let Some(config) = inner.config.as_ref() else {
                 return;
             };
-            if inner.state != "running" || config.protocol.is_bridged() {
+            if inner.state != "running" || inner.child.is_none() {
                 return;
             }
             (
@@ -771,33 +819,50 @@ impl VpnManager {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Some(last) = guard.last_probe {
-                if last.elapsed() < TCP_KEEPALIVE_INTERVAL {
+                let interval = if config.protocol.is_bridged() {
+                    Duration::from_secs(15)
+                } else {
+                    TCP_KEEPALIVE_INTERVAL
+                };
+                if last.elapsed() < interval {
                     return;
                 }
             }
             guard.last_probe = Some(Instant::now());
         }
-        let target = format!("{}:{}", config.keepalive_host, config.keepalive_port);
-        let primary = tokio::time::timeout(
-            Duration::from_secs(20),
-            probe_tcp_via_socks(socks_port, &config.keepalive_host, config.keepalive_port),
-        )
-        .await
-        .unwrap_or_else(|_| Err("主探测总超时".into()));
-        // 单个公共 DNS 被封锁不能作为拆除校园隧道的依据。
-        let result = if primary.is_err() {
-            match probe_campus_dns(&config).await {
-                Some(Ok(ms)) => {
-                    self.logs.warn(
-                        "vpn",
-                        format!("主探测 {target} 失败，但校园 DNS 数据往返正常，保留当前隧道"),
-                    );
-                    Ok(ms)
-                }
-                _ => primary,
-            }
+        let target = if config.protocol.is_bridged() {
+            "本机 SOCKS5"
         } else {
-            primary
+            "校内隧道"
+        };
+        let result = if config.protocol.is_bridged() {
+            // 学校网关可能拒绝公共 DNS，不能用它作为桥接连接重新登录的依据。
+            let started = Instant::now();
+            check_socks5(socks_port)
+                .await
+                .map(|()| started.elapsed().as_millis() as u64)
+        } else {
+            let primary = tokio::time::timeout(
+                Duration::from_secs(20),
+                probe_tcp_via_socks(socks_port, &config.keepalive_host, config.keepalive_port),
+            )
+            .await
+            .unwrap_or_else(|_| Err("主探测总超时".into()));
+            // 单个公共 DNS 被封锁不能作为拆除校园隧道的依据。
+            if primary.is_err() {
+                match probe_campus_dns(&config).await {
+                    Some(Ok(ms)) => {
+                        self.logs.warn(
+                            "vpn",
+                            format!("主探测 {target} 失败，但校园 DNS 数据往返正常，保留当前隧道"),
+                        );
+                        Ok(ms)
+                    }
+                    _ => primary,
+                }
+            } else {
+                primary
+            }
         };
         let mut guard = match health.lock() {
             Ok(guard) => guard,
@@ -846,10 +911,6 @@ impl VpnManager {
         secrets: &Arc<SecretStore>,
         paths: &AppPaths,
     ) -> bool {
-        // 这些网关可能拒绝任意 DNS 探测，会话续期和隧道重连由连接程序负责。
-        if config.protocol.is_bridged() {
-            return false;
-        }
         let (tcp_ok, tcp_fail, tcp_streak, down_since) = self.tcp_health_snapshot().await;
         let mut guard = self.restart_guard.lock().await;
         if tcp_streak == 0 {
@@ -892,16 +953,18 @@ impl VpnManager {
         self.logs.warn(
             "vpn",
             format!(
-                "{EVENT_PREFIX} TCP KeepAlive 连续失败 {} 次（探测 {}:{}，ok={} fail={}，中断约 {} 秒），自动重启 fdu-connect（等效重新授权）",
+                "{EVENT_PREFIX} TCP KeepAlive 连续失败 {} 次（{}，ok={} fail={}，中断约 {} 秒），尝试恢复 fdu-connect",
                 tcp_streak,
-                config.keepalive_host,
-                config.keepalive_port,
+                config.protocol.label(),
                 tcp_ok,
                 tcp_fail,
                 down_since.map(|since| since.elapsed().as_secs()).unwrap_or(0)
             ),
         );
-        let _ = self.stop(config).await;
+        // 桥接协议再握手一次，若已自行恢复则沿用原进程。退出或被拒绝的账号不重试。
+        if !config.protocol.is_bridged() {
+            let _ = self.stop(config).await;
+        }
         let result = self.start(config, secrets, paths, false).await;
         {
             let mut guard = self.restart_guard.lock().await;
@@ -916,8 +979,13 @@ impl VpnManager {
                 true
             }
             Err(err) => {
-                self.logs
-                    .error("vpn", format!("{EVENT_PREFIX} 自动重启失败：{err}"));
+                self.logs.error(
+                    "vpn",
+                    format!(
+                        "{EVENT_PREFIX} 自动重启失败，原因={:?}",
+                        failure_kind(&err.code, &err.message)
+                    ),
+                );
                 false
             }
         }
@@ -934,10 +1002,20 @@ impl VpnManager {
         if !config.enabled {
             return Ok(self.status(config).await);
         }
-        let (forward, my_gen, mut cancel_rx, start_seq) = {
+        let mut cancel_rx = self.subscribe()?;
+        let (forward, my_gen) = {
             let mut inner = self.inner.lock().await;
             // 先记下上一次会话的结束原因，再决定能否自动登录。
             self.notice_exit(config, &mut inner).await;
+            if inner.child.is_some()
+                && (!config.managed
+                    || inner
+                        .config
+                        .as_ref()
+                        .is_some_and(|old| !same_session_config(old, config)))
+            {
+                self.kill_child(&mut inner).await?;
+            }
             inner.config = Some(config.clone());
             inner.last_error = None;
             inner.message = None;
@@ -966,26 +1044,33 @@ impl VpnManager {
                 .transpose()
                 .map_err(|err| self.startup_error(config, &mut inner, err))?;
             if let Some(child) = inner.child.as_mut() {
-                match child.process.try_wait() {
-                    Ok(None) => {
-                        if let Err(err) = check_socks5(config.socks_port).await {
-                            return Err(self.port_error(config, &mut inner, err));
-                        }
+                match child.reusable(config.socks_port).await {
+                    Ok(true) => {
                         inner.state = "running".into();
                         inner.message = Some(ready_message(config.socks_port));
                         self.emit(config, &inner);
                         return Ok(self.snapshot(config, &inner));
                     }
-                    Ok(Some(_)) => self.kill_child(&mut inner).await,
-                    Err(err) => return Err(self.port_error(config, &mut inner, err.to_string())),
+                    Ok(false) => {
+                        self.logs.warn(
+                            "vpn",
+                            "原连接未响应，已回收，正在重新登录 / Replacing unresponsive connector",
+                        );
+                        inner.clear_child();
+                    }
+                    Err(err) => return Err(self.startup_error(config, &mut inner, err)),
                 }
             }
-            cleanup_stale_vpn(&paths.vpn_dir);
+            cleanup_stale_vpn(
+                &paths.vpn_dir,
+                resolve_binary(&self.app, config, paths).as_deref(),
+            )
+            .await?;
             if let Err(err) = crate::platform::probe_local_listener(config.socks_port) {
                 return Err(self.port_error(
                     config,
                     &mut inner,
-                    format!("托管端口无法绑定；复用已有服务请显式选择复用模式 / Cannot bind managed port; select reuse mode for an existing service: {err}"),
+                    format!("托管端口无法绑定，请修复端口 / Cannot bind managed port, repair ports: {err}"),
                 ));
             }
             if let Some(forward) = forward {
@@ -1003,9 +1088,7 @@ impl VpnManager {
             inner.state = "starting".to_string();
             inner.message = Some("正在登录校园 VPN / Signing in to campus VPN".to_string());
             self.emit(config, &inner);
-            let mut cancel_rx = self.cancel_seq.subscribe();
-            let start_seq = *cancel_rx.borrow_and_update();
-            (forward, my_gen, cancel_rx, start_seq)
+            (forward, my_gen)
         };
 
         // 释放 inner 锁后再等待 45s-300s 登录/认证，避免阻塞 status() 与 stop()。
@@ -1022,7 +1105,7 @@ impl VpnManager {
         let launched = self.launch(request, &mut cancel_rx).await;
 
         let mut inner = self.inner.lock().await;
-        let canceled = inner.launch_generation != my_gen || *cancel_rx.borrow() != start_seq;
+        let canceled = inner.launch_generation != my_gen || cancel_rx.has_changed().unwrap_or(true);
         let mut process = match launched {
             Ok(process) => process,
             Err(error) => {
@@ -1033,7 +1116,7 @@ impl VpnManager {
             }
         };
         if canceled {
-            process.stop().await;
+            process.stop().await?;
             return Err(CommandError::new(
                 "vpnAuth",
                 "已取消校内 VPN 登录 / Campus VPN sign-in canceled",
@@ -1041,7 +1124,6 @@ impl VpnManager {
         }
 
         inner.pid = process.process.id();
-        inner.pid_file = process.pid_file.take();
         inner.binary_path = Some(process.binary.clone());
         inner.health = Some(Arc::clone(&process.health));
         let health = Arc::clone(&process.health);
@@ -1081,6 +1163,14 @@ impl VpnManager {
             .unwrap_or_default()
     }
 
+    pub(super) async fn owned_port(&self) -> Option<u16> {
+        let mut inner = self.inner.lock().await;
+        if matches!(inner.child.as_mut()?.process.try_wait(), Ok(None)) {
+            return inner.config.as_ref().map(|config| config.socks_port);
+        }
+        None
+    }
+
     /// 判断切换配置前是否需要回收此连接。
     pub(super) async fn active(&self) -> bool {
         let inner = self.inner.lock().await;
@@ -1089,7 +1179,6 @@ impl VpnManager {
 
     /// 停止校内 VPN。
     pub async fn stop(&self, config: &CampusVpnConfig) -> VpnStatus {
-        self.cancel_inflight();
         let mut inner = self.inner.lock().await;
         inner.launch_generation = inner.launch_generation.wrapping_add(1);
         self.notice_exit(config, &mut inner).await;
@@ -1100,7 +1189,13 @@ impl VpnManager {
             };
             self.logs.info("vpn", guard.end_line("停止/重连"));
         }
-        self.kill_child(&mut inner).await;
+        if let Err(error) = self.kill_child(&mut inner).await {
+            inner.state = "error".into();
+            inner.last_error = Some(error.to_string());
+            inner.error_kind = Some(VpnErrorKind::Unknown);
+            self.emit(config, &inner);
+            return self.snapshot(config, &inner);
+        }
         inner.health = None;
         if let Ok(mut health) = inner.tcp_health.lock() {
             *health = TcpHealth::default();
@@ -1134,6 +1229,7 @@ impl VpnManager {
                 log_lines: Vec::new(),
             });
         }
+        child::recover(&paths.vpn_dir, "login-test.pid", None, true).await?;
         let persist_session = {
             let inner = self.inner.lock().await;
             inner
@@ -1146,8 +1242,7 @@ impl VpnManager {
             .await?
             .local_addr()?
             .port();
-        let mut cancel_rx = self.cancel_seq.subscribe();
-        let _ = *cancel_rx.borrow_and_update();
+        let mut cancel_rx = self.subscribe()?;
         let request = LaunchRequest {
             config,
             secrets,
@@ -1161,17 +1256,21 @@ impl VpnManager {
         match self.launch(request, &mut cancel_rx).await {
             Ok(mut process) => {
                 let recent = process.recent(10).await;
-                process.stop().await;
+                process.stop().await?;
                 Ok(VpnTestResult {
                     ok: true,
                     message: "登录成功，SOCKS5 就绪 / Signed in and SOCKS5 is ready".to_string(),
-                    log_lines: recent,
+                    log_lines: recent
+                        .iter()
+                        .filter_map(|line| log_marker(line).map(String::from))
+                        .collect(),
                 })
             }
+            Err(error) if error.code == "cleanup" => Err(error),
             Err(error) => Ok(VpnTestResult {
                 ok: false,
                 message: error.message,
-                log_lines: error.detail.into_iter().collect(),
+                log_lines: Vec::new(),
             }),
         }
     }
@@ -1196,18 +1295,35 @@ impl VpnManager {
             testing,
             persist_session,
         } = request;
+        if cancel_rx.has_changed().unwrap_or(true) {
+            return Err(CommandError::cancelled());
+        }
         let atrust = config.protocol == CampusVpnProtocol::ATrust;
+        self.logs.info(
+            "vpn",
+            format!(
+                "准备登录：{}，测试={testing}，端口={port}",
+                config.protocol.label()
+            ),
+        );
         let bridged = config.protocol.is_bridged();
         let label = config.protocol.label();
         if bridged && !config.gateway_host_valid() {
             return Err(CommandError::new("vpn", format!("{label} 需要有效的网关域名和端口 / {label} requires a valid gateway hostname and port")));
         }
-        let binary = resolve_effective_binary(&self.app, config, paths)
-            .await
-            .ok_or_else(|| {
-                CommandError::new("vpn", "找不到 fdu-connect / fdu-connect binary missing")
-            })?;
-        if bridged && !supports_bridge(&binary).await {
+        let binary = tokio::select! {
+            _ = cancel_rx.changed() => return Err(CommandError::cancelled()),
+            resolved = resolve_effective_binary(&self.app, config, paths) => resolved,
+        }
+        .ok_or_else(|| {
+            CommandError::new("vpn", "找不到 fdu-connect / fdu-connect binary missing")
+        })?;
+        if bridged
+            && !tokio::select! {
+                _ = cancel_rx.changed() => return Err(CommandError::cancelled()),
+                supported = supports_bridge(&binary) => supported,
+            }
+        {
             return Err(CommandError::new("vpn", format!("当前 fdu-connect 不支持 LabVPN 的 {label} 登录，请使用内置版本 / Select the bundled fdu-connect for {label}")));
         }
         let password = match config.protocol {
@@ -1239,12 +1355,14 @@ impl VpnManager {
             .totp_secret_ref
             .as_deref()
             .and_then(|key| secrets.get(key));
-        let host = resolve_server_address(config).await;
-        let bind_interface =
-            tokio::task::spawn_blocking(super::orchestrator::detect_outbound_interface)
-                .await
-                .ok()
-                .flatten();
+        let host = tokio::select! {
+            _ = cancel_rx.changed() => return Err(CommandError::cancelled()),
+            host = resolve_server_address(config) => host,
+        };
+        let bind_interface = tokio::select! {
+            _ = cancel_rx.changed() => return Err(CommandError::cancelled()),
+            interface = tokio::task::spawn_blocking(super::orchestrator::detect_outbound_interface) => interface.ok().flatten(),
+        };
         let temporary = TempVpnConfig::write(
             &paths.vpn_dir,
             &build_config_toml(
@@ -1270,28 +1388,36 @@ impl VpnManager {
             .kill_on_drop(true);
 
         let key = atrust.then(|| session_key(config));
-        if !testing {
-            self.logs
-                .info("vpn", format!("启动 fdu-connect：{}", binary.display()));
+        if cancel_rx.has_changed().unwrap_or(true) {
+            return Err(CommandError::cancelled());
         }
+        self.logs.info("vpn", "登录参数已就绪，正在启动连接程序");
         let mut child = command.spawn().map_err(|err| {
             CommandError::new(
                 "vpn",
                 format!("启动 fdu-connect 失败 / Could not start fdu-connect: {err}"),
             )
         })?;
-        let pid_file = if !testing {
-            if let Some(pid) = child.id() {
-                let path = paths.vpn_dir.join("fdu-connect.pid");
-                let _ =
-                    super::engine::write_private_file(&path, format!("{pid}\n").as_bytes(), false);
-                Some(path)
-            } else {
-                None
-            }
+        let file = paths.vpn_dir.join(if testing {
+            "login-test.pid"
         } else {
-            None
-        };
+            "fdu-connect.pid"
+        });
+        let mut listeners = vec![Listener::local(port)];
+        if let Some(forward) = forward {
+            listeners.push(match forward.protocol {
+                PortForwardProtocol::Tcp => Listener::Tcp(forward.bind),
+                PortForwardProtocol::Udp => Listener::Udp(forward.bind),
+            });
+        }
+        let pid = child.id().unwrap_or_default();
+        if let Err(err) = child::register(&child, &file, &binary, listeners.clone()) {
+            child::terminate(&mut child, "fdu-connect", pid, &[]).await?;
+            return Err(err);
+        }
+        let pid_file = Some(file);
+        self.logs
+            .info("vpn", format!("登录进程 PID={pid}，等待认证和本地监听"));
 
         let (sender, mut prompts) = mpsc::channel(1);
         let session_store = key.as_ref().map(|key| (Arc::clone(secrets), key.clone()));
@@ -1314,8 +1440,12 @@ impl VpnManager {
         }
         if let (Some(stdin), Some(key)) = (stdin.as_mut(), key.as_deref()) {
             let value = secrets.get(key).unwrap_or_default();
-            if let Err(err) = write_child_line(stdin, &value).await {
-                process.stop().await;
+            let written = tokio::select! {
+                _ = cancel_rx.changed() => Err(CommandError::cancelled()),
+                result = write_child_line(stdin, &value) => result,
+            };
+            if let Err(err) = written {
+                process.stop().await?;
                 return Err(err);
             }
         }
@@ -1327,7 +1457,13 @@ impl VpnManager {
         let mut forward_ready = forward.is_none();
         let mut prompts_closed = false;
         let result = loop {
-            if let Some(status) = process.process.try_wait()? {
+            if cancel_rx.has_changed().unwrap_or(true) {
+                break Err(CommandError::cancelled());
+            }
+            if let Some(status) = match process.process.try_wait() {
+                Ok(status) => status,
+                Err(err) => break Err(err.into()),
+            } {
                 break Err(CommandError::new(
                     "vpn",
                     format!("fdu-connect 已退出 / fdu-connect exited ({status})"),
@@ -1342,6 +1478,12 @@ impl VpnManager {
                     .iter()
                     .any(|line| strip_inner_ts(line.trim()) == socks_marker)
             };
+            if announced && !process.listeners.contains(&listeners[0]) {
+                process.listeners.push(listeners[0]);
+            }
+            if forward_ready && forward.is_some() && !process.listeners.contains(&listeners[1]) {
+                process.listeners.push(listeners[1]);
+            }
             if announced && forward_ready && check_socks5(port).await.is_ok() {
                 break Ok(());
             }
@@ -1367,6 +1509,7 @@ impl VpnManager {
                     };
                     // 子进程进入认证时已经读取临时配置。
                     temporary.take();
+                    self.logs.info("vpn", "等待用户完成学校认证");
                     let remaining = auth_deadline.saturating_duration_since(Instant::now());
                     let answer = tokio::select! {
                         _ = cancel_rx.changed() => {
@@ -1381,7 +1524,10 @@ impl VpnManager {
                         Ok(value) => value,
                         Err(error) => break Err(error),
                     };
-                    write_child_line(stdin, &answer).await?;
+                    tokio::select! {
+                        _ = cancel_rx.changed() => break Err(CommandError::cancelled()),
+                        result = write_child_line(stdin, &answer) => if let Err(err) = result { break Err(err); }
+                    }
                     deadline = Instant::now() + Duration::from_secs(45);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(180)) => {}
@@ -1394,7 +1540,7 @@ impl VpnManager {
                 process.drain().await;
             }
             let ending = process.ending();
-            process.stop().await;
+            process.stop().await?;
             process.drain().await;
             let recent = process.recent(10).await;
             if let Some(ref key) = key {
@@ -1405,15 +1551,45 @@ impl VpnManager {
             let error = if let Some(ending) = ending {
                 self.remember(account, &ending);
                 CommandError::new("vpnAuth", ending.message)
-            } else if let Some(reason) = recent.iter().find(|line| {
+            } else if recent.iter().any(|line| {
                 line.contains("unknown configuration key") || line.contains("parse config")
             }) {
-                CommandError::new("vpnAuth", reason.clone())
+                CommandError::new(
+                    "vpn",
+                    "连接配置解析失败 / Could not parse VPN configuration",
+                )
+            } else if failure_kind(&error.code, &error.message) == VpnErrorKind::Exited {
+                // EasyConnect 退出码不区分登录失败和网络失败，使用最后一个已知原因。
+                match recent
+                    .iter()
+                    .rev()
+                    .map(|line| failure_kind("vpn", line))
+                    .find(|kind| matches!(kind, VpnErrorKind::SignIn | VpnErrorKind::Network))
+                {
+                    Some(VpnErrorKind::SignIn) => CommandError::new(
+                        "vpnAuth",
+                        "登录失败，请检查账号和密码 / Check your VPN credentials",
+                    ),
+                    Some(VpnErrorKind::Network) => CommandError::new(
+                        "vpn",
+                        "无法连接 VPN 网关 / Could not reach the VPN gateway",
+                    ),
+                    _ => error,
+                }
             } else {
                 error
             };
-            return Err(error.with_detail(recent.join(" | ")));
+            self.logs.warn(
+                "vpn",
+                format!(
+                    "登录未完成，已回收 PID={pid}，原因={:?}",
+                    failure_kind(&error.code, &error.message)
+                ),
+            );
+            return Err(error);
         }
+        self.logs
+            .info("vpn", format!("登录就绪，握手通过 PID={pid}"));
         self.hold.clear();
         // testing 模式只在连接就绪成功后再落盘 buffered session。
         if testing && persist_session {
@@ -1441,7 +1617,18 @@ impl VpnManager {
             "校内 SOCKS5 127.0.0.1:{} 不可用 / Campus SOCKS5 unavailable: {detail}",
             config.socks_port
         );
-        self.startup_error(config, inner, CommandError::new("vpn", message))
+        self.startup_error(
+            config,
+            inner,
+            CommandError::new(
+                if config.managed {
+                    "port"
+                } else {
+                    "reuseUnavailable"
+                },
+                message,
+            ),
+        )
     }
 
     fn startup_error(
@@ -1450,6 +1637,7 @@ impl VpnManager {
         inner: &mut Inner,
         error: CommandError,
     ) -> CommandError {
+        inner.error_kind = Some(failure_kind(&error.code, &error.message));
         inner.state = "error".into();
         inner.existing = false;
         inner.last_error = Some(error.message.clone());
@@ -1457,23 +1645,28 @@ impl VpnManager {
         error
     }
 
-    async fn kill_child(&self, inner: &mut Inner) {
-        if let Some(task) = inner.health_task.take() {
-            task.abort();
+    async fn kill_child(&self, inner: &mut Inner) -> CmdResult<()> {
+        if let Some(child) = inner.child.as_mut() {
+            self.logs.info(
+                "vpn",
+                format!("回收 fdu-connect PID={}，等待注销和端口释放", child.pid),
+            );
+            child.stop().await?;
         }
-        if let Some(mut child) = inner.child.take() {
-            child.stop().await;
-        }
-        if let Some(path) = inner.pid_file.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        inner.pid = None;
+        inner.clear_child();
+        Ok(())
     }
 
     fn snapshot(&self, config: &CampusVpnConfig, inner: &Inner) -> VpnStatus {
         VpnStatus {
             enabled: config.enabled,
-            state: inner.state.clone(),
+            state: if config.enabled {
+                inner.state.clone()
+            } else {
+                "disabled".into()
+            },
+            error_kind: (config.enabled && inner.state == "error")
+                .then_some(inner.error_kind.unwrap_or(VpnErrorKind::Unknown)),
             managed: config.managed,
             socks_port: config.socks_port,
             binary_path: inner
@@ -1489,6 +1682,60 @@ impl VpnManager {
 
     fn emit(&self, config: &CampusVpnConfig, inner: &Inner) {
         events::emit(&self.app, self.status_event, self.snapshot(config, inner));
+    }
+}
+
+fn failure_kind(code: &str, message: &str) -> VpnErrorKind {
+    use VpnErrorKind::*;
+    let value = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| value.contains(word));
+    match code {
+        "reuseUnavailable" => ReuseUnavailable,
+        "port" | "vpnForward" => PortBusy,
+        _ if has(&["取消", "cancel"]) => Cancelled,
+        _ if has(&[
+            "dial ",
+            "no such host",
+            "connection refused",
+            "unreachable",
+            "could not reach",
+            "gateway is unavailable",
+            "网关暂时不可用",
+            "无法连接 vpn 网关",
+            "x509:",
+            "证书校验",
+            "网关连接失败",
+            "reset by peer",
+        ]) =>
+        {
+            Network
+        }
+        _ if has(&[
+            "超时",
+            "timeout",
+            "timed out",
+            "deadline exceeded",
+            "未就绪",
+        ]) =>
+        {
+            Timeout
+        }
+        _ if has(&["已退出", " exited", "进程退出"]) => Exited,
+        "vpnAuth" => SignIn,
+        _ if has(&[
+            "密码",
+            "password",
+            "会话",
+            "验证码",
+            "认证失败",
+            "登录失败",
+            "authentication failed",
+            "cannot login",
+        ]) =>
+        {
+            SignIn
+        }
+        _ => Unknown,
     }
 }
 
@@ -1610,25 +1857,22 @@ pub async fn detect_existing(state: &AppState, config: &AppConfig) -> ExistingVp
 }
 
 /// 清理上次异常退出遗留的 `fdu-connect` 进程与临时配置文件。
-pub fn cleanup_stale_vpn(vpn_dir: &Path) {
-    let pid_file = vpn_dir.join("fdu-connect.pid");
-    if let Ok(text) = std::fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            if super::engine::pid_alive(pid) && super::engine::process_matches(pid, "fdu-connect") {
-                super::engine::kill_pid(pid);
-            }
-        }
-        let _ = std::fs::remove_file(&pid_file);
+pub async fn cleanup_stale_vpn(vpn_dir: &Path, binary: Option<&Path>) -> CmdResult<()> {
+    for file in ["fdu-connect.pid", "login-test.pid"] {
+        child::recover(vpn_dir, file, binary, true).await?;
     }
-    if let Ok(entries) = std::fs::read_dir(vpn_dir) {
-        for entry in entries.flatten() {
+    if vpn_dir.try_exists()? {
+        for entry in std::fs::read_dir(vpn_dir)? {
+            let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with("config-") && name.ends_with(".toml") {
                 super::engine::secure_remove(&entry.path());
+                child::remove(&entry.path())?;
             }
         }
     }
+    Ok(())
 }
 
 fn fdu_service_label() -> Option<String> {
@@ -1740,6 +1984,8 @@ fn store_routes(body: &str, slot: &std::sync::Mutex<CampusRoutes>, logs: Option<
 struct ManagedProcess {
     binary: PathBuf,
     process: Child,
+    pid: u32,
+    listeners: Vec<Listener>,
     pid_file: Option<PathBuf>,
     /// 登录所用账号的指纹
     account: u64,
@@ -1850,6 +2096,8 @@ impl ManagedProcess {
         });
         Self {
             binary,
+            pid: process.id().unwrap_or_default(),
+            listeners: vec![],
             process,
             pid_file,
             account: 0,
@@ -1878,17 +2126,38 @@ impl ManagedProcess {
         }
     }
 
+    async fn reusable(&mut self, port: u16) -> CmdResult<bool> {
+        if matches!(self.process.try_wait(), Ok(None))
+            && check_socks5(port).await.is_ok()
+            && matches!(self.process.try_wait(), Ok(None))
+        {
+            return Ok(true);
+        }
+        self.stop().await?;
+        Ok(false)
+    }
+
     /// 停止进程并清理进程标识文件。
-    async fn stop(&mut self) {
+    async fn stop(&mut self) -> CmdResult<()> {
         // 直接结束进程会让账号在网关上继续占用在线名额，先给它时间注销。
         if self.sign_out.take().is_some() {
             let _ = tokio::time::timeout(SIGN_OUT_TIMEOUT, self.process.wait()).await;
         }
-        let _ = self.process.kill().await;
-        let _ = self.process.wait().await;
-        if let Some(path) = self.pid_file.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(path) = &self.pid_file {
+            child::terminate_recorded(
+                &mut self.process,
+                "fdu-connect",
+                self.pid,
+                &self.listeners,
+                path,
+            )
+            .await?;
+        } else {
+            child::terminate(&mut self.process, "fdu-connect", self.pid, &self.listeners).await?;
         }
+        self.pid_file = None;
+        self.listeners.clear();
+        Ok(())
     }
 
     fn take_buffered_session(&self) -> Option<String> {
@@ -2009,6 +2278,8 @@ pub(crate) fn redact_sensitive_vpn_line(line: &str) -> String {
         }
     }
     for key in [
+        "session=",
+        "session_id=",
         "sid=",
         "signkey=",
         "sign_key=",
@@ -2025,6 +2296,39 @@ pub(crate) fn redact_sensitive_vpn_line(line: &str) -> String {
     out
 }
 
+/// 登录程序的原始输出可能含凭据、地址或未知参数。仅记录已识别的固定事件。
+fn log_marker(line: &str) -> Option<&'static str> {
+    let message = strip_inner_ts(line.trim());
+    for marker in [
+        "Start FDU Connect",
+        "Update TWFID",
+        "TWFID has been authorized",
+        "Server session ID:",
+        "KeepAlive: OK",
+        "MotionPro tunnel lost",
+        "MotionPro tunnel restored",
+        "Error occurred while receiving",
+        "Error occurred while sending",
+        "SOCKS5 server listening",
+        "Initial FDU-Connect failed",
+    ] {
+        if message.starts_with(marker) {
+            return Some(marker);
+        }
+    }
+    if message.starts_with("KeepAlive:") {
+        Some("KeepAlive: failed")
+    } else if message.contains("attempt") && message.contains("failed") {
+        Some("SOCKS5 attempt failed, retrying")
+    } else if message.contains("connection reset by peer") {
+        Some("connection reset by peer")
+    } else if message.contains("still connecting after") {
+        Some("SOCKS5 still connecting after retry")
+    } else {
+        None
+    }
+}
+
 async fn record_vpn_line(
     line: &str,
     lines: &VpnLines,
@@ -2039,7 +2343,7 @@ async fn record_vpn_line(
         return;
     }
     let ended = vpn_ending::recognize(protocol, message);
-    let level = ended.as_ref().map(|_| "error");
+    let is_ending = ended.is_some();
     let owned = match ended {
         Some(found) => {
             if found.next == NextStep::DiscardSession {
@@ -2064,10 +2368,17 @@ async fn record_vpn_line(
             Some((_, event)) => logs.info("vpn", event),
             None => {}
         }
-        match level.unwrap_or_else(|| vpn_log_level(safe)) {
-            "error" => logs.error("vpn", safe),
-            "warn" => logs.warn("vpn", safe),
-            _ => logs.info("vpn", safe),
+        if is_ending {
+            logs.warn(
+                "vpn",
+                format!("登录或连接结束，原因={:?}", failure_kind("vpnAuth", safe)),
+            );
+        } else if let Some(marker) = log_marker(safe) {
+            match vpn_log_level(safe) {
+                "error" => logs.error("vpn", marker),
+                "warn" => logs.warn("vpn", marker),
+                _ => logs.info("vpn", marker),
+            }
         }
     }
     let mut buffer = lines.lock().await;
@@ -2158,17 +2469,37 @@ fn managed_command(binary: &Path) -> Command {
 
 async fn supports_bridge(binary: &Path) -> bool {
     let mut command = managed_command(binary);
-    command.kill_on_drop(true).arg("--version");
-    tokio::time::timeout(Duration::from_secs(4), command.output())
-        .await
-        .is_ok_and(|result| {
-            result.is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout)
-                        .trim()
-                        .ends_with(BRIDGE_VERSION)
-            })
-        })
+    let Ok(mut child) = command
+        .kill_on_drop(true)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+    let pid = child.id().unwrap_or_default();
+    let output = async {
+        child::supervise(&child)?;
+        let mut bytes = Vec::new();
+        let stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        stdout.take(4096).read_to_end(&mut bytes).await?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(
+            status.success()
+                && String::from_utf8_lossy(&bytes)
+                    .trim()
+                    .ends_with(BRIDGE_VERSION),
+        )
+    };
+    match tokio::time::timeout(Duration::from_secs(4), output).await {
+        Ok(Ok(supported)) => supported,
+        _ => {
+            let _ = child::terminate(&mut child, "fdu-connect", pid, &[]).await;
+            false
+        }
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -2219,12 +2550,12 @@ async fn resolve_server_address(config: &CampusVpnConfig) -> String {
             {
                 ip.to_string()
             } else {
-                log::warn!("服务器 {host} 仅解析到 fake-ip 或空结果，回退使用域名");
+                log::warn!("VPN 服务器仅解析到 fake-ip 或空结果，回退使用域名");
                 host.to_string()
             }
         }
-        Err(err) => {
-            log::warn!("解析 VPN 服务器域名失败（{err}），使用域名");
+        Err(_) => {
+            log::warn!("解析 VPN 服务器域名失败，使用域名");
             host.to_string()
         }
     }
@@ -2416,7 +2747,13 @@ async fn monitor_one(state: &AppState, config: &AppConfig, second: bool) {
         return;
     }
     if profile.managed {
-        manager.tcp_keepalive_tick().await;
+        let Ok(mut cancel) = manager.subscribe() else {
+            return;
+        };
+        tokio::select! {
+            _ = cancel.changed() => return,
+            _ = manager.tcp_keepalive_tick() => {}
+        }
         let restarted = manager
             .auto_restart_if_needed(profile, &state.secrets, paths)
             .await;
@@ -2491,6 +2828,85 @@ mod tests {
     }
 
     #[test]
+    fn fake_connector() {
+        if std::env::var_os("LABVPN_TEST_CONNECTOR").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_covers_active_login_and_the_gap_before_the_next_login() {
+        let (signal, _) = watch::channel(0);
+        let mut active = CancelLogin::subscribe(&signal).unwrap();
+        let cancel = CancelLogin::begin(&signal);
+        tokio::time::timeout(Duration::from_millis(200), active.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let quit = CancelLogin::begin(&signal);
+        drop(cancel);
+        assert!(CancelLogin::subscribe(&signal).is_err());
+        drop(quit);
+        assert!(CancelLogin::subscribe(&signal).is_ok());
+    }
+
+    #[tokio::test]
+    async fn managed_session_reuses_only_a_responsive_connector() {
+        for protocol in [
+            CampusVpnProtocol::EasyConnect,
+            CampusVpnProtocol::ATrust,
+            CampusVpnProtocol::MotionPro,
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let binary = std::env::current_exe().unwrap();
+            let child = Command::new(&binary)
+                .args(["--exact", "services::vpn::tests::fake_connector"])
+                .env("LABVPN_TEST_CONNECTOR", "1")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            child::supervise(&child).unwrap();
+            let mut process = ManagedProcess::new(
+                binary,
+                child,
+                None,
+                None,
+                None,
+                false,
+                mpsc::channel(1).0,
+                protocol,
+                Arc::default(),
+            );
+            let answer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read_exact(&mut [0; 3]).await.unwrap();
+                stream.write_all(&[5, 0]).await.unwrap();
+            };
+            let (ready, _) = tokio::join!(process.reusable(port), answer);
+            assert!(ready.unwrap());
+            assert!(process.process.try_wait().unwrap().is_none());
+            // 监听仍在，但不再回答握手。调用方应能在本次启动中继续拉起新进程。
+            assert!(!process.reusable(port).await.unwrap());
+            assert!(process.process.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_listener_is_not_a_handshake_timeout() {
+        let port = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = check_socks5(port).await.unwrap_err();
+        assert!(error.contains("没有程序在监听"), "{error}");
+    }
+
+    #[test]
     fn builds_dns_query_for_tcp_probe() {
         let query = build_dns_query("www.baidu.com");
         // header(12) + qname(1+3 + 1+5 + 1+3 + 1 = 15) + qtype/qclass(4)
@@ -2530,12 +2946,59 @@ mod tests {
         let mut next = previous.clone();
         next.auto_detect_campus = !next.auto_detect_campus;
         next.probe_targets.clear();
+        next.keepalive_host = "127.0.0.1".into();
+        next.keepalive_port = 45678;
         assert!(same_session_config(&previous, &next));
         next.username = "new-account".into();
         assert!(!same_session_config(&previous, &next));
         next = previous.clone();
         next.socks_port += 1;
         assert!(!same_session_config(&previous, &next));
+    }
+
+    #[test]
+    fn login_events_never_copy_untrusted_text() {
+        for prefix in [
+            "MotionPro tunnel lost",
+            "Start FDU Connect",
+            "Error occurred while receiving",
+            "KeepAlive:",
+            "Server session ID:",
+            "",
+        ] {
+            let line = format!(
+                "{prefix} password: fake-secret https://fake.invalid/token session=private"
+            );
+            if let Some(marker) = log_marker(&line) {
+                assert!(!marker.contains("fake") && !marker.contains("private"));
+            }
+            let mut health = VpnHealth {
+                fail_streak: 2,
+                ..Default::default()
+            };
+            if let Some((_, event)) = classify_vpn_line(&line, &mut health) {
+                assert!(!event.contains("fake") && !event.contains("private"));
+            }
+        }
+    }
+
+    #[test]
+    fn error_kinds_match_the_frontend_contract() {
+        for (code, text, kind) in [
+            ("reuseUnavailable", "timeout", "reuseUnavailable"),
+            ("port", "bind", "portBusy"),
+            ("vpnAuth", "wrong password", "signIn"),
+            ("lifecycle", "连接已取消", "cancelled"),
+            ("vpnAuth", "authentication timed out", "timeout"),
+            ("vpnAuth", "dial tcp: i/o timeout", "network"),
+            ("vpn", "连接程序已退出", "exited"),
+            ("vpn", "missing file", "unknown"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(failure_kind(code, text)).unwrap(),
+                kind
+            );
+        }
     }
 
     #[test]
@@ -2971,7 +3434,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_motionpro_lets_it_sign_out_first() {
         let mut process = shell("cat > /dev/null; echo signed out");
-        process.stop().await;
+        process.stop().await.unwrap();
         process.drain().await;
         assert_eq!(process.recent(10).await, ["signed out"]);
     }
@@ -2991,7 +3454,7 @@ mod tests {
     async fn a_client_that_does_not_sign_out_is_stopped_anyway() {
         let mut process = shell("exec sleep 30");
         let started = Instant::now();
-        process.stop().await;
+        process.stop().await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(6));
         assert!(process.process.try_wait().unwrap().is_some());
     }
@@ -3130,15 +3593,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cleanup_stale_vpn_removes_leftover_configs_and_stale_pid() {
+    #[tokio::test]
+    async fn cleanup_stale_vpn_removes_leftover_configs_and_stale_pid() {
         let dir = std::env::temp_dir().join(format!("labvpn-vpn-cleanup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let toml = dir.join("config-123.toml");
         std::fs::write(&toml, "password = \"secret\"").unwrap();
         let pid = dir.join("fdu-connect.pid");
         std::fs::write(&pid, "99999999\n").unwrap();
-        cleanup_stale_vpn(&dir);
+        cleanup_stale_vpn(&dir, None).await.unwrap();
         assert!(!toml.exists());
         assert!(!pid.exists());
         let _ = std::fs::remove_dir_all(&dir);

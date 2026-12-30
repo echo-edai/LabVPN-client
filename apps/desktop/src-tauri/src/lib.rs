@@ -13,7 +13,7 @@ mod state;
 mod tray;
 mod util;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Manager, RunEvent, WindowEvent};
 
 /// 退出清理只执行一次。
@@ -72,12 +72,17 @@ pub fn run() {
             commands::connect::start_engine,
             commands::connect::stop_engine,
             commands::connect::restart_engine,
+            commands::connect::repair_ports,
             commands::connect::apply_config,
             commands::connect::engine_status,
             commands::connect::get_proxy_groups,
             commands::connect::select_proxy,
             commands::connect::get_node_candidates,
             commands::connect::select_node,
+            commands::connect::select_node_auto,
+            commands::connect::get_subscription_nodes,
+            commands::connect::test_subscription_nodes,
+            commands::connect::cancel_node_test,
             commands::connect::test_proxy_delay,
             commands::analytics::get_analytics,
             commands::analytics::get_ai_exposure,
@@ -145,40 +150,44 @@ pub fn run() {
                 show_main_window(app);
             }
         }
-        // 退出时务必断开核心并关闭系统代理，避免留下指向已停止端口的代理设置；
-        // 同时覆盖托盘「退出」（app.exit）与窗口全部关闭两种路径，只执行一次。
-        if matches!(&event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if EXIT_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            if let Some(state) = app.try_state::<AppState>() {
-                state
-                    .exiting
-                    .store(true, std::sync::atomic::Ordering::Release);
-                state
-                    .disconnect_epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                state.vpn.cancel_inflight();
-                tauri::async_runtime::block_on(async {
-                    if let Err(err) = services::orchestrator::disconnect(state.inner()).await {
-                        state
-                            .logs
-                            .error("shutdown", format!("退出清理未完成，下次启动将重试：{err}"));
-                    }
-                    // Windows 等「提权临时启动」模式：退出时关闭 helper
-                    if !services::helper::is_installed() {
-                        if let Ok(token) = services::helper::ensure_token(&state.paths.token_file) {
-                            let _ = services::helper::shutdown(
-                                services::helper::default_port(),
-                                &token,
-                            )
-                            .await;
-                        }
-                    }
+        // 登录窗口的取消和销毁需要主线程。先延迟退出，释放事件循环再等连接锁。
+        if EXIT_CLEANED.load(Ordering::Acquire) {
+            return;
+        }
+        match event {
+            RunEvent::ExitRequested { api, code, .. } if code != Some(tauri::RESTART_EXIT_CODE) => {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                api.prevent_exit();
+                if state.exiting.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    shutdown(&handle).await;
+                    handle.exit(code.unwrap_or(0));
                 });
             }
+            // 系统直接退出或 Tauri 强制重启时没有下一轮事件。
+            RunEvent::Exit | RunEvent::ExitRequested { .. } => {
+                tauri::async_runtime::block_on(shutdown(app))
+            }
+            _ => {}
         }
     });
+}
+
+async fn shutdown(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.exiting.store(true, Ordering::Release);
+        if let Err(err) = services::orchestrator::disconnect(state.inner()).await {
+            state
+                .logs
+                .error("shutdown", format!("退出清理未完成，下次启动将重试：{err}"));
+        }
+    }
+    EXIT_CLEANED.store(true, Ordering::Release);
 }
 
 /// 显示主窗口，托盘、Dock 图标和第二次启动都走这里。
