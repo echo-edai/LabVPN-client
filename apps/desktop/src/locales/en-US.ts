@@ -842,6 +842,7 @@ export const enUS: Record<keyof typeof zhCN, string> = {
   "home.idleSub": "Connect to reach international sites.",
   "home.idleSchool": "Connect to reach campus sites.",
   "home.idleSsh": "Connect to use SSH forwarding.",
+  "home.allow": "If Windows asks for permission, choose Yes.",
   "home.connecting": "If a school sign-in window opens, sign in there.",
   "home.preparing": "Getting your connection ready.",
   "home.stopping": "Closing background processes.",

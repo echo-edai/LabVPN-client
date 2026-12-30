@@ -830,6 +830,7 @@ export const zhCN = {
   "home.idleSub": "点一下，就能访问国外网站。",
   "home.idleSchool": "点一下，就能访问校内网站。",
   "home.idleSsh": "点一下，就能使用已设置的 SSH 转发。",
+  "home.allow": "系统问是否允许更改时，请点“是”。",
   "home.connecting": "如果弹出学校的登录窗口，请在里面登录。",
   "home.preparing": "正在准备连接，请稍等。",
   "home.stopping": "正在关闭后台程序。",

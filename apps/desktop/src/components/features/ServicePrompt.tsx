@@ -10,7 +10,7 @@ export function ServicePrompt() {
         <Button block variant="primary" onClick={() => void authorize(windows ? "windows" : "install")}>
           {t(windows ? "setup.connect" : "service.installConnect")}
         </Button>
-        <Button block onClick={() => void authorize("browser")}>{t("service.browser")}</Button>
+        <Button block onClick={() => void authorize("browser")}>{t(windows ? "issue.browser" : "service.browser")}</Button>
         <Button variant="ghost" size="sm" onClick={() => void authorize("cancel")}>{t("common.cancel")}</Button>
       </>}>
       {t(windows ? "service.windows" : "service.installHint")}

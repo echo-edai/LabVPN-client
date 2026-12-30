@@ -28,6 +28,7 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
   const checking = hasSub && (!verified || current.status !== "ok");
   const problem = failure && translateFailure(failure);
   const dual = config!.tongjiVpn.enabled;
+  const askWindows = system?.os === "windows" && config!.engine.tun.enabled && !system.helperRunning;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!running || !engine?.startedAt) return;
@@ -48,7 +49,9 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
     } as const;
     if (["connect", "restart", "apply"].includes(busy ?? "") || (!failure && engine?.state === "starting")) return {
       pose: busy === "restart" ? "retrying" : "listening", title: t("status.connecting"),
-      hint: t(campus ? "home.connecting" : "home.preparing"), label: t("common.cancel"), icon: X, act: disconnect, quiet: true,
+      hint: askWindows ? [t("home.allow"), campus && t("home.connecting")].filter(Boolean).join(language === "zh-CN" ? "" : " ")
+        : t(campus ? "home.connecting" : "home.preparing"),
+      label: t("common.cancel"), icon: X, act: disconnect, quiet: true,
     } as const;
     if (problem) {
       const action = problem.action;

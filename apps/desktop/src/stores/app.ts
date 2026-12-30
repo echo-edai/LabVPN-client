@@ -194,6 +194,12 @@ export interface AppStore {
   resetConfig: () => Promise<boolean>;
 }
 
+// Windows 每次重新连接都会请求系统授权，只在第一次先解释。
+const EXPLAINED = "labvpn.permissionExplained";
+function permissionExplained() {
+  try { return localStorage.getItem(EXPLAINED) === "true"; } catch { return false; }
+}
+
 let operation = 0;
 let initialized = false;
 let initInFlight = false;
@@ -753,7 +759,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (engine?.running) {
       void get().applyConfig();
     } else if (config.engine.tun.enabled && system && !system.helperRunning &&
-      (!system.helperInstalled || system.os === "windows")) {
+      (system.os === "windows" ? !permissionExplained() : !system.helperInstalled)) {
       set({ permission: true });
     } else {
       void get().connect();
@@ -765,6 +771,9 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     if (!get().permission && choice === "cancel") return;
     set({ permission: false });
     if (choice === "cancel") return;
+    if (choice === "windows") {
+      try { localStorage.setItem(EXPLAINED, "true"); } catch { /* 无法保存时下次再解释 */ }
+    }
     if (choice === "browser") {
       if (!await get().patchConfig((c) => ({ ...c, engine: {
         ...c.engine, systemProxy: true, tun: { ...c.engine.tun, enabled: false },

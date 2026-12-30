@@ -26,6 +26,32 @@ test("全新安装，跳过学校或选择双校，密码只通过 secrets 传�
   await app().disconnect();
 });
 
+test("Windows 只在第一次解释系统授权，断开后再连接直接请求", async (t) => {
+  const saved = new Map();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value),
+  } });
+  t.after(() => original ? Object.defineProperty(globalThis, "localStorage", original) : delete globalThis.localStorage);
+  const { app } = await preview(t, "fresh&os=windows");
+  await app().patchConfig((c) => ({ ...c, campusVpn: { ...c.campusVpn, enabled: true } }));
+  const idle = async () => { while (app().busy) await new Promise((resolve) => setTimeout(resolve, 10)); };
+  app().requestConnection();
+  assert.equal(app().permission, true);
+  await app().authorize("cancel");
+  app().requestConnection();
+  assert.equal(app().permission, true, "没有同意过，下次仍要解释");
+  await app().authorize("windows");
+  assert.equal(app().engine.running, true);
+  await app().disconnect();
+  await app().refreshSystemInfo();
+  assert.equal(app().system.helperRunning, false);
+  app().requestConnection();
+  assert.equal(app().permission, false);
+  await idle();
+  assert.equal(app().engine.running, true);
+});
+
 test("连接中立即取消，迟到的成功或报错都不能覆盖断开状态", async (t) => {
   const { app } = await preview(t, "idle");
   const pending = app().connect();
