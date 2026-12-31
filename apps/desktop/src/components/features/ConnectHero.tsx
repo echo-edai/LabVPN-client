@@ -113,7 +113,7 @@ export function ConnectHero({ failure }: { failure: Failure | null }) {
               if (event.detail < 2) void state.act?.();
             }}>
             {state.label}
-            <span className="hero-illustration puppy-paper"><Puppy pose={state.pose} /></span>
+            <span className="hero-illustration"><Puppy pose={state.pose} /></span>
           </Button>
           {state.secondary && <Button onClick={() => void disconnect()}>{t("common.stop")}</Button>}
           {state.service && <Button disabled={!!busy} onClick={() => void authorize("browser")}>{t("issue.browser")}</Button>}

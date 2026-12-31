@@ -72,6 +72,12 @@
   background: url("../assets/watermelon/states.webp") left center / 300% 100% no-repeat;
 }
 
+/* 插画是透明底。直接放在深色卡片上时描一圈纸色细边，深棕线条才看得清。 */
+:root.dark :is(.hero-illustration, .wizard-question) .puppy {
+  filter: drop-shadow(1px 0 var(--puppy-paper)) drop-shadow(-1px 0 var(--puppy-paper))
+    drop-shadow(0 1px var(--puppy-paper)) drop-shadow(0 -1px var(--puppy-paper));
+}
+
 .puppy[data-pose="listening"] {
   background-position: center;
 }
