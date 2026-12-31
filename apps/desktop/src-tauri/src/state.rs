@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use labvpn_core::config::AppConfig;
-use labvpn_core::probe::CampusStatus;
+use labvpn_core::probe::{CampusStatus, CampusTracker};
 use tauri::AppHandle;
 
 use crate::dto::{ConfigEnvelope, CoreInfo, SecretUpdates};
@@ -50,12 +50,6 @@ impl ConnectionEpoch {
     }
 }
 
-/// 校园网检测缓存。
-pub struct CampusState {
-    /// 最近一次检测结果
-    pub last: Option<CampusStatus>,
-}
-
 /// 应用全局状态（Tauri 管理）。
 pub struct AppState {
     /// AppHandle
@@ -96,7 +90,7 @@ pub struct AppState {
     pub disconnect_epoch: ConnectionEpoch,
     pub exiting: AtomicBool,
     /// 校园网检测
-    pub campus: tokio::sync::Mutex<CampusState>,
+    pub campus: tokio::sync::Mutex<CampusTracker>,
     /// 校园网手动覆盖
     pub campus_override: RwLock<Option<bool>>,
     /// 核心信息
@@ -164,7 +158,7 @@ impl AppState {
             connection_requested: AtomicBool::new(false),
             disconnect_epoch: ConnectionEpoch::default(),
             exiting: AtomicBool::new(false),
-            campus: tokio::sync::Mutex::new(CampusState { last: None }),
+            campus: tokio::sync::Mutex::new(CampusTracker::default()),
             campus_override: RwLock::new(None),
             core: RwLock::new(core_info),
             started_at: Instant::now(),
@@ -274,12 +268,7 @@ impl AppState {
 
     /// 最近一次校园网检测。
     pub async fn last_campus(&self) -> Option<CampusStatus> {
-        self.campus.lock().await.last.clone()
-    }
-
-    /// 更新校园网检测缓存（不广播）。
-    pub async fn set_last_campus(&self, status: CampusStatus) {
-        self.campus.lock().await.last = Some(status);
+        self.campus.lock().await.last().cloned()
     }
 
     /// 运行时长（秒）。

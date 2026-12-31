@@ -398,12 +398,14 @@ export interface CampusSignal {
   name: string;
   ok: boolean;
   weight: number;
+  reliable: boolean;
   detail: string;
 }
 
 export interface CampusStatus {
   onCampus: boolean;
   confidence: number;
+  reliable: boolean;
   signals: CampusSignal[];
   checkedAt: string;
   interface: string | null;

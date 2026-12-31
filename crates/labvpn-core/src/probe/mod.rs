@@ -10,6 +10,9 @@
 //! 输出带置信度的 [`CampusStatus`]，供 UI 展示每个信号的结果，并支持手动覆盖。
 
 pub mod socket;
+pub mod tracker;
+
+pub use tracker::{CampusTracker, Observation};
 
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 
@@ -135,6 +138,7 @@ pub fn is_virtual_interface(name: &str, ip: IpAddr) -> bool {
         "ipsec",
         "wg",
         "wintun",
+        "meta",
         "tailscale",
         "zerotier",
         "lo",
@@ -187,6 +191,7 @@ pub fn has_active_tun_interface(ifaces: &[InterfaceInfo]) -> bool {
         "tap",
         "wintun",
         "mihomo",
+        "meta",
         "clash",
         "singbox",
         "sing-box",
@@ -299,6 +304,9 @@ pub struct SignalResult {
     pub ok: bool,
     /// 权重
     pub weight: u8,
+    /// 本次结论是否可以用来改变校园网状态
+    #[serde(default)]
+    pub reliable: bool,
     /// 细节
     pub detail: String,
 }
@@ -311,6 +319,9 @@ pub struct CampusStatus {
     pub on_campus: bool,
     /// 置信度 0.0 - 1.0
     pub confidence: f32,
+    /// 本次整体结论是否可以用来改变校园网状态
+    #[serde(default)]
+    pub reliable: bool,
     /// 各信号明细
     pub signals: Vec<SignalResult>,
     /// 检测时间
@@ -328,11 +339,13 @@ impl CampusStatus {
         if let Some(value) = override_value {
             self.on_campus = value;
             self.confidence = 1.0;
+            self.reliable = true;
             self.signals.push(SignalResult {
                 kind: SignalKind::Manual,
                 name: "手动设置".to_string(),
                 ok: value,
                 weight: 255,
+                reliable: true,
                 detail: if value {
                     "用户强制指定为校内".to_string()
                 } else {
@@ -424,11 +437,7 @@ fn detect_with_platform(
     let primary = input
         .interface
         .as_deref()
-        .and_then(|name| {
-            ifaces
-                .iter()
-                .find(|iface| iface.name == name && !iface.is_virtual)
-        })
+        .and_then(|name| preferred_interface_by_name(ifaces, name))
         .or_else(|| pick_primary_interface(ifaces));
 
     let mut signals = Vec::new();
@@ -449,6 +458,7 @@ fn detect_with_platform(
             name: "本地 IP 段".to_string(),
             ok: !matched.is_empty(),
             weight: 80,
+            reliable: !matched.is_empty() || has_reliable_physical_ipv4(ifaces),
             detail: if matched.is_empty() {
                 "本机 IP 不属于校内网段".to_string()
             } else {
@@ -466,6 +476,7 @@ fn detect_with_platform(
         let iface_ref = primary.map(|iface| socket::IfaceRef {
             name: iface.name.as_str(),
             index: iface.index,
+            ip: iface.ip,
         });
         let attempt = if iface_ref.is_some() {
             runner.probe(target, iface_ref)
@@ -493,7 +504,7 @@ fn detect_with_platform(
             "未找到物理网卡".to_string()
         };
         // 隧道可达不代表身处校内，未成功绑卡的结果通常仅供诊断；
-        // 在 Windows 尚未支持底层绑卡且无活跃虚拟 TUN 网卡时，允许采用默认物理路径探测结果。
+        // Windows 没有活跃 TUN 时，允许采用默认物理路径探测结果。
         let usable = attempt.ok && (attempt.bound || (allow_unbound_without_tun && !tun_active));
         let detail = if attempt.ok && !usable {
             format!("{}；未验证物理路径，不参与校内判定", attempt.detail)
@@ -509,6 +520,7 @@ fn detect_with_platform(
             name,
             ok: usable,
             weight: target.weight.min(100),
+            reliable: usable || attempt.bound,
             detail,
         });
     }
@@ -522,6 +534,7 @@ fn detect_with_platform(
             name: "Wi-Fi SSID".to_string(),
             ok,
             weight: if ok { 70 } else { 20 },
+            reliable: ok,
             detail: if ok {
                 format!("已连接复旦校园网：{ssid}")
             } else {
@@ -535,10 +548,57 @@ fn detect_with_platform(
     CampusStatus {
         on_campus,
         confidence,
+        reliable: campus_status_reliability(&signals, on_campus),
         signals,
         checked_at: Utc::now(),
         interface: primary.map(|iface| iface.name.clone()),
         manual_override: None,
+    }
+}
+
+fn has_reliable_physical_ipv4(ifaces: &[InterfaceInfo]) -> bool {
+    ifaces.iter().any(|iface| {
+        if iface.is_virtual {
+            return false;
+        }
+        let Some(IpAddr::V4(ip)) = iface.ip else {
+            return false;
+        };
+        !ip.is_loopback() && !ip.is_link_local()
+    })
+}
+
+fn preferred_interface_by_name<'a>(
+    ifaces: &'a [InterfaceInfo],
+    name: &str,
+) -> Option<&'a InterfaceInfo> {
+    ifaces
+        .iter()
+        .find(|iface| {
+            iface.name == name
+                && !iface.is_virtual
+                && matches!(
+                    iface.ip,
+                    Some(IpAddr::V4(ip)) if !ip.is_loopback() && !ip.is_link_local()
+                )
+        })
+        .or_else(|| {
+            ifaces
+                .iter()
+                .find(|iface| iface.name == name && !iface.is_virtual)
+        })
+}
+
+/// 根据信号判断本次校园网状态是否可以用于切换。
+fn campus_status_reliability(signals: &[SignalResult], on_campus: bool) -> bool {
+    if on_campus {
+        signals.iter().any(|signal| signal.ok && signal.reliable)
+    } else {
+        signals.iter().any(|signal| signal.kind != SignalKind::Wifi)
+            && signals
+                .iter()
+                .filter(|signal| signal.kind != SignalKind::Wifi)
+                .all(|signal| signal.reliable)
     }
 }
 
@@ -619,6 +679,7 @@ pub fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::{default_campus_cidrs, default_probe_targets, ProbeProtocol};
+    use std::cell::Cell;
     use std::collections::HashMap;
 
     struct MockRunner {
@@ -762,6 +823,98 @@ mod tests {
     }
 
     #[test]
+    fn one_weight_seventy_tcp_probe_does_not_make_default_targets_campus() {
+        struct TcpDnsOnly;
+
+        impl ProbeRunner for TcpDnsOnly {
+            fn probe(&self, target: &ProbeTarget, _: Option<socket::IfaceRef<'_>>) -> ProbeAttempt {
+                let ok = target.protocol == ProbeProtocol::Tcp
+                    && target.host == "202.120.224.26"
+                    && target.port == 53;
+                ProbeAttempt {
+                    ok,
+                    elapsed_ms: 5,
+                    bound: true,
+                    detail: if ok { "5ms".into() } else { "timeout".into() },
+                }
+            }
+        }
+
+        let ifaces = vec![InterfaceInfo::wifi(
+            "WLAN",
+            Some(12),
+            Some("192.168.1.10".parse().unwrap()),
+            Some(24),
+            false,
+        )];
+        let input = ProbeInput {
+            targets: default_probe_targets(),
+            campus_cidrs: default_campus_cidrs(),
+            ..Default::default()
+        };
+        let status = detect_with(&TcpDnsOnly, &ifaces, &input);
+        assert!(!status.on_campus, "{:#?}", status.signals);
+    }
+
+    #[test]
+    fn named_interface_prefers_a_usable_ipv4_entry() {
+        struct CaptureInterface {
+            ip: Cell<Option<IpAddr>>,
+        }
+
+        impl ProbeRunner for CaptureInterface {
+            fn probe(&self, _: &ProbeTarget, iface: Option<socket::IfaceRef<'_>>) -> ProbeAttempt {
+                self.ip.set(iface.and_then(|value| value.ip));
+                ProbeAttempt::failed("测试探针")
+            }
+        }
+
+        let ifaces = [
+            InterfaceInfo::wifi(
+                "WLAN",
+                Some(12),
+                Some("fe80::1234".parse().unwrap()),
+                Some(64),
+                false,
+            ),
+            InterfaceInfo::wifi(
+                "WLAN",
+                Some(12),
+                Some("2001:da8:8001::1234".parse().unwrap()),
+                Some(64),
+                false,
+            ),
+            InterfaceInfo::wifi(
+                "WLAN",
+                Some(12),
+                Some("100.64.0.10".parse().unwrap()),
+                Some(15),
+                false,
+            ),
+        ];
+        let input = ProbeInput {
+            targets: vec![ProbeTarget {
+                name: "同济网关".into(),
+                host: "100.64.0.1".into(),
+                port: 0,
+                protocol: ProbeProtocol::Icmp,
+                weight: 100,
+                timeout_ms: 1000,
+            }],
+            interface: Some("WLAN".into()),
+            ..Default::default()
+        };
+        let runner = CaptureInterface {
+            ip: Cell::new(None),
+        };
+        let _ = detect_with_platform(&runner, &ifaces, &input, false);
+        assert_eq!(
+            runner.ip.get(),
+            Some(IpAddr::V4("100.64.0.10".parse().unwrap()))
+        );
+    }
+
+    #[test]
     fn ping_campus_gateway_means_100_percent_campus() {
         // 经 NAT 路由器上网（本地 IP 非校内段），但能 ping 通校内网关 10.134.140.1
         let ifaces = vec![InterfaceInfo::wifi(
@@ -854,6 +1007,7 @@ mod tests {
         let status = CampusStatus {
             on_campus: false,
             confidence: 0.0,
+            reliable: false,
             signals: vec![],
             checked_at: Utc::now(),
             interface: None,
@@ -862,6 +1016,7 @@ mod tests {
         let forced = status.clone().apply_manual_override(Some(true));
         assert!(forced.on_campus);
         assert_eq!(forced.confidence, 1.0);
+        assert!(forced.reliable);
         assert!(forced.signals.iter().any(|s| s.kind == SignalKind::Manual));
     }
 
@@ -959,6 +1114,133 @@ mod tests {
     #[test]
     fn proto_default_is_tcp() {
         assert_eq!(ProbeProtocol::default(), ProbeProtocol::Tcp);
+    }
+
+    #[test]
+    fn campus_tracker_keeps_confirmed_campus_when_tunnel_probe_is_unbound() {
+        struct PhysicalProbe {
+            bound: bool,
+        }
+
+        impl ProbeRunner for PhysicalProbe {
+            fn probe(&self, target: &ProbeTarget, _: Option<socket::IfaceRef<'_>>) -> ProbeAttempt {
+                assert_eq!(target.host, "100.64.0.1");
+                ProbeAttempt {
+                    ok: true,
+                    elapsed_ms: 5,
+                    bound: self.bound,
+                    detail: "ICMP 可达".to_string(),
+                }
+            }
+        }
+
+        let ifaces = [
+            InterfaceInfo::wifi(
+                "WLAN",
+                Some(12),
+                "100.64.0.10".parse().ok(),
+                Some(15),
+                false,
+            ),
+            InterfaceInfo::wifi("Meta", Some(20), "198.18.0.1".parse().ok(), Some(30), true),
+        ];
+        assert!(has_active_tun_interface(&ifaces));
+        let input = ProbeInput {
+            targets: vec![ProbeTarget {
+                name: "同济网关".to_string(),
+                host: "100.64.0.1".to_string(),
+                port: 0,
+                protocol: ProbeProtocol::Icmp,
+                weight: 100,
+                timeout_ms: 1000,
+            }],
+            campus_cidrs: Vec::new(),
+            ..Default::default()
+        };
+
+        let bound = detect_with_platform(&PhysicalProbe { bound: true }, &ifaces, &input, true);
+        assert!(bound.on_campus);
+        assert!(bound.reliable);
+        assert!(bound.signals[0].ok);
+        assert!(bound.signals[0].reliable);
+
+        let unbound = detect_with_platform(&PhysicalProbe { bound: false }, &ifaces, &input, true);
+        assert!(!unbound.on_campus);
+        assert!(!unbound.reliable);
+        assert!(!unbound.signals[0].ok);
+        assert!(!unbound.signals[0].reliable);
+
+        let mut tracker = CampusTracker::default();
+        let first = tracker.observe(bound);
+        let held = tracker.observe(unbound);
+        assert!(first.changed);
+        assert!(!held.changed);
+        assert!(held.status.on_campus);
+        assert!(!held.status.reliable);
+        assert_eq!(tracker.last(), Some(&held.status));
+    }
+
+    #[test]
+    fn empty_signals_are_an_unreliable_off_campus_first_observation() {
+        let mut tracker = CampusTracker::default();
+        let observation = tracker.observe(CampusStatus {
+            on_campus: false,
+            confidence: 0.0,
+            reliable: false,
+            signals: Vec::new(),
+            checked_at: Utc::now(),
+            interface: None,
+            manual_override: None,
+        });
+        assert!(observation.changed);
+        assert!(!observation.status.on_campus);
+        assert!(!observation.status.reliable);
+    }
+
+    #[test]
+    fn campus_status_reliability_requires_a_reliable_positive_or_complete_negative_set() {
+        let signal = |kind, ok, reliable| SignalResult {
+            kind,
+            name: "测试".to_string(),
+            ok,
+            weight: 50,
+            reliable,
+            detail: String::new(),
+        };
+        assert!(!campus_status_reliability(&[], false));
+        assert!(campus_status_reliability(
+            &[
+                signal(SignalKind::TcpProbe, true, true),
+                signal(SignalKind::Wifi, false, false),
+            ],
+            true,
+        ));
+        assert!(!campus_status_reliability(
+            &[signal(SignalKind::TcpProbe, true, false)],
+            true,
+        ));
+        assert!(campus_status_reliability(
+            &[
+                signal(SignalKind::TcpProbe, false, true),
+                signal(SignalKind::DnsProbe, false, true),
+            ],
+            false,
+        ));
+        assert!(campus_status_reliability(
+            &[signal(SignalKind::TcpProbe, true, true)],
+            false,
+        ));
+        assert!(!campus_status_reliability(
+            &[
+                signal(SignalKind::TcpProbe, false, false),
+                signal(SignalKind::DnsProbe, false, true),
+            ],
+            false,
+        ));
+        assert!(!campus_status_reliability(
+            &[signal(SignalKind::Wifi, false, false)],
+            false,
+        ));
     }
 
     #[test]

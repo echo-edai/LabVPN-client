@@ -112,14 +112,13 @@
 | 本地 IP 段 | 物理网卡地址命中 `10.188.0.0/16`、`202.120.0.0/16`、`2001:da8:8001::/48` | 80 |
 | Wi-Fi SSID | 名称中包含 `fdu` 或 `fudan`，忽略大小写 | 命中 70，未命中 20 |
 
-探测优先绑定物理接口，排除 `utun` 等虚拟网卡。有效 Ping 成功时置信度为 100%。校内 IP、复旦 SSID 或权重至少为 90 的探测命中时，置信度至少为 90%。否则，命中权重占比达到 50% 才判为校内。
+探测优先绑定物理接口，排除 `utun` 等虚拟网卡。有效 Ping 成功时置信度为 100%。校内 IP、复旦 SSID 或权重至少为 90 的可靠探测命中时，置信度至少为 90%。否则，命中权重占比达到 50% 才判为校内。无法验证物理路径的结果不参与校内判定。
 
 - macOS：`setsockopt(IPPROTO_IP, IP_BOUND_IF, ifindex)`（免提权）
-- Windows 未实现绑卡。未检测到活动 TUN 时，可用默认路径的探测结果。有活动 TUN 时，未绑卡的探测只用于诊断。
+- Windows 使用系统 ICMP 接口完成 ICMP 探测，TCP/UDP 使用套接字，全部绑定物理网卡的 IPv4 源地址。存在 TUN 且绑定失败时，该结果不参与校内判定。
 - Linux：尝试按接口索引绑定；平台或权限不允许时仅使用 IP 段/SSID 信号。
 
-结果结构为 `CampusStatus { on_campus, confidence, signals, checked_at, interface, manual_override }`。
-启用「校园网自动检测」时，后台每隔 60 秒重检。也可在「校园网 → 高级选项 → 校园网检测」点「重新检测」。`manual_override` 优先。
+结果结构为 `CampusStatus { on_campus, confidence, reliable, signals, checked_at, interface, manual_override }`。`CampusTracker` 保存生效状态并处理防抖，可靠的进入校园网结论需要连续两次确认，可靠的离开校园网结论需要连续三次确认。已有生效状态时没有可靠证据会保持该状态。待确认期间后台每隔 10 秒重检，其他时间每隔 60 秒重检。用户连接或应用设置时会重置跟踪器并立即采用一次结果，手动覆盖优先。关闭自动检测时，后台轮询停止检测，连接流程按校外兜底值处理，手动重新检测仍会执行一次检测。
 
 ### 4.5 校内 VPN 默认路由（fdu-connect `proxy_all`）
 

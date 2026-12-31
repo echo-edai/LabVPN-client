@@ -237,11 +237,11 @@ const mockSavedSecrets = new Set<string>([SECRET_KEYS.campusPassword, SECRET_KEY
 const mockTongjiPasswordKey = campusPasswordKey({ protocol: "motionpro", server: gatewayOf("tongji", "motionpro") });
 
 const fudanSignals: CampusStatus["signals"] = [
-  { kind: "ipRange", name: "本地 IP 段", ok: true, weight: 80, detail: "10.188.1.10（en0）命中 10.188.0.0/16" },
-  { kind: "tcpProbe", name: "TCP 校内镜像站", ok: true, weight: 100, detail: "8ms；已绑定 en0" },
-  { kind: "dnsProbe", name: "DNS 校内 DNS(UDP)", ok: true, weight: 90, detail: "14ms（DNS 应答）；已绑定 en0" },
-  { kind: "tcpProbe", name: "TCP 校内 DNS(TCP)", ok: true, weight: 70, detail: "12ms；已绑定 en0" },
-  { kind: "tcpProbe", name: "TCP 校内应用服务", ok: false, weight: 50, detail: "1500ms（timed out）；已绑定 en0" },
+  { kind: "ipRange", name: "本地 IP 段", ok: true, weight: 80, reliable: true, detail: "10.188.1.10（en0）命中 10.188.0.0/16" },
+  { kind: "tcpProbe", name: "TCP 校内镜像站", ok: true, weight: 100, reliable: true, detail: "8ms；已绑定 en0" },
+  { kind: "dnsProbe", name: "DNS 校内 DNS(UDP)", ok: true, weight: 90, reliable: true, detail: "14ms（DNS 应答）；已绑定 en0" },
+  { kind: "tcpProbe", name: "TCP 校内 DNS(TCP)", ok: true, weight: 70, reliable: true, detail: "12ms；已绑定 en0" },
+  { kind: "tcpProbe", name: "TCP 校内应用服务", ok: false, weight: 50, reliable: true, detail: "1500ms（timed out）；已绑定 en0" },
 ];
 
 const campusStatus = (): CampusStatus => {
@@ -249,6 +249,7 @@ const campusStatus = (): CampusStatus => {
   return {
     onCampus: !tongji,
     confidence: tongji ? 0 : 0.86,
+    reliable: !tongji,
     checkedAt: now(),
     interface: "en0",
     manualOverride: null,
