@@ -1,8 +1,9 @@
 //! Windows 平台实现：netsh / registry / PowerShell。
 
 use super::run_command;
+use labvpn_core::probe::{self, InterfaceInfo};
 
-/// 默认出口网卡（返回 InterfaceAlias，便于展示）。
+/// 默认出口网卡。PowerShell 只输出 ifIndex，避免中文 InterfaceAlias 的编码差异。
 pub fn default_interface() -> Option<String> {
     let output = run_command(
         "powershell",
@@ -10,15 +11,25 @@ pub fn default_interface() -> Option<String> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Select-Object -First 1).InterfaceAlias",
+            "Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | ForEach-Object { $_.ifIndex }",
         ],
     )?;
-    let alias = output.trim();
-    if alias.is_empty() {
-        None
-    } else {
-        Some(alias.to_string())
-    }
+    select_non_virtual_route_interface(&output, &probe::collect_interfaces())
+}
+
+fn select_non_virtual_route_interface(
+    route_indices: &str,
+    interfaces: &[InterfaceInfo],
+) -> Option<String> {
+    route_indices
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .find_map(|index| {
+            interfaces
+                .iter()
+                .find(|interface| interface.index == Some(index) && !interface.is_virtual)
+                .map(|interface| interface.name.clone())
+        })
 }
 
 /// Wi-Fi SSID。
@@ -159,4 +170,43 @@ pub fn system_proxy_port() -> Option<u16> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_non_virtual_route_interface;
+    use labvpn_core::probe::InterfaceInfo;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn interface(name: &str, index: u32, is_virtual: bool) -> InterfaceInfo {
+        InterfaceInfo {
+            name: name.to_string(),
+            index: Some(index),
+            ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, index as u8))),
+            prefix: Some(24),
+            is_virtual,
+        }
+    }
+
+    #[test]
+    fn skips_virtual_routes_and_keeps_metric_order() {
+        let interfaces = [
+            interface("Meta", 42, true),
+            interface("以太网", 7, false),
+            interface("WLAN", 9, false),
+        ];
+        assert_eq!(
+            select_non_virtual_route_interface("42\n7\n9\n", &interfaces),
+            Some("以太网".to_string())
+        );
+    }
+
+    #[test]
+    fn returns_none_when_routes_have_no_physical_interface() {
+        let interfaces = [interface("Meta", 42, true)];
+        assert_eq!(
+            select_non_virtual_route_interface("42\ninvalid\n", &interfaces),
+            None
+        );
+    }
 }

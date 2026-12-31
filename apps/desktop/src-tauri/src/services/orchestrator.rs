@@ -12,7 +12,6 @@ use tauri::{AppHandle, Manager};
 
 use crate::dto::{EngineStatus, OperationResult, VpnStatus};
 use crate::error::{CmdResult, CommandError};
-use crate::events;
 use crate::platform;
 use crate::services::config as config_service;
 use crate::services::core_bin;
@@ -35,6 +34,15 @@ pub struct ConnectResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 连接流程采用校园网状态的方式。
+enum CampusCheck {
+    /// 重新检测，并在本次连接中立即采用结果。
+    Fresh,
+    /// 重建核心时沿用刚确认的状态，避免 TUN 停掉的瞬间重新检测造成启停循环。
+    Confirmed,
+}
+
 struct BuiltRuntime {
     context: RuntimeContext,
     assets: Vec<(String, String)>,
@@ -45,7 +53,7 @@ struct BuiltRuntime {
 pub async fn connect(state: &AppState) -> CmdResult<ConnectResult> {
     let epoch_before = state.disconnect_epoch.current();
     let _operation = state.connection_operation.lock().await;
-    start_locked(state, epoch_before).await
+    start_locked(state, epoch_before, CampusCheck::Fresh).await
 }
 
 pub(crate) fn check_epoch(state: &AppState, epoch: u64) -> CmdResult<()> {
@@ -61,7 +69,11 @@ pub(crate) fn check_epoch(state: &AppState, epoch: u64) -> CmdResult<()> {
     Ok(())
 }
 
-async fn start_locked(state: &AppState, epoch_before: u64) -> CmdResult<ConnectResult> {
+async fn start_locked(
+    state: &AppState,
+    epoch_before: u64,
+    campus_check: CampusCheck,
+) -> CmdResult<ConnectResult> {
     if state.exiting.load(Ordering::Acquire) || state.disconnect_epoch.current() != epoch_before {
         return Err(CommandError::cancelled());
     }
@@ -72,7 +84,7 @@ async fn start_locked(state: &AppState, epoch_before: u64) -> CmdResult<ConnectR
     }
     state.vpn.allow_sign_in();
     state.tongji.allow_sign_in();
-    let result = connect_locked(state, true, epoch_before).await;
+    let result = connect_locked(state, true, epoch_before, campus_check).await;
     let still_current =
         !state.exiting.load(Ordering::Acquire) && state.disconnect_epoch.current() == epoch_before;
     state
@@ -91,8 +103,9 @@ async fn connect_locked(
     state: &AppState,
     interactive: bool,
     expected_epoch: u64,
+    campus_check: CampusCheck,
 ) -> CmdResult<ConnectResult> {
-    let result = connect_steps(state, interactive, expected_epoch).await;
+    let result = connect_steps(state, interactive, expected_epoch, campus_check).await;
     if result.is_err() {
         state.engine.stop_connecting().await;
     }
@@ -103,13 +116,15 @@ async fn connect_steps(
     state: &AppState,
     interactive: bool,
     expected_epoch: u64,
+    mut campus_check: CampusCheck,
 ) -> CmdResult<ConnectResult> {
     let cancel = &state.disconnect_epoch;
     cancel
         .until(expected_epoch, state.nodes.wait_cancelled())
         .await?;
     let mut config = state.config_snapshot();
-    if state.engine.is_running().await {
+    let core_running = state.engine.is_running().await;
+    if core_running {
         check_epoch(state, expected_epoch)?;
         let engine = state.engine.status().await;
         if engine.state == "error" {
@@ -120,18 +135,21 @@ async fn connect_steps(
                     .unwrap_or_else(|| "请先安全断开并恢复 / Safe disconnect is required".into()),
             ));
         }
-        let on_campus = if config.campus_vpn.auto_detect_campus {
-            let status = cancel.until(expected_epoch, campus::detect(state)).await?;
-            state.set_last_campus(status.clone()).await;
-            events::emit(&state.app, events::CAMPUS_STATUS, status.clone());
-            status.on_campus
+        let campus_status = if config.campus_vpn.auto_detect_campus {
+            if let Some(status) = state.last_campus().await {
+                status
+            } else {
+                cancel
+                    .until(expected_epoch, campus::for_connection(state, true))
+                    .await?
+            }
         } else {
-            state
-                .last_campus()
-                .await
-                .map(|status| status.on_campus)
-                .unwrap_or(false)
+            cancel
+                .until(expected_epoch, campus::for_connection(state, true))
+                .await?
         };
+        campus_check = CampusCheck::Confirmed;
+        let on_campus = campus_status.on_campus;
         let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
         let vpn = state.vpn.status(&config.campus_vpn).await;
         let tongji = dual::status(state, &config).await;
@@ -196,13 +214,12 @@ async fn connect_steps(
         .await??;
 
     // 1) 校园网检测
-    let campus_status = if config.campus_vpn.auto_detect_campus {
-        cancel.until(expected_epoch, campus::detect(state)).await?
-    } else {
-        campus::fallback_status()
-    };
-    state.set_last_campus(campus_status.clone()).await;
-    events::emit(&state.app, events::CAMPUS_STATUS, campus_status.clone());
+    let campus_status = cancel
+        .until(
+            expected_epoch,
+            campus::for_connection(state, campus_check == CampusCheck::Fresh),
+        )
+        .await?;
     let on_campus = campus_status.on_campus;
     let skip_vpn = config.campus_vpn.skip_when_on_campus && on_campus;
 
@@ -536,7 +553,7 @@ pub async fn restart(state: &AppState) -> CmdResult<ConnectResult> {
         helper::close_temporary(state).await?;
         return Err(err);
     }
-    start_locked(state, epoch).await
+    start_locked(state, epoch, CampusCheck::Fresh).await
 }
 
 /// 显式修复入口端口，不发起连接。
@@ -652,7 +669,7 @@ pub async fn apply_config(state: &AppState) -> CmdResult<Option<ConnectResult>> 
                     .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()),
             ));
         }
-        match connect_locked(state, true, epoch_before).await {
+        match connect_locked(state, true, epoch_before, CampusCheck::Fresh).await {
             Ok(result) => {
                 let still_current = !state.exiting.load(Ordering::Acquire)
                     && state.disconnect_epoch.current() == epoch_before;
@@ -733,7 +750,11 @@ pub async fn start_vpn(state: &AppState) -> CmdResult<VpnStatus> {
         return Err(CommandError::cancelled());
     }
     if was_running {
-        return Ok(connect_locked(state, true, epoch_before).await?.vpn);
+        return Ok(
+            connect_locked(state, true, epoch_before, CampusCheck::Fresh)
+                .await?
+                .vpn,
+        );
     }
     dual::prepare(state, &config).await;
     prepare_vpn(state, &config.campus_vpn).await;
@@ -806,7 +827,9 @@ pub async fn test_vpn(state: &AppState) -> CmdResult<crate::dto::VpnTestResult> 
         return result;
     }
     let restored = if was_running {
-        connect_locked(state, false, epoch_before).await.map(drop)
+        connect_locked(state, false, epoch_before, CampusCheck::Fresh)
+            .await
+            .map(drop)
     } else if replaced && result.as_ref().is_ok_and(|test| test.ok) {
         state
             .vpn
@@ -836,7 +859,7 @@ async fn rebuild_core(state: &AppState, expected_epoch: u64) {
             .last_error
             .unwrap_or_else(|| "核心停止未确认 / Core stop was not confirmed".into()))
     } else {
-        connect_locked(state, false, expected_epoch)
+        connect_locked(state, false, expected_epoch, CampusCheck::Confirmed)
             .await
             .map(drop)
             .map_err(|err| err.to_string())
@@ -1168,7 +1191,7 @@ pub fn spawn_engine_watchdog(app: AppHandle) {
             if !state.connection_requested.load(Ordering::Acquire) {
                 continue;
             }
-            let result = connect_locked(&state, false, epoch_before).await;
+            let result = connect_locked(&state, false, epoch_before, CampusCheck::Fresh).await;
             match result {
                 Ok(_) => state
                     .logs

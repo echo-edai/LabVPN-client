@@ -105,9 +105,7 @@ pub async fn get_campus_status(
     refresh: Option<bool>,
 ) -> CmdResult<CampusStatus> {
     if refresh.unwrap_or(false) {
-        let status = campus::detect(state.inner()).await;
-        let _ = campus::update(state.inner(), status.clone()).await;
-        Ok(status)
+        Ok(campus::refresh(state.inner()).await)
     } else {
         Ok(campus::current(state.inner()).await)
     }
@@ -120,12 +118,7 @@ pub async fn set_campus_override(
     value: Option<bool>,
 ) -> CmdResult<CampusStatus> {
     state.set_campus_override(value);
-    let status = campus::detect(state.inner()).await;
-    let _ = campus::update(state.inner(), status.clone()).await;
-    if state.engine.is_running().await {
-        orchestrator::on_campus_changed(&state.app).await;
-    }
-    Ok(status)
+    Ok(campus::refresh_after_override(state.inner()).await)
 }
 
 /// 校园网探测所需信息（用于设置页展示）。
@@ -137,12 +130,7 @@ pub fn campus_override(state: State<'_, AppState>) -> Option<bool> {
 /// 手动触发一次完整校园网检测并联动。
 #[tauri::command]
 pub async fn refresh_campus(state: State<'_, AppState>) -> CmdResult<CampusStatus> {
-    let status = campus::detect(state.inner()).await;
-    let changed = campus::update(state.inner(), status.clone()).await;
-    if changed {
-        orchestrator::on_campus_changed(&state.app).await;
-    }
-    Ok(status)
+    Ok(campus::refresh(state.inner()).await)
 }
 
 /// 订阅节点候选列表（读取本地缓存解析，用于手动固定节点）。

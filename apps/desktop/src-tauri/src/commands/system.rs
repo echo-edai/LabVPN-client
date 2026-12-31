@@ -313,11 +313,7 @@ pub async fn sync_subscription(state: State<'_, AppState>) -> CmdResult<Operatio
 pub async fn detect_campus_now(
     state: State<'_, AppState>,
 ) -> CmdResult<crate::dto::OperationResult> {
-    let status = campus::detect(state.inner()).await;
-    let changed = campus::update(state.inner(), status).await;
-    if changed {
-        orchestrator::on_campus_changed(&state.app).await;
-    }
+    let _ = campus::refresh(state.inner()).await;
     Ok(OperationResult::ok("已刷新校园网状态"))
 }
 
