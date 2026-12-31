@@ -89,26 +89,29 @@ summary:hover, .access a:hover, .info-row a:hover { text-decoration: underline; 
 .hero h1, .wizard h1 { font-size: clamp(26px, 2.6vw, 32px); line-height: 1.25; font-weight: 680; letter-spacing: -.02em; }
 .hero .hero-action { position: static; overflow: visible; min-width: 160px; filter: none; font-weight: 600; }
 .hero-illustration {
-  display: flex;
-  justify-content: center;
-  align-items: center;
   position: absolute;
-  right: 5%;
+  right: 4%;
   top: 50%;
-  width: min(21%, 180px);
-  aspect-ratio: 1;
-  padding: 4px;
-  border-radius: 50% 44% 49% 46%;
+  width: min(23%, 200px);
   transform: translateY(-50%);
 }
-.hero-illustration .puppy { width: 100%; }
-.hero-illustration:has([data-pose="failed"], [data-pose="retrying"], [data-pose="resting"], [data-pose="checking"]) {
-  width: min(25%, 220px);
-  right: 3%;
-  aspect-ratio: 1.35;
-  border-radius: 30%;
+/* 落地的影子，让小狗坐在卡片上。 */
+.hero-illustration::before {
+  content: "";
+  position: absolute;
+  inset: auto 14% -1%;
+  height: 11%;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--ink) 20%, transparent), transparent);
 }
-.hero-action:focus-visible .hero-illustration { outline: 2px solid var(--brand); }
+/* 各格里身体不都居中，影子跟着移。 */
+.hero-illustration:has([data-pose="listening"], [data-pose="online"], [data-pose="resting"])::before { transform: translateX(-9%); }
+.hero-illustration:has([data-pose="failed"], [data-pose="retrying"])::before { transform: translateX(7%); }
+:root.dark .hero-illustration::before { background: radial-gradient(closest-side, #0006, transparent); }
+.hero-illustration .puppy { position: relative; }
+.hero-illustration:has([data-pose="failed"], [data-pose="retrying"], [data-pose="resting"], [data-pose="checking"]) {
+  width: min(26%, 236px);
+  right: 3%;
+}
 .access { margin-top: 16px; padding: 18px 24px 9px; }
 .access h2 { margin-bottom: 8px; }
 .access-row, .info-row {
@@ -143,7 +146,7 @@ summary:hover, .access a:hover, .info-row a:hover { text-decoration: underline; 
 .step { display: block; width: 40px; height: 5px; background: var(--line-strong); border-radius: 6px; }
 .step.done { background: var(--brand); }
 .wizard-question { display: flex; align-items: center; justify-content: space-between; gap: 32px; margin: 8px 0 22px; }
-.wizard-question .puppy-paper { width: 96px; flex: none; padding: 3px; border-radius: 50%; }
+.wizard-question .puppy { width: 104px; flex: none; }
 .wizard-sheet footer { margin-top: 28px; border-top: 1px solid var(--line); padding-top: 20px; }
 .school-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
 .choice {
@@ -168,7 +171,7 @@ summary:hover, .access a:hover, .info-row a:hover { text-decoration: underline; 
   .wizard { padding-block: 14px; }
   .wizard-sheet { margin-top: 14px; padding: 20px 32px; }
   .wizard-question { margin: 3px 0 12px; }
-  .wizard-question .puppy-paper { width: 76px; }
+  .wizard-question .puppy { width: 84px; }
   .wizard-sheet footer { margin-top: 16px; padding-top: 14px; }
 }
 .fold { margin-top: 14px; }

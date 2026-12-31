@@ -61,7 +61,7 @@ export default function Wizard() {
         </div>
         <div className="wizard-question">
           <h1 tabIndex={-1} ref={title}>{t(titleKey)}</h1>
-          <div className="puppy-paper"><Puppy pose={step === 1 ? "idle" : step === 2 ? "listening" : "online"} /></div>
+          <Puppy pose={step === 1 ? "idle" : step === 2 ? "listening" : "online"} />
         </div>
         {step === 1 ? <fieldset disabled={disabled}><SchoolPicker form={form} /></fieldset>
           : step === 2 ? <>
